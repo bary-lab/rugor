@@ -1,0 +1,389 @@
+//! Multi-core CPU SIMD-friendly DAG evaluator (`lite` tier & GPU fallback).
+
+pub mod filters;
+pub mod noise;
+pub mod patterns;
+
+use crate::cpu::noise::{
+    eval_fbm, eval_voronoi, perlin_periodic_2d, run_parallel_scalar, torus_simplex_2d, DistMetric,
+    FbmMode, VoronoiMode,
+};
+use crate::cpu::patterns::{
+    eval_aniso_scratch, eval_gradient, eval_shape, eval_tile_gen, eval_weave, ScratchMode,
+    TileOutput, TileParams, TilePattern, WeavePattern,
+};
+use crate::dsl::{ArgVal, MaterialGraph, NodeDef};
+use crate::image::{ColorBuf, NodeBuf, NormalFormat, PbrMaps, ScalarBuf};
+use std::collections::HashMap;
+use std::time::Instant;
+
+pub fn evaluate_cpu(graph: &MaterialGraph, res_override: Option<u32>) -> Result<PbrMaps, String> {
+    let t0 = Instant::now();
+    let order = graph.topo_order()?;
+    let res = res_override.unwrap_or(graph.res);
+    let w = res;
+    let h = res;
+    let live = graph.live_nodes();
+
+    let mut bufs: HashMap<String, NodeBuf> = HashMap::with_capacity(order.len());
+
+    for idx in order {
+        let node = &graph.nodes[idx];
+        if !live.contains(&node.id) {
+            continue;
+        }
+        let val = eval_node(node, w, h, graph.seed, graph.normal_format, &bufs)?;
+        bufs.insert(node.id.clone(), val);
+    }
+
+    let get = |id: &str| -> Result<&NodeBuf, String> {
+        bufs.get(id)
+            .ok_or_else(|| format!("missing evaluated node '{id}'"))
+    };
+
+    let albedo = get(&graph.output.albedo)?.as_color();
+    let normal = get(&graph.output.normal)?.as_color();
+    let roughness = get(&graph.output.roughness)?.as_scalar();
+    let metallic = get(&graph.output.metallic)?.as_scalar();
+    let height = get(&graph.output.height)?.as_scalar();
+    let ao = get(&graph.output.ao)?.as_scalar();
+
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok(PbrMaps {
+        name: graph.name.clone(),
+        width: w,
+        height_px: h,
+        normal_format: graph.normal_format,
+        albedo,
+        normal,
+        roughness,
+        metallic,
+        height,
+        ao,
+        backend: "cpu-simd".to_string(),
+        compute_ms: ms,
+        kernel_ms: ms,
+    })
+}
+
+fn req_scalar(node: &NodeDef, key: &str, bufs: &HashMap<String, NodeBuf>) -> Result<ScalarBuf, String> {
+    let id = node
+        .get_ref(key)
+        .ok_or_else(|| format!("node '{}' ({}) requires input '{key}'", node.id, node.op))?;
+    bufs.get(id)
+        .map(|b| b.as_scalar())
+        .ok_or_else(|| format!("node '{}' references unknown node '{id}'", node.id))
+}
+
+fn req_node<'a>(node: &NodeDef, key: &str, bufs: &'a HashMap<String, NodeBuf>) -> Result<&'a NodeBuf, String> {
+    let id = node
+        .get_ref(key)
+        .ok_or_else(|| format!("node '{}' ({}) requires input '{key}'", node.id, node.op))?;
+    bufs.get(id)
+        .ok_or_else(|| format!("node '{}' references unknown node '{id}'", node.id))
+}
+
+fn eval_node(
+    node: &NodeDef,
+    w: u32,
+    h: u32,
+    base_seed: u32,
+    mat_normal_fmt: NormalFormat,
+    bufs: &HashMap<String, NodeBuf>,
+) -> Result<NodeBuf, String> {
+    let seed = base_seed.wrapping_add(node.get_u32("seed", 0));
+
+    match node.op.as_str() {
+        "constant" => {
+            let v = match node.get_arg("value").or_else(|| node.get_arg("_0")) {
+                Some(ArgVal::Float(f)) => *f,
+                _ => 0.5,
+            };
+            Ok(NodeBuf::Scalar(ScalarBuf::new(w, h, v.clamp(0.0, 1.0))))
+        }
+        "color" => {
+            let rgb = match node.get_arg("value").or_else(|| node.get_arg("_0")) {
+                Some(ArgVal::Color(c)) => *c,
+                _ => node.get_color("value", [0.5, 0.5, 0.5]),
+            };
+            Ok(NodeBuf::Color(ColorBuf::new(
+                w,
+                h,
+                [rgb[0], rgb[1], rgb[2], 1.0],
+            )))
+        }
+        "perlin" => {
+            let scale = node.get_f32("scale", 8.0).round().max(1.0) as i32;
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                perlin_periodic_2d(u, v, scale, scale, seed)
+            })))
+        }
+        "simplex" => {
+            let scale = node.get_f32("scale", 8.0);
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                torus_simplex_2d(u, v, scale, seed)
+            })))
+        }
+        "fbm" => {
+            let mode = FbmMode::from_str(node.get_str("mode", "simplex"));
+            let scale = node.get_f32("scale", 6.0);
+            let octaves = node.get_u32("octaves", 5);
+            let lac = node.get_f32("lacunarity", 2.0);
+            let gain = node.get_f32("gain", 0.5);
+            let warp = node.get_f32("warp", 0.0);
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_fbm(u, v, mode, scale, octaves, lac, gain, warp, seed)
+            })))
+        }
+        "voronoi" => {
+            let sc = node.get_f32("scale", 8.0);
+            let sx = node.get_f32("scale_x", sc).round().max(1.0) as i32;
+            let sy = node.get_f32("scale_y", sc).round().max(1.0) as i32;
+            let jitter = node.get_f32("jitter", 0.85);
+            let mode = VoronoiMode::from_str(node.get_str("mode", "f1"));
+            let metric = DistMetric::from_str(node.get_str("metric", "euclidean"));
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_voronoi(u, v, sx, sy, jitter, mode, metric, seed)
+            })))
+        }
+        "tile_gen" => {
+            let params = TileParams {
+                pattern: TilePattern::from_str(node.get_str("pattern", "brick")),
+                tiles_x: node.get_u32("tiles_x", 6),
+                tiles_y: node.get_u32("tiles_y", 12),
+                mortar: node.get_f32("mortar", 0.05),
+                bevel: node.get_f32("bevel", 0.06),
+                offset: node.get_f32("offset", 0.5),
+                rand_height: node.get_f32("rand_height", 0.25),
+                rand_rot: node.get_f32("rand_rot", 0.0),
+                rand_scale: node.get_f32("rand_scale", 0.0),
+                damage: node.get_f32("damage", 0.0),
+                out: TileOutput::from_str(node.get_str("out", "height")),
+                seed,
+            };
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_tile_gen(u, v, &params)
+            })))
+        }
+        "weave" => {
+            let pattern = WeavePattern::from_str(node.get_str("pattern", "twill"));
+            let tx = node.get_u32("threads_x", 24);
+            let ty = node.get_u32("threads_y", 24);
+            let width = node.get_f32("width", 0.86);
+            let arch = node.get_f32("arch", 0.65);
+            let twist = node.get_f32("twist", 0.2);
+            let gap = node.get_f32("gap", 0.04);
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_weave(u, v, pattern, tx, ty, width, arch, twist, gap)
+            })))
+        }
+        "aniso_scratch" => {
+            let mode = ScratchMode::from_str(node.get_str("mode", "linear"));
+            let scale = node.get_f32("scale", 24.0);
+            let angle = node.get_f32("angle", 0.0);
+            let density = node.get_f32("density", 0.6);
+            let length = node.get_f32("length", 0.7);
+            let depth = node.get_f32("depth", 0.45);
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_aniso_scratch(u, v, mode, scale, angle, density, length, depth, seed)
+            })))
+        }
+        "gradient" => {
+            let mode = node.get_str("mode", "linear").to_string();
+            let scale = node.get_f32("scale", 1.0);
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_gradient(u, v, &mode, scale)
+            })))
+        }
+        "shape" => {
+            let kind = node.get_str("kind", "circle").to_string();
+            let sides = node.get_u32("sides", 6);
+            let rx = node.get_u32("repeat_x", 4);
+            let ry = node.get_u32("repeat_y", 4);
+            let radius = node.get_f32("radius", 0.35);
+            let roundness = node.get_f32("roundness", 0.05);
+            let falloff = node.get_f32("falloff", 0.04);
+            let rot = node.get_f32("rotation", 0.0);
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_shape(u, v, &kind, sides, rx, ry, radius, roundness, falloff, rot)
+            })))
+        }
+        "dir_warp" => {
+            let src = req_node(node, "src", bufs)?;
+            let wm = req_scalar(node, "warp_map", bufs)?;
+            let intensity = node.get_f32("intensity", 0.04);
+            let angle = node.get_f32("angle", 0.0);
+            Ok(filters::dir_warp(src, &wm, intensity, angle))
+        }
+        "slope_blur" => {
+            let src = req_scalar(node, "src", bufs)?;
+            let slope = req_scalar(node, "slope", bufs)?;
+            let intensity = node.get_f32("intensity", 0.02);
+            let samples = node.get_u32("samples", 10);
+            let mode = node.get_str("mode", "min");
+            Ok(NodeBuf::Scalar(filters::slope_blur(
+                &src, &slope, intensity, samples, mode,
+            )))
+        }
+        "histogram_scan" => {
+            let src = req_scalar(node, "src", bufs)?;
+            let pos = node.get_f32("position", 0.5);
+            let contrast = node.get_f32("contrast", 0.5);
+            let inv = node.get_f32("invert", 0.0) > 0.5
+                || node.get_str("invert", "false").eq_ignore_ascii_case("true");
+            Ok(NodeBuf::Scalar(filters::histogram_scan(&src, pos, contrast, inv)))
+        }
+        "histogram_range" => {
+            let src = req_scalar(node, "src", bufs)?;
+            let range = node.get_f32("range", 0.5);
+            let pos = node.get_f32("position", 0.5);
+            Ok(NodeBuf::Scalar(filters::histogram_range(&src, range, pos)))
+        }
+        "levels" => {
+            let src = req_scalar(node, "src", bufs)?;
+            let in_lo = node.get_f32("in_low", 0.0);
+            let in_hi = node.get_f32("in_high", 1.0);
+            let gamma = node.get_f32("gamma", 1.0);
+            let out_lo = node.get_f32("out_low", 0.0);
+            let out_hi = node.get_f32("out_high", 1.0);
+            Ok(NodeBuf::Scalar(filters::levels(
+                &src, in_lo, in_hi, gamma, out_lo, out_hi,
+            )))
+        }
+        "curve" => {
+            let src = req_scalar(node, "src", bufs)?;
+            let pts = node.get_curve("points");
+            Ok(NodeBuf::Scalar(filters::curve(&src, pts)))
+        }
+        "bevel" => {
+            let src = req_scalar(node, "src", bufs)?;
+            let dist = node.get_f32("distance", 0.03);
+            let smooth = node.get_f32("smoothness", 0.005);
+            let prof = node.get_str("profile", "round");
+            Ok(NodeBuf::Scalar(filters::bevel(&src, dist, smooth, prof)))
+        }
+        "blur" => {
+            let src = req_scalar(node, "src", bufs)?;
+            let radius = node.get_f32("radius", 0.006);
+            Ok(NodeBuf::Scalar(filters::gaussian_blur(&src, radius)))
+        }
+        "height_to_normal" => {
+            let src = req_scalar(node, "src", bufs)?;
+            let strength = node.get_f32("strength", 3.5);
+            let kernel = node.get_str("kernel", "scharr");
+            let fmt = node
+                .get_ref("format")
+                .and_then(NormalFormat::from_str_name)
+                .unwrap_or(mat_normal_fmt);
+            Ok(NodeBuf::Color(filters::height_to_normal(
+                &src, strength, kernel, fmt,
+            )))
+        }
+        "height_to_ao" => {
+            let src = req_scalar(node, "src", bufs)?;
+            let radius = node.get_f32("radius", 0.03);
+            let dirs = node.get_u32("directions", 10);
+            let steps = node.get_u32("steps", 8);
+            let strength = node.get_f32("strength", 1.15);
+            let bias = node.get_f32("bias", 0.02);
+            Ok(NodeBuf::Scalar(filters::height_to_ao(
+                &src, radius, dirs, steps, strength, bias,
+            )))
+        }
+        "curvature" => {
+            let src = req_scalar(node, "src", bufs)?;
+            let radius = node.get_f32("radius", 0.008);
+            let intensity = node.get_f32("intensity", 1.5);
+            let mode = node.get_str("mode", "laplacian");
+            Ok(NodeBuf::Scalar(filters::curvature(&src, radius, intensity, mode)))
+        }
+        "weathering" => {
+            let kind = node.get_str("kind", "moss");
+            let height = req_scalar(node, "height", bufs)?;
+            let ao = req_scalar(node, "ao", bufs)?;
+            let curv = req_scalar(node, "curv", bufs)?;
+            let amount = node.get_f32("amount", 0.35);
+            Ok(NodeBuf::Scalar(filters::weathering(
+                kind, &height, &ao, &curv, amount, seed,
+            )))
+        }
+        "blend" => {
+            let a = req_node(node, "a", bufs)?;
+            let b = req_node(node, "b", bufs)?;
+            let mask = node
+                .get_ref("mask")
+                .and_then(|id| bufs.get(id))
+                .map(|m| m.as_scalar());
+            let opacity = node.get_f32("opacity", 1.0);
+            let mode = node.get_str("mode", "mix");
+            let contrast = node.get_f32("contrast", 0.2);
+            Ok(filters::blend(a, b, mask.as_ref(), opacity, mode, contrast))
+        }
+        "color_ramp" => {
+            let src = req_scalar(node, "src", bufs)?;
+            let stops = node.get_stops("stops");
+            let h_shift = node.get_f32("hue_shift", 0.0);
+            let sat = node.get_f32("sat", 1.0);
+            let val = node.get_f32("val", 1.0);
+            Ok(NodeBuf::Color(filters::color_ramp(
+                &src, stops, h_shift, sat, val,
+            )))
+        }
+        "transform" => {
+            let src = req_node(node, "src", bufs)?;
+            let ox = node.get_f32("offset_x", 0.0);
+            let oy = node.get_f32("offset_y", 0.0);
+            let tx = node.get_f32("tile_x", 1.0);
+            let ty = node.get_f32("tile_y", 1.0);
+            let r90 = node.get_f32("rot_90", 0.0).round() as i32;
+            Ok(filters::transform(src, ox, oy, tx, ty, r90))
+        }
+        "invert" => {
+            let src = req_node(node, "src", bufs)?;
+            Ok(filters::invert(src))
+        }
+        "math" => {
+            let a = req_scalar(node, "a", bufs)
+                .or_else(|_| req_scalar(node, "src", bufs))?;
+            let b = node.get_ref("b").and_then(|id| bufs.get(id)).map(|v| v.as_scalar());
+            let op = node.get_str("op", "mul");
+            let value = node.get_f32("value", 1.0);
+            let min_v = node.get_f32("min", 0.0);
+            let max_v = node.get_f32("max", 1.0);
+            Ok(NodeBuf::Scalar(filters::math_op(
+                &a,
+                b.as_ref(),
+                op,
+                value,
+                min_v,
+                max_v,
+            )))
+        }
+        "pbr_clamp" => {
+            let src = req_node(node, "src", bufs)?.as_color();
+            let met = node
+                .get_ref("metallic")
+                .and_then(|id| bufs.get(id))
+                .map(|v| v.as_scalar());
+            let min_l = node.get_f32("min_luma", 0.03);
+            let max_l = node.get_f32("max_luma", 0.85);
+            Ok(NodeBuf::Color(filters::pbr_clamp(
+                &src,
+                met.as_ref(),
+                min_l,
+                max_l,
+            )))
+        }
+        "normal_normalize" => {
+            let src = req_node(node, "src", bufs)?.as_color();
+            let min_z = node.get_f32("min_z", 0.15);
+            Ok(NodeBuf::Color(filters::normal_normalize(&src, min_z)))
+        }
+        "seam_fix" => {
+            let src = req_node(node, "src", bufs)?;
+            let wf = node.get_f32("width", 0.06);
+            Ok(filters::seam_fix(src, wf))
+        }
+        other => Err(format!("unsupported op '{other}'")),
+    }
+}

@@ -1,0 +1,1179 @@
+// Rugor unified WGSL compute shader library — 100% seamless periodic 4K PBR synthesis.
+// All Color buffers are packed f16 RGBA in vec2<u32> (8 bytes/px = 128 MB at 4096x4096).
+// All Scalar buffers are f32 (4 bytes/px = 64 MB at 4096x4096).
+
+struct Params {
+    dims: vec4<u32>,             // x=width, y=height, z=seed, w=mode
+    u_extra: vec4<u32>,          // x=p0u, y=p1u, z=p2u, w=count
+    p0: vec4<f32>,
+    p1: vec4<f32>,
+    p2: vec4<f32>,
+    stops: array<vec4<f32>, 16>, // color_ramp: (r,g,b,pos) or curve: (x,y,0,0)
+};
+
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> in_s0: array<f32>;
+@group(0) @binding(2) var<storage, read> in_s1: array<f32>;
+@group(0) @binding(3) var<storage, read> in_s2: array<f32>;
+@group(0) @binding(4) var<storage, read> in_c0: array<vec2<u32>>;
+@group(0) @binding(5) var<storage, read> in_c1: array<vec2<u32>>;
+@group(0) @binding(6) var<storage, read_write> out_s: array<f32>;
+@group(0) @binding(7) var<storage, read_write> out_c: array<vec2<u32>>;
+
+const PI: f32 = 3.14159265359;
+const TAU: f32 = 6.28318530718;
+
+fn pack_rgba(c: vec4<f32>) -> vec2<u32> {
+    return vec2<u32>(pack2x16float(c.xy), pack2x16float(c.zw));
+}
+
+fn unpack_rgba(p: vec2<u32>) -> vec4<f32> {
+    return vec4<f32>(unpack2x16float(p.x), unpack2x16float(p.y));
+}
+
+fn rem_i32(a: i32, m: i32) -> i32 {
+    let r = a % m;
+    return select(r, r + m, r < 0);
+}
+
+fn fract1(x: f32) -> f32 {
+    return x - floor(x);
+}
+
+fn idx_wrap(x: i32, y: i32) -> u32 {
+    let w = i32(P.dims.x);
+    let h = i32(P.dims.y);
+    return u32(rem_i32(y, h)) * P.dims.x + u32(rem_i32(x, w));
+}
+
+fn s0_wrap(x: i32, y: i32) -> f32 {
+    return in_s0[idx_wrap(x, y)];
+}
+
+fn s1_wrap(x: i32, y: i32) -> f32 {
+    return in_s1[idx_wrap(x, y)];
+}
+
+fn s0_bilerp(u: f32, v: f32) -> f32 {
+    let fx = fract1(u) * f32(P.dims.x);
+    let fy = fract1(v) * f32(P.dims.y);
+    let x0 = i32(floor(fx));
+    let y0 = i32(floor(fy));
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let a = mix(s0_wrap(x0, y0), s0_wrap(x0 + 1, y0), tx);
+    let b = mix(s0_wrap(x0, y0 + 1), s0_wrap(x0 + 1, y0 + 1), tx);
+    return mix(a, b, ty);
+}
+
+fn s1_bilerp(u: f32, v: f32) -> f32 {
+    let fx = fract1(u) * f32(P.dims.x);
+    let fy = fract1(v) * f32(P.dims.y);
+    let x0 = i32(floor(fx));
+    let y0 = i32(floor(fy));
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let a = mix(s1_wrap(x0, y0), s1_wrap(x0 + 1, y0), tx);
+    let b = mix(s1_wrap(x0, y0 + 1), s1_wrap(x0 + 1, y0 + 1), tx);
+    return mix(a, b, ty);
+}
+
+fn c0_bilerp(u: f32, v: f32) -> vec4<f32> {
+    let fx = fract1(u) * f32(P.dims.x);
+    let fy = fract1(v) * f32(P.dims.y);
+    let x0 = i32(floor(fx));
+    let y0 = i32(floor(fy));
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let a = mix(unpack_rgba(in_c0[idx_wrap(x0, y0)]), unpack_rgba(in_c0[idx_wrap(x0 + 1, y0)]), tx);
+    let b = mix(unpack_rgba(in_c0[idx_wrap(x0, y0 + 1)]), unpack_rgba(in_c0[idx_wrap(x0 + 1, y0 + 1)]), tx);
+    return mix(a, b, ty);
+}
+
+// ---------- Deterministic Hashes & Noise ----------
+
+fn hash_u32(x_in: u32) -> u32 {
+    var x = x_in;
+    x = x ^ (x >> 16u);
+    x = x * 0x7feb352du;
+    x = x ^ (x >> 15u);
+    x = x * 0x846ca68bu;
+    x = x ^ (x >> 16u);
+    return x;
+}
+
+fn hash2(x: i32, y: i32, seed: u32) -> u32 {
+    var h = bitcast<u32>(x) * 374761393u + bitcast<u32>(y) * 668265263u;
+    h = h ^ (seed * 1442695041u);
+    return hash_u32(h);
+}
+
+fn hash4(x: i32, y: i32, z: i32, w: i32, seed: u32) -> u32 {
+    var h = bitcast<u32>(x) * 374761393u
+          + bitcast<u32>(y) * 668265263u
+          + bitcast<u32>(z) * 2147483647u
+          + bitcast<u32>(w) * 1274126177u;
+    h = h ^ (seed * 1442695041u);
+    return hash_u32(h);
+}
+
+fn hash_f32(h: u32) -> f32 {
+    return f32(h & 0x00ffffffu) * (1.0 / 16777216.0);
+}
+
+fn fade(t: f32) -> f32 {
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
+fn grad2(h: u32, dx: f32, dy: f32) -> f32 {
+    switch (h & 7u) {
+        case 0u: { return dx + dy; }
+        case 1u: { return -dx + dy; }
+        case 2u: { return dx - dy; }
+        case 3u: { return -dx - dy; }
+        case 4u: { return dx * 1.4142135; }
+        case 5u: { return -dx * 1.4142135; }
+        case 6u: { return dy * 1.4142135; }
+        default: { return -dy * 1.4142135; }
+    }
+}
+
+fn perlin_periodic(u: f32, v: f32, px: i32, py: i32, seed: u32) -> f32 {
+    let x = fract1(u) * f32(px);
+    let y = fract1(v) * f32(py);
+    let x0 = i32(floor(x));
+    let y0 = i32(floor(y));
+    let fx = x - f32(x0);
+    let fy = y - f32(y0);
+    let ux = fade(fx);
+    let uy = fade(fy);
+    let gx0 = rem_i32(x0, px);
+    let gy0 = rem_i32(y0, py);
+    let gx1 = (gx0 + 1) % px;
+    let gy1 = (gy0 + 1) % py;
+    let n00 = grad2(hash2(gx0, gy0, seed), fx, fy);
+    let n10 = grad2(hash2(gx1, gy0, seed), fx - 1.0, fy);
+    let n01 = grad2(hash2(gx0, gy1, seed), fx, fy - 1.0);
+    let n11 = grad2(hash2(gx1, gy1, seed), fx - 1.0, fy - 1.0);
+    return clamp(mix(mix(n00, n10, ux), mix(n01, n11, ux), uy) * 0.5 + 0.5, 0.0, 1.0);
+}
+
+fn grad4(h: u32, x: f32, y: f32, z: f32, w: f32) -> f32 {
+    let idx = h & 31u;
+    let s0 = select(-1.0, 1.0, (idx & 1u) == 0u);
+    let s1 = select(-1.0, 1.0, (idx & 2u) == 0u);
+    let s2 = select(-1.0, 1.0, (idx & 4u) == 0u);
+    switch ((idx >> 3u) & 3u) {
+        case 0u: { return s0 * x + s1 * y + s2 * z; }
+        case 1u: { return s0 * x + s1 * y + s2 * w; }
+        case 2u: { return s0 * x + s1 * z + s2 * w; }
+        default: { return s0 * y + s1 * z + s2 * w; }
+    }
+}
+
+fn simplex4_contrib(cx: i32, cy: i32, cz: i32, cw: i32, dx: f32, dy: f32, dz: f32, dw: f32, seed: u32) -> f32 {
+    let t = 0.6 - dx * dx - dy * dy - dz * dz - dw * dw;
+    if (t <= 0.0) { return 0.0; }
+    let t2 = t * t;
+    return t2 * t2 * grad4(hash4(cx, cy, cz, cw, seed), dx, dy, dz, dw);
+}
+
+fn simplex_4d(x: f32, y: f32, z: f32, w: f32, seed: u32) -> f32 {
+    let F4 = 0.309017;
+    let G4 = 0.1381966;
+    let s = (x + y + z + w) * F4;
+    let i = i32(floor(x + s));
+    let j = i32(floor(y + s));
+    let k = i32(floor(z + s));
+    let l = i32(floor(w + s));
+    let t = f32(i + j + k + l) * G4;
+    let x0 = x - (f32(i) - t);
+    let y0 = y - (f32(j) - t);
+    let z0 = z - (f32(k) - t);
+    let w0 = w - (f32(l) - t);
+
+    var rx = 0i; var ry = 0i; var rz = 0i; var rw = 0i;
+    if (x0 > y0) { rx += 1; } else { ry += 1; }
+    if (x0 > z0) { rx += 1; } else { rz += 1; }
+    if (x0 > w0) { rx += 1; } else { rw += 1; }
+    if (y0 > z0) { ry += 1; } else { rz += 1; }
+    if (y0 > w0) { ry += 1; } else { rw += 1; }
+    if (z0 > w0) { rz += 1; } else { rw += 1; }
+
+    let i1 = select(0, 1, rx >= 3); let j1 = select(0, 1, ry >= 3);
+    let k1 = select(0, 1, rz >= 3); let l1 = select(0, 1, rw >= 3);
+    let i2 = select(0, 1, rx >= 2); let j2 = select(0, 1, ry >= 2);
+    let k2 = select(0, 1, rz >= 2); let l2 = select(0, 1, rw >= 2);
+    let i3 = select(0, 1, rx >= 1); let j3 = select(0, 1, ry >= 1);
+    let k3 = select(0, 1, rz >= 1); let l3 = select(0, 1, rw >= 1);
+
+    let n0 = simplex4_contrib(i, j, k, l, x0, y0, z0, w0, seed);
+    let n1 = simplex4_contrib(i + i1, j + j1, k + k1, l + l1, x0 - f32(i1) + G4, y0 - f32(j1) + G4, z0 - f32(k1) + G4, w0 - f32(l1) + G4, seed);
+    let n2 = simplex4_contrib(i + i2, j + j2, k + k2, l + l2, x0 - f32(i2) + 2.0 * G4, y0 - f32(j2) + 2.0 * G4, z0 - f32(k2) + 2.0 * G4, w0 - f32(l2) + 2.0 * G4, seed);
+    let n3 = simplex4_contrib(i + i3, j + j3, k + k3, l + l3, x0 - f32(i3) + 3.0 * G4, y0 - f32(j3) + 3.0 * G4, z0 - f32(k3) + 3.0 * G4, w0 - f32(l3) + 3.0 * G4, seed);
+    let n4 = simplex4_contrib(i + 1, j + 1, k + 1, l + 1, x0 - 1.0 + 4.0 * G4, y0 - 1.0 + 4.0 * G4, z0 - 1.0 + 4.0 * G4, w0 - 1.0 + 4.0 * G4, seed);
+    return clamp(27.0 * (n0 + n1 + n2 + n3 + n4) * 0.5 + 0.5, 0.0, 1.0);
+}
+
+fn torus_simplex(u: f32, v: f32, scale: f32, seed: u32) -> f32 {
+    let r = max(scale, 0.25) / TAU;
+    let au = u * TAU;
+    let av = v * TAU;
+    return simplex_4d(cos(au) * r, sin(au) * r, cos(av) * r, sin(av) * r, seed);
+}
+
+fn eval_fbm_wgsl(u: f32, v: f32, mode: u32, scale: f32, octaves: u32, lac: f32, gain: f32, warp: f32, seed: u32) -> f32 {
+    var su = u;
+    var sv = v;
+    if (abs(warp) > 1e-5) {
+        let wx = torus_simplex(u, v, scale * 0.5, seed + 911u) - 0.5;
+        let wy = torus_simplex(u + 0.37, v + 0.61, scale * 0.5, seed + 1733u) - 0.5;
+        su += wx * warp;
+        sv += wy * warp;
+    }
+    var sum = 0.0;
+    var amp = 1.0;
+    var norm = 0.0;
+    var freq = max(scale, 1.0);
+    let octs = clamp(octaves, 1u, 10u);
+    for (var o = 0u; o < octs; o = o + 1u) {
+        let os = seed + o * 1013u;
+        var raw = 0.5;
+        if (mode == 0u) {
+            let p = max(i32(round(freq)), 1);
+            raw = perlin_periodic(su, sv, p, p, os);
+        } else if (mode == 2u) {
+            let n = torus_simplex(su, sv, freq, os);
+            let r = 1.0 - abs(2.0 * n - 1.0);
+            raw = r * r;
+        } else if (mode == 3u) {
+            let n = torus_simplex(su, sv, freq, os);
+            raw = abs(2.0 * n - 1.0);
+        } else {
+            raw = torus_simplex(su, sv, freq, os);
+        }
+        sum += raw * amp;
+        norm += amp;
+        amp *= clamp(gain, 0.1, 0.9);
+        freq *= select(clamp(lac, 1.2, 4.0), max(round(lac), 2.0), mode == 0u);
+    }
+    return clamp(sum / max(norm, 1e-6), 0.0, 1.0);
+}
+
+// ---------- Compute Entry Points ----------
+
+@compute @workgroup_size(16, 16)
+fn op_constant(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    out_s[gid.y * P.dims.x + gid.x] = clamp(P.p0.x, 0.0, 1.0);
+}
+
+@compute @workgroup_size(16, 16)
+fn op_color(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    out_c[gid.y * P.dims.x + gid.x] = pack_rgba(vec4<f32>(P.p0.xyz, 1.0));
+}
+
+@compute @workgroup_size(16, 16)
+fn op_perlin(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let u = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let v = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let p = max(i32(round(P.p0.x)), 1);
+    out_s[gid.y * P.dims.x + gid.x] = perlin_periodic(u, v, p, p, P.dims.z);
+}
+
+@compute @workgroup_size(16, 16)
+fn op_simplex(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let u = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let v = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    out_s[gid.y * P.dims.x + gid.x] = torus_simplex(u, v, P.p0.x, P.dims.z);
+}
+
+@compute @workgroup_size(16, 16)
+fn op_fbm(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let u = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let v = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    out_s[gid.y * P.dims.x + gid.x] = eval_fbm_wgsl(u, v, P.dims.w, P.p0.x, P.u_extra.x, P.p0.y, P.p0.z, P.p0.w, P.dims.z);
+}
+
+@compute @workgroup_size(16, 16)
+fn op_voronoi(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let u = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let v = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let px = max(i32(round(P.p0.x)), 1);
+    let py = max(i32(round(P.p0.y)), 1);
+    let jit = clamp(P.p0.z, 0.0, 1.0);
+    let mode = P.dims.w;
+    let metric = P.u_extra.y;
+
+    let x = fract1(u) * f32(px);
+    let y = fract1(v) * f32(py);
+    let cx = i32(floor(x));
+    let cy = i32(floor(y));
+    let fx = x - f32(cx);
+    let fy = y - f32(cy);
+
+    var d1 = 1e9;
+    var d2 = 1e9;
+    var best_id = 0.0;
+    var smooth_acc = 0.0;
+
+    for (var oy = -1; oy <= 1; oy = oy + 1) {
+        for (var ox = -1; ox <= 1; ox = ox + 1) {
+            let nx = rem_i32(cx + ox, px);
+            let ny = rem_i32(cy + oy, py);
+            let h = hash2(nx, ny, P.dims.z);
+            let h2 = hash_u32(h + 0x9e3779b9u);
+            let rx = 0.5 + (hash_f32(h) - 0.5) * jit;
+            let ry = 0.5 + (hash_f32(h2) - 0.5) * jit;
+            let dx = f32(ox) + rx - fx;
+            let dy = f32(oy) + ry - fy;
+            var dist = sqrt(dx * dx + dy * dy);
+            if (metric == 1u) { dist = abs(dx) + abs(dy); }
+            else if (metric == 2u) { dist = max(abs(dx), abs(dy)); }
+            if (mode == 4u) { smooth_acc += exp(-14.0 * dist); }
+            if (dist < d1) {
+                d2 = d1;
+                d1 = dist;
+                best_id = hash_f32(hash_u32(h ^ 0x517cc1b7u));
+            } else if (dist < d2) {
+                d2 = dist;
+            }
+        }
+    }
+
+    var res = clamp(d1, 0.0, 1.0);
+    if (mode == 1u) { res = clamp(d2 * 0.7, 0.0, 1.0); }
+    else if (mode == 2u) { res = clamp(d2 - d1, 0.0, 1.0); }
+    else if (mode == 3u) { res = best_id; }
+    else if (mode == 4u) { res = clamp(-log(max(smooth_acc, 1e-12)) / 14.0, 0.0, 1.0); }
+    out_s[gid.y * P.dims.x + gid.x] = res;
+}
+
+fn finish_tile_wgsl(u: f32, v: f32, edge_dist: f32, cell_hash: u32, out_mode: u32) -> f32 {
+    let mortar_h = clamp(P.p0.x, 0.002, 0.35) * 0.5;
+    let bev = clamp(P.p0.y, 0.002, 0.45);
+    let rand_h = clamp(P.p0.w, 0.0, 0.85);
+    let damage = P.p1.z;
+    var chip = 0.0;
+    if (damage > 1e-4) {
+        let freq = max(f32(max(P.u_extra.x, P.u_extra.y)) * 3.5, 8.0);
+        let n1 = torus_simplex(u, v, freq, P.dims.z + 701u);
+        let n2 = torus_simplex(u, v, freq * 2.3, P.dims.z + 1409u);
+        chip = max(n1 * 0.65 + n2 * 0.35 - 0.42, 0.0) * damage * 0.28;
+    }
+    let d = edge_dist - mortar_h - chip;
+    if (out_mode == 2u) { return smoothstep(0.0, 0.015, d); }
+    if (out_mode == 1u) { return select(0.0, hash_f32(cell_hash), d > 0.0); }
+    let bp = smoothstep(0.0, bev, d);
+    let hr = 1.0 - rand_h * hash_f32(hash_u32(cell_hash ^ 0x3c6ef372u));
+    return clamp(0.06 + 0.94 * bp * hr, 0.0, 1.0);
+}
+
+@compute @workgroup_size(16, 16)
+fn op_tile_gen(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let u = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let v = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let pat = P.dims.w;
+    let tx_u = max(P.u_extra.x, 1u);
+    let ty_u = max(P.u_extra.y, 1u);
+    let out_mode = P.u_extra.z;
+    var val = 0.0;
+
+    if (pat == 0u || pat == 4u) {
+        // Brick or Grid
+        let tx = i32(tx_u);
+        var ty = i32(ty_u);
+        var stag = 0.0;
+        if (pat == 0u) {
+            if (abs(P.p0.z - 0.5) < 0.01 && (ty % 2) != 0) { ty += 1; }
+            stag = P.p0.z;
+        }
+        let gy = v * f32(ty);
+        let row = i32(floor(gy));
+        let fy = gy - f32(row);
+        let rw = rem_i32(row, ty);
+        let roff = fract1(f32(rw) * stag);
+        let gx = fract1((u * f32(tx) + roff) / f32(tx)) * f32(tx);
+        let col = i32(floor(gx));
+        let fx = gx - f32(col);
+        let cw = rem_i32(col, tx);
+        let h = hash2(cw, rw, P.dims.z);
+        let h2 = hash_u32(h + 0x9e3779b9u);
+        let h3 = hash_u32(h2 + 0x85ebca6bu);
+        var lx = fx - 0.5;
+        var ly = fy - 0.5;
+        if (abs(P.p1.x) > 1e-4) {
+            let ang = (hash_f32(h2) - 0.5) * P.p1.x * 0.35;
+            let ca = cos(ang); let sa = sin(ang);
+            let rx = lx * ca - ly * sa;
+            ly = lx * sa + ly * ca;
+            lx = rx;
+        }
+        let half_sz = 0.5 * (1.0 - clamp(P.p1.y, 0.0, 0.4) * hash_f32(h3));
+        let aspect = clamp(f32(tx) / f32(ty), 0.2, 5.0);
+        let sq = sqrt(aspect);
+        let edge_d = min((half_sz - abs(lx)) / sq, (half_sz - abs(ly)) * sq);
+        let base = finish_tile_wgsl(u, v, edge_d, h, out_mode);
+        let tilt = ((hash_f32(h2) - 0.5) * lx + (hash_f32(h3) - 0.5) * ly) * P.p0.w * 0.16;
+        val = select(base, clamp(base + tilt, 0.0, 1.0), out_mode == 0u && edge_d > P.p0.x * 0.5);
+    } else if (pat == 1u) {
+        // Herringbone
+        let n = i32(((max(tx_u, 4u) + 3u) / 4u) * 4u);
+        let gx = u * f32(n);
+        let gy = v * f32(n);
+        let ix = i32(floor(gx));
+        let iy = i32(floor(gy));
+        let fx = gx - f32(ix);
+        let fy = gy - f32(iy);
+        let k = rem_i32(ix - iy, 4);
+        var ax = ix; var ay = iy; var lu = fx * 0.5; var lv = fy;
+        if (k == 1) { ax = ix - 1; lu = 0.5 + fx * 0.5; }
+        else if (k == 2) { ay = iy - 1; lu = 0.5 + fy * 0.5; lv = fx; }
+        else if (k == 3) { lu = fy * 0.5; lv = fx; }
+        let h = hash2(rem_i32(ax, n), rem_i32(ay, n), P.dims.z);
+        let edge_d = min((0.5 - abs(lu - 0.5)) * 2.0, 0.5 - abs(lv - 0.5));
+        val = finish_tile_wgsl(u, v, edge_d, h, out_mode);
+    } else if (pat == 2u) {
+        // Hex (exact Voronoi half-plane edge distance on staggered dual lattice)
+        let sx = i32(max(tx_u, 2u));
+        let sy = i32(max(ty_u, 2u));
+        let ratio = clamp(f32(sy) / f32(sx), 0.4, 3.0);
+        let x = u * f32(sx);
+        let y = v * f32(sy);
+        let ax = floor(x); let ay = floor(y);
+        let dax = (x - (ax + 0.5)) * ratio; let day = y - (ay + 0.5);
+        let bx = floor(x - 0.5); let by = floor(y - 0.5);
+        let dbx = (x - (bx + 1.0)) * ratio; let dby = y - (by + 1.0);
+        var dx = dax / ratio; var dy = day;
+        var cx = rem_i32(i32(ax), sx) * 2;
+        var cy = rem_i32(i32(ay), sy) * 2;
+        if (dbx * dbx + dby * dby < dax * dax + day * day) {
+            dx = dbx / ratio; dy = dby;
+            cx = rem_i32(i32(bx), sx) * 2 + 1;
+            cy = rem_i32(i32(by), sy) * 2 + 1;
+        }
+        let px = abs(dx);
+        let py = abs(dy);
+        let d_horiz = (0.5 - px) * ratio;
+        let d_vert = 0.5 - py;
+        let nx = 0.5 * ratio;
+        let ny = 0.5;
+        let n_len = sqrt(nx * nx + ny * ny);
+        let d_diag = (n_len * 0.5) - (px * ratio * nx + py * ny) / n_len;
+        let edge_d = min(min(d_horiz, d_vert), d_diag) / max(ratio, 1.0);
+        let h = hash2(cx, cy, P.dims.z);
+        val = finish_tile_wgsl(u, v, edge_d, h, out_mode);
+    } else {
+        // Scales
+        let tx = i32(max(tx_u, 2u));
+        var ty = i32(max(ty_u, 2u));
+        if ((ty % 2) != 0) { ty += 1; }
+        let gx = u * f32(tx);
+        let gy = v * f32(ty);
+        let brow = i32(floor(gy));
+        var bh = 0.0; var bid = 0.0; var bmask = 0.0;
+        for (var dr = 0; dr <= 1; dr = dr + 1) {
+            let row = brow - dr;
+            let rw = rem_i32(row, ty);
+            let stag = select(0.0, 0.5, (rw % 2) == 1);
+            let sx = gx + stag;
+            let col = i32(floor(sx));
+            let cw = rem_i32(col, tx);
+            let lx = sx - f32(col) - 0.5;
+            let ly = gy - f32(row);
+            let ed = 0.56 - sqrt(lx * lx + (ly - 0.35) * (ly - 0.35));
+            if (ed > 0.0) {
+                let h = hash2(cw, rw, P.dims.z);
+                let hv = finish_tile_wgsl(u, v, ed, h, 0u);
+                let sl = clamp(hv * (0.65 + 0.35 * (1.0 - clamp(ly * 0.5, 0.0, 1.0))), 0.0, 1.0);
+                if (dr == 1 || bmask < 0.5) {
+                    bh = sl;
+                    bid = hash_f32(h);
+                    bmask = smoothstep(0.0, 0.02, ed);
+                }
+            }
+        }
+        val = select(select(bh, bid, out_mode == 1u), bmask, out_mode == 2u);
+    }
+    out_s[gid.y * P.dims.x + gid.x] = val;
+}
+
+@compute @workgroup_size(16, 16)
+fn op_weave(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let u = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let v = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let pat = P.dims.w;
+    var period = 4u;
+    if (pat == 0u) { period = 2u; } else if (pat == 2u) { period = 5u; }
+    let nx = f32(((max(P.u_extra.x, period) + period - 1u) / period) * period);
+    let ny = f32(((max(P.u_extra.y, period) + period - 1u) / period) * period);
+    let gx = u * nx;
+    let gy = v * ny;
+    let ix = i32(floor(gx));
+    let iy = i32(floor(gy));
+    let fx = gx - f32(ix);
+    let fy = gy - f32(iy);
+    var warp_over = false;
+    if (pat == 0u) { warp_over = ((ix + iy) & 1) == 0; }
+    else if (pat == 1u) { warp_over = rem_i32(ix + iy, 4) < 2; }
+    else if (pat == 2u) { warp_over = rem_i32(ix + iy * 2, 5) == 0; }
+    else { warp_over = (((ix / 2) + (iy / 2)) & 1) == 0; }
+
+    let tw = clamp(clamp(P.p0.x, 0.25, 0.98) * (1.0 - clamp(P.p0.w, 0.0, 0.4)), 0.2, 0.98);
+    let hw = tw * 0.5;
+    let wdx = abs(fx - 0.5) / hw;
+    let wdy = abs(fy - 0.5) / hw;
+    let wp = select(0.0, sqrt(max(1.0 - wdx * wdx, 0.0)), wdx < 1.0);
+    let fp = select(0.0, sqrt(max(1.0 - wdy * wdy, 0.0)), wdy < 1.0);
+    let arch = clamp(P.p0.y, 0.05, 1.0);
+    let twist = clamp(P.p0.z, 0.0, 0.4);
+    let pm = select(PI, PI * 0.5, pat == 1u);
+    let wa = 0.55 + 0.45 * arch * abs(sin((f32(ix + iy) + fy) * pm));
+    let fa = 0.55 + 0.45 * arch * abs(sin((f32(ix + iy) + fx) * pm));
+    let wf = 1.0 - twist * 0.5 * (1.0 - cos(fx * TAU * 8.0 + fy * TAU));
+    let ff = 1.0 - twist * 0.5 * (1.0 - cos(fy * TAU * 8.0 + fx * TAU));
+    let hw_v = wp * wa * wf * select(0.42, 1.0, warp_over);
+    let hf_v = fp * fa * ff * select(1.0, 0.42, warp_over);
+    out_s[gid.y * P.dims.x + gid.x] = clamp(max(hw_v, hf_v), 0.0, 1.0);
+}
+
+fn brush_axis_wgsl(a: f32, b: f32, sc: f32, len: f32, seed: u32) -> f32 {
+    let f_perp = max(round(sc * 6.0), 8.0);
+    let f_para = max(round(sc * 0.35 / len), 2.0);
+    let n1 = torus_simplex(a, b, f_para, seed);
+    let streak = torus_simplex(fract1(a * f_para), fract1(b * f_perp * 0.25), 4.0, seed + 131u);
+    let bp = b * f_perp * 4.0;
+    let idx = i32(floor(bp));
+    let f = bp - f32(idx);
+    let period = i32(round(f_perp * 4.0));
+    let v0 = hash_f32(hash2(rem_i32(idx, period), 0, seed));
+    let v1 = hash_f32(hash2(rem_i32(idx + 1, period), 0, seed));
+    let fine = mix(v0, v1, f);
+    let mp = 0.65 + 0.35 * abs(sin(b * TAU * 2.0 + n1 * TAU));
+    return clamp(0.55 * fine + 0.35 * streak + 0.10 * mp, 0.0, 1.0);
+}
+
+@compute @workgroup_size(16, 16)
+fn op_aniso_scratch(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let u = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let v = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let mode = P.dims.w;
+    let sc = max(P.p0.x, 4.0);
+    let ang = P.p0.y;
+    let dens = clamp(P.p0.z, 0.1, 2.0);
+    let len = clamp(P.p0.w, 0.1, 1.0);
+    let dep = clamp(P.p1.x, 0.05, 1.0);
+
+    var raw = 0.5;
+    if (mode == 0u) {
+        let q = rem_i32(i32(round(fract1(ang / 180.0) * 4.0)), 4);
+        if (q == 0) { raw = brush_axis_wgsl(u, v, sc, len, P.dims.z); }
+        else if (q == 1) { raw = brush_axis_wgsl(fract1(u + v), fract1(u - v), sc, len, P.dims.z); }
+        else if (q == 2) { raw = brush_axis_wgsl(v, u, sc, len, P.dims.z); }
+        else { raw = brush_axis_wgsl(fract1(u - v), fract1(u + v), sc, len, P.dims.z); }
+    } else if (mode == 2u) {
+        raw = 0.5 * (brush_axis_wgsl(u, v, sc, len, P.dims.z) + brush_axis_wgsl(v, u, sc, len, P.dims.z + 4099u));
+    } else {
+        let dx = abs(u - 0.5);
+        let dy = abs(v - 0.5);
+        let r = sqrt(dx * dx + dy * dy);
+        let rings = 0.5 + 0.5 * sin(r * sc * TAU * 3.0);
+        let rvar = torus_simplex(u, v, sc * 0.5, P.dims.z);
+        let groove = 0.5 + 0.5 * sin(r * sc * TAU * 6.0 + rvar * 2.0);
+        let ew = smoothstep(0.32, 0.5, max(dx, dy));
+        let se = 0.5 + 0.5 * (cos(u * TAU * 4.0) * cos(v * TAU * 4.0));
+        raw = mix(rings * 0.55 + groove * 0.35 + rvar * 0.10, se, ew * 0.35);
+    }
+    let micro = torus_simplex(u, v, sc * 1.8, P.dims.z + 881u);
+    let thr = clamp(1.0 - 0.12 * dens, 0.55, 0.96);
+    let cut = select(1.0, clamp((1.0 - micro) * 3.0, 0.45, 1.0), micro > thr);
+    out_s[gid.y * P.dims.x + gid.x] = clamp((0.5 + (raw - 0.5) * dep) * cut, 0.0, 1.0);
+}
+
+@compute @workgroup_size(16, 16)
+fn op_gradient(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let u = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let v = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let sc = max(round(P.p0.x), 1.0);
+    let uu = fract1(u * sc);
+    let vv = fract1(v * sc);
+    var res = 1.0 - abs(uu - 0.5) * 2.0;
+    if (P.dims.w == 1u) { res = clamp(1.0 - length(vec2<f32>(uu - 0.5, vv - 0.5)) * 2.0, 0.0, 1.0); }
+    else if (P.dims.w == 2u) { res = 1.0 - abs(vv - 0.5) * 2.0; }
+    else if (P.dims.w == 3u) { res = 0.5 - 0.5 * cos(uu * TAU); }
+    else if (P.dims.w == 4u) {
+        let cx = i32(floor(u * sc * 2.0));
+        let cy = i32(floor(v * sc * 2.0));
+        res = select(0.0, 1.0, ((cx + cy) & 1) == 0);
+    }
+    out_s[gid.y * P.dims.x + gid.x] = res;
+}
+
+@compute @workgroup_size(16, 16)
+fn op_shape(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let u = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let v = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let lx = fract1(u * f32(max(P.u_extra.x, 1u))) - 0.5;
+    let ly = fract1(v * f32(max(P.u_extra.y, 1u))) - 0.5;
+    let rad = P.p0.w * (PI / 180.0);
+    let px = lx * cos(rad) - ly * sin(rad);
+    let py = lx * sin(rad) + ly * cos(rad);
+    let r = clamp(P.p0.x, 0.05, 0.49);
+    let roundness = clamp(P.p0.y, 0.0, r * 0.9);
+    let fo = clamp(P.p0.z, 0.005, 0.45);
+    let kind = P.dims.w;
+    var sd = sqrt(px * px + py * py) - r;
+    if (kind == 1u) {
+        let b = r - roundness;
+        let q = abs(vec2<f32>(px, py)) - vec2<f32>(b, b);
+        sd = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - roundness;
+    } else if (kind == 2u) {
+        let n = f32(clamp(P.u_extra.z, 3u, 12u));
+        let an = PI / n;
+        let ang = atan2(py, px);
+        let a = ang - (floor((ang + PI) / (2.0 * an)) * 2.0 * an - PI + an);
+        sd = sqrt(px * px + py * py) * cos(a) - r * cos(an);
+    } else if (kind == 3u) {
+        let n = f32(clamp(P.u_extra.z, 3u, 12u));
+        sd = sqrt(px * px + py * py) - r * (0.65 + 0.35 * cos(atan2(py, px) * n));
+    } else if (kind == 4u) {
+        let h = r * 0.5;
+        let qy = py - clamp(py, -h, h);
+        sd = sqrt(px * px + qy * qy) - r * 0.45;
+    } else if (kind == 5u) {
+        out_s[gid.y * P.dims.x + gid.x] = clamp(1.0 - (px * px + py * py) / (r * r), 0.0, 1.0);
+        return;
+    } else if (kind == 6u) {
+        let s = sqrt(abs(px)) + sqrt(abs(py));
+        out_s[gid.y * P.dims.x + gid.x] = clamp(1.0 - (s * s) / (2.0 * r), 0.0, 1.0);
+        return;
+    }
+    out_s[gid.y * P.dims.x + gid.x] = 1.0 - smoothstep(-fo * 0.25, fo, sd);
+}
+
+// ---------- Filters & Physical Erosion ----------
+
+@compute @workgroup_size(16, 16)
+fn op_dir_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let m = in_s1[idx] - 0.5;
+    let rad = P.p0.y * (PI / 180.0);
+    let u = (f32(gid.x) + 0.5) / f32(P.dims.x) + cos(rad) * P.p0.x * m;
+    let v = (f32(gid.y) + 0.5) / f32(P.dims.y) + sin(rad) * P.p0.x * m;
+    if (P.dims.w == 1u) {
+        out_c[idx] = pack_rgba(c0_bilerp(u, v));
+    } else {
+        out_s[idx] = s0_bilerp(u, v);
+    }
+}
+
+@compute @workgroup_size(16, 16)
+fn op_slope_blur(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let w_f = f32(P.dims.x);
+    let h_f = f32(P.dims.y);
+    let inv_w = 1.0 / w_f;
+    let inv_h = 1.0 / h_f;
+    let steps = clamp(P.u_extra.x, 2u, 32u);
+    let step_scale = (P.p0.x / f32(steps)) * 10.0;
+    let mode = P.dims.w;
+    var cur_u = (f32(gid.x) + 0.5) * inv_w;
+    var cur_v = (f32(gid.y) + 0.5) * inv_h;
+    var acc = in_s0[gid.y * P.dims.x + gid.x];
+
+    for (var s = 0u; s < steps; s = s + 1u) {
+        let sx = i32(floor(fract1(cur_u) * w_f));
+        let sy = i32(floor(fract1(cur_v) * h_f));
+        let gx = s1_wrap(sx + 1, sy) - s1_wrap(sx - 1, sy);
+        let gy = s1_wrap(sx, sy + 1) - s1_wrap(sx, sy - 1);
+        cur_u += gx * step_scale;
+        cur_v += gy * step_scale;
+        let sv = s0_bilerp(cur_u, cur_v);
+        if (mode == 0u) { acc = min(acc, sv); }
+        else if (mode == 1u) { acc = max(acc, sv); }
+        else { acc += sv; }
+    }
+    if (mode == 2u) { acc /= f32(steps + 1u); }
+    out_s[gid.y * P.dims.x + gid.x] = clamp(acc, 0.0, 1.0);
+}
+
+@compute @workgroup_size(16, 16)
+fn op_histogram_scan(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let pos = clamp(P.p0.x, 0.0, 1.0);
+    let con = clamp(P.p0.y, 0.0, 0.999);
+    let hw = max(1.0 - con, 0.001) * 0.5;
+    var v = clamp((in_s0[idx] - (pos - hw)) / max(2.0 * hw, 1e-5), 0.0, 1.0);
+    if (P.dims.w != 0u) { v = 1.0 - v; }
+    out_s[idx] = v;
+}
+
+@compute @workgroup_size(16, 16)
+fn op_histogram_range(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let r = clamp(P.p0.x, 0.0, 1.0);
+    let p = clamp(P.p0.y, 0.0, 1.0);
+    let lo = clamp(p - r * 0.5, 0.0, 1.0);
+    let hi = clamp(p + r * 0.5, 0.0, 1.0);
+    out_s[idx] = clamp(mix(lo, hi, clamp(in_s0[idx], 0.0, 1.0)), 0.0, 1.0);
+}
+
+@compute @workgroup_size(16, 16)
+fn op_levels(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let t = clamp((in_s0[idx] - P.p0.x) / max(P.p0.y - P.p0.x, 1e-5), 0.0, 1.0);
+    let g = pow(t, 1.0 / clamp(P.p0.z, 0.05, 10.0));
+    out_s[idx] = clamp(mix(P.p0.w, P.p1.x, g), 0.0, 1.0);
+}
+
+@compute @workgroup_size(16, 16)
+fn op_curve(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let x = clamp(in_s0[idx], 0.0, 1.0);
+    let n = clamp(P.u_extra.w, 2u, 16u);
+    var seg = 0u;
+    for (var i = 0u; i < n - 1u; i = i + 1u) {
+        if (P.stops[i + 1u].x >= x) { seg = i; break; }
+        seg = i;
+    }
+    let x0 = P.stops[seg].x; let y0 = P.stops[seg].y;
+    let x1 = P.stops[seg + 1u].x; let y1 = P.stops[seg + 1u].y;
+    let h = max(x1 - x0, 1e-6);
+    let t = clamp((x - x0) / h, 0.0, 1.0);
+    let t2 = t * t; let t3 = t2 * t;
+    let m0 = select((y1 - P.stops[seg - 1u].y) / max(x1 - P.stops[seg - 1u].x, 1e-6), (y1 - y0) / h, seg == 0u);
+    let m1 = select((P.stops[seg + 2u].y - y0) / max(P.stops[seg + 2u].x - x0, 1e-6), (y1 - y0) / h, seg + 2u >= n);
+    let v = (2.0 * t3 - 3.0 * t2 + 1.0) * y0 + (t3 - 2.0 * t2 + t) * h * m0 + (-2.0 * t3 + 3.0 * t2) * y1 + (t3 - t2) * h * m1;
+    out_s[idx] = clamp(v, 0.0, 1.0);
+}
+
+// ---------- Periodic Jump Flooding Algorithm (JFA) for exact 2D Euclidean Bevel ----------
+
+@compute @workgroup_size(16, 16)
+fn op_jfa_init(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    if (in_s0[idx] <= 0.5) {
+        out_c[idx] = vec2<u32>(gid.x, gid.y);
+    } else {
+        out_c[idx] = vec2<u32>(0xffffffffu, 0xffffffffu);
+    }
+}
+
+@compute @workgroup_size(16, 16)
+fn op_jfa_step(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let step_i = i32(P.u_extra.x);
+    let w = i32(P.dims.x);
+    let h = i32(P.dims.y);
+    let xi = i32(gid.x);
+    let yi = i32(gid.y);
+    var best = vec2<u32>(0xffffffffu, 0xffffffffu);
+    var best_d2 = 1e30;
+
+    for (var oy = -1; oy <= 1; oy = oy + 1) {
+        for (var ox = -1; ox <= 1; ox = ox + 1) {
+            let s = in_c0[idx_wrap(xi + ox * step_i, yi + oy * step_i)];
+            if (s.x != 0xffffffffu) {
+                var dx = abs(f32(xi) - f32(s.x));
+                var dy = abs(f32(yi) - f32(s.y));
+                dx = min(dx, f32(w) - dx);
+                dy = min(dy, f32(h) - dy);
+                let d2 = dx * dx + dy * dy;
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    best = s;
+                }
+            }
+        }
+    }
+    out_c[gid.y * P.dims.x + gid.x] = best;
+}
+
+@compute @workgroup_size(16, 16)
+fn op_jfa_finish(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let s = in_c0[idx];
+    let max_d = max(clamp(P.p0.x, 0.002, 0.25) * f32(max(P.dims.x, P.dims.y)), 1.0);
+    var t = 1.0;
+    if (s.x != 0xffffffffu) {
+        var dx = abs(f32(gid.x) - f32(s.x));
+        var dy = abs(f32(gid.y) - f32(s.y));
+        dx = min(dx, f32(P.dims.x) - dx);
+        dy = min(dy, f32(P.dims.y) - dy);
+        t = clamp(sqrt(dx * dx + dy * dy) / max_d, 0.0, 1.0);
+    }
+    var outv = t;
+    if (P.dims.w == 1u) { outv = sqrt(max(1.0 - (1.0 - t) * (1.0 - t), 0.0)); }
+    else if (P.dims.w == 2u) { outv = floor(t * 4.0) / 4.0; }
+    out_s[idx] = outv;
+}
+
+// ---------- Separable Periodic Gaussian Blur ----------
+
+@compute @workgroup_size(16, 16)
+fn op_blur_sep(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let sigma = max(clamp(P.p0.x, 0.0005, 0.1) * f32(max(P.dims.x, P.dims.y)), 0.5);
+    let r_full = min(i32(ceil(sigma * 2.5)), 24);
+    let stride = select(1, 2, r_full > 12);
+    let r = r_full / stride;
+    let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+    let horiz = P.dims.w == 0u;
+    var acc = 0.0;
+    var wsum = 0.0;
+    let xi = i32(gid.x);
+    let yi = i32(gid.y);
+    for (var k = -r; k <= r; k = k + 1) {
+        let off = k * stride;
+        let wt = exp(-f32(off * off) * inv_2s2);
+        let sx = select(xi, xi + off, horiz);
+        let sy = select(yi + off, yi, horiz);
+        acc += s0_wrap(sx, sy) * wt;
+        wsum += wt;
+    }
+    out_s[gid.y * P.dims.x + gid.x] = acc / max(wsum, 1e-6);
+}
+
+// ---------- PBR Derivations: Normal, HBAO, Curvature, Weathering ----------
+
+@compute @workgroup_size(16, 16)
+fn op_height_to_normal(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let xi = i32(gid.x);
+    let yi = i32(gid.y);
+    let tl = s0_wrap(xi - 1, yi - 1); let t = s0_wrap(xi, yi - 1); let tr = s0_wrap(xi + 1, yi - 1);
+    let l  = s0_wrap(xi - 1, yi);                                  let r  = s0_wrap(xi + 1, yi);
+    let bl = s0_wrap(xi - 1, yi + 1); let b = s0_wrap(xi, yi + 1); let br = s0_wrap(xi + 1, yi + 1);
+    var dx = (tr + 2.0 * r + br - tl - 2.0 * l - bl) * 0.25;
+    var dy = (bl + 2.0 * b + br - tl - 2.0 * t - tr) * 0.25;
+    if (P.dims.w == 1u) {
+        dx = (3.0 * tr + 10.0 * r + 3.0 * br - 3.0 * tl - 10.0 * l - 3.0 * bl) * (1.0 / 16.0);
+        dy = (3.0 * bl + 10.0 * b + 3.0 * br - 3.0 * tl - 10.0 * t - 3.0 * tr) * (1.0 / 16.0);
+    }
+    let res_scale = max(sqrt(f32(max(P.dims.x, P.dims.y)) / 1024.0), 0.5);
+    let st = clamp(P.p0.x, 0.01, 40.0) * res_scale;
+    let y_sign = P.p0.y; // +1.0 OpenGL, -1.0 DirectX
+    let n = normalize(vec3<f32>(-dx * st, dy * st * y_sign, 1.0));
+    out_c[gid.y * P.dims.x + gid.x] = pack_rgba(vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0));
+}
+
+@compute @workgroup_size(16, 16)
+fn op_height_to_ao(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let h0 = in_s0[idx];
+    let dirs = clamp(P.u_extra.x, 4u, 24u);
+    let steps = clamp(P.u_extra.y, 3u, 16u);
+    let rad_px = max(clamp(P.p0.x, 0.004, 0.15) * f32(max(P.dims.x, P.dims.y)), 2.0);
+    let str_k = clamp(P.p0.y, 0.1, 4.0);
+    let bias = clamp(P.p0.z, 0.0, 0.25);
+    let h_scale = rad_px * 0.28;
+
+    var occ_sum = 0.0;
+    for (var d = 0u; d < dirs; d = d + 1u) {
+        let ang = (f32(d) / f32(dirs)) * TAU;
+        let dx = cos(ang);
+        let dy = sin(ang);
+        var max_sin = 0.0;
+        for (var s = 1u; s <= steps; s = s + 1u) {
+            let tf = f32(s) / f32(steps);
+            let r = max(tf * tf * rad_px, 1.0);
+            let sx = i32(round(f32(gid.x) + dx * r));
+            let sy = i32(round(f32(gid.y) + dy * r));
+            let dh = (s0_wrap(sx, sy) - h0) * h_scale - bias;
+            if (dh > 0.0) {
+                let se = (dh / sqrt(dh * dh + r * r)) * (1.0 - clamp(r / (rad_px * 1.15), 0.0, 1.0) * 0.45);
+                max_sin = max(max_sin, se);
+            }
+        }
+        occ_sum += max_sin;
+    }
+    out_s[idx] = clamp(1.0 - (occ_sum / f32(dirs)) * str_k, 0.08, 1.0);
+}
+
+@compute @workgroup_size(16, 16)
+fn op_curvature(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let xi = i32(gid.x);
+    let yi = i32(gid.y);
+    let r1 = max(i32(round(clamp(P.p0.x, 0.001, 0.08) * f32(max(P.dims.x, P.dims.y)))), 1);
+    let r2 = max(r1 * 2, 2);
+    let gain = clamp(P.p0.y, 0.1, 10.0) * 3.0;
+    let c = s0_wrap(xi, yi);
+    let avg1 = 0.25 * (s0_wrap(xi - r1, yi) + s0_wrap(xi + r1, yi) + s0_wrap(xi, yi - r1) + s0_wrap(xi, yi + r1));
+    let avg2 = 0.25 * (s0_wrap(xi - r2, yi - r2) + s0_wrap(xi + r2, yi - r2) + s0_wrap(xi - r2, yi + r2) + s0_wrap(xi + r2, yi + r2));
+    let lap = ((c - avg1) * 0.65 + (c - avg2) * 0.35) * gain;
+    var res = clamp(0.5 + lap, 0.0, 1.0);
+    if (P.dims.w == 1u) { res = clamp(lap * 1.8, 0.0, 1.0); }
+    else if (P.dims.w == 2u) { res = clamp(-lap * 1.8, 0.0, 1.0); }
+    out_s[gid.y * P.dims.x + gid.x] = res;
+}
+
+@compute @workgroup_size(16, 16)
+fn op_weathering(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let hv = in_s0[idx];
+    let aov = in_s1[idx];
+    let cv = in_s2[idx];
+    let u = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let v = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let amt = clamp(P.p0.x, 0.0, 1.0);
+    var res = 0.0;
+    if (P.dims.w == 0u) {
+        let n = eval_fbm_wgsl(u, v, 1u, 9.0, 4u, 2.0, 0.55, 0.06, P.dims.z);
+        let score = ((1.0 - aov) * 0.55 + (1.0 - hv) * 0.45) * 0.72 + n * 0.42 - max(cv - 0.5, 0.0) * 0.35;
+        res = clamp((score - (1.05 - amt * 0.85)) * 6.0, 0.0, 1.0);
+    } else if (P.dims.w == 1u) {
+        let au = u * TAU;
+        let av = v * TAU;
+        let ru = 12.0 / TAU;
+        let rv = 3.0 / TAU;
+        let s1 = simplex_4d(cos(au) * ru, sin(au) * ru, cos(av) * rv, sin(av) * rv, P.dims.z);
+        let s2 = simplex_4d(cos(au) * ru * 2.0, sin(au) * ru * 2.0, cos(av) * rv * 2.0, sin(av) * rv * 2.0, P.dims.z + 1013u);
+        let streak = s1 * 0.65 + s2 * 0.35;
+        let rust_patch = eval_fbm_wgsl(u, v, 1u, 5.0, 4u, 2.0, 0.5, 0.0, P.dims.z + 37u);
+        let cavity = max(0.5 - cv, 0.0) * 1.4 + (1.0 - aov) * 0.75;
+        res = clamp((cavity * 0.65 + streak * 0.35 + rust_patch * 0.35 - (1.08 - amt * 0.90)) * 5.0, 0.0, 1.0);
+    } else if (P.dims.w == 2u) {
+        res = clamp((amt * 0.65 - hv) * 18.0, 0.0, 1.0);
+    } else {
+        let n = eval_fbm_wgsl(u, v, 1u, 11.0, 3u, 2.0, 0.5, 0.0, P.dims.z);
+        res = clamp(((1.0 - aov) * 0.6 + (1.0 - hv) * 0.4 + n * 0.25 - (1.0 - amt * 0.75)) * 4.0, 0.0, 1.0);
+    }
+    out_s[idx] = res;
+}
+
+// ---------- Blend, Color Ramp, Transform, Math, Audit Fixes ----------
+
+fn blend_ch(va: f32, vb: f32, m: u32) -> f32 {
+    switch (m) {
+        case 1u: { return clamp(va + vb, 0.0, 1.0); }
+        case 2u: { return clamp(va - vb, 0.0, 1.0); }
+        case 3u: { return clamp(va * vb, 0.0, 1.0); }
+        case 4u: { return clamp(1.0 - (1.0 - va) * (1.0 - vb), 0.0, 1.0); }
+        case 5u: { return clamp(select(1.0 - 2.0 * (1.0 - va) * (1.0 - vb), 2.0 * va * vb, va < 0.5), 0.0, 1.0); }
+        case 6u: { return min(va, vb); }
+        case 7u: { return max(va, vb); }
+        case 8u: { return clamp((1.0 - 2.0 * vb) * va * va + 2.0 * vb * va, 0.0, 1.0); }
+        default: { return vb; }
+    }
+}
+
+@compute @workgroup_size(16, 16)
+fn op_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let mode = P.dims.w;
+    let is_color = P.u_extra.x != 0u;
+    let has_mask = P.u_extra.y != 0u;
+    let a_is_col = (P.u_extra.z & 1u) != 0u;
+    let b_is_col = (P.u_extra.z & 2u) != 0u;
+    let op = clamp(P.p0.x, 0.0, 1.0);
+    let c_sharp = clamp(P.p0.y, 0.05, 1.0);
+    let mv = select(1.0, in_s2[idx], has_mask);
+
+    if (is_color) {
+        let pa = select(vec4<f32>(vec3<f32>(in_s0[idx]), 1.0), unpack_rgba(in_c0[idx]), a_is_col);
+        let pb = select(vec4<f32>(vec3<f32>(in_s1[idx]), 1.0), unpack_rgba(in_c1[idx]), b_is_col);
+        var t = mv * op;
+        if (mode == 9u) {
+            let ha = dot(pa.xyz, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let hb = dot(pb.xyz, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let hm = select(0.5, mv, has_mask);
+            t = clamp(((hb + hm) - (ha + (1.0 - hm))) / c_sharp * 0.5 + 0.5, 0.0, 1.0) * op;
+        }
+        let blended_rgb = select(vec3<f32>(blend_ch(pa.x, pb.x, mode), blend_ch(pa.y, pb.y, mode), blend_ch(pa.z, pb.z, mode)), pb.xyz, mode == 9u);
+        out_c[idx] = pack_rgba(vec4<f32>(mix(pa.xyz, blended_rgb, t), 1.0));
+    } else {
+        let va = in_s0[idx];
+        let vb = in_s1[idx];
+        if (mode == 9u) {
+            let hm = select(0.5, mv, has_mask);
+            let t = clamp(((vb + hm) - (va + (1.0 - hm))) / c_sharp * 0.5 + 0.5, 0.0, 1.0) * op;
+            out_s[idx] = mix(va, vb, t);
+        } else {
+            out_s[idx] = mix(va, blend_ch(va, vb, mode), mv * op);
+        }
+    }
+}
+
+@compute @workgroup_size(16, 16)
+fn op_color_ramp(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let t = clamp(in_s0[idx], 0.0, 1.0);
+    let n = clamp(P.u_extra.w, 1u, 16u);
+    var rgb = P.stops[0u].xyz;
+    if (t >= P.stops[n - 1u].w) {
+        rgb = P.stops[n - 1u].xyz;
+    } else if (t > P.stops[0u].w) {
+        for (var i = 0u; i < n - 1u; i = i + 1u) {
+            let p0 = P.stops[i].w;
+            let p1 = P.stops[i + 1u].w;
+            if (t >= p0 && t <= p1) {
+                let f = clamp((t - p0) / max(p1 - p0, 1e-6), 0.0, 1.0);
+                rgb = mix(P.stops[i].xyz, P.stops[i + 1u].xyz, f);
+                break;
+            }
+        }
+    }
+    out_c[idx] = pack_rgba(vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+}
+
+@compute @workgroup_size(16, 16)
+fn op_transform(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let u0 = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let v0 = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let r90 = P.u_extra.x & 3u;
+    var ru = u0; var rv = v0;
+    if (r90 == 1u) { ru = 1.0 - v0; rv = u0; }
+    else if (r90 == 2u) { ru = 1.0 - u0; rv = 1.0 - v0; }
+    else if (r90 == 3u) { ru = v0; rv = 1.0 - u0; }
+    let u = fract1(ru * max(round(P.p0.z), 1.0) + P.p0.x);
+    let v = fract1(rv * max(round(P.p0.w), 1.0) + P.p0.y);
+    if (P.dims.w == 1u) { out_c[idx] = pack_rgba(c0_bilerp(u, v)); }
+    else { out_s[idx] = s0_bilerp(u, v); }
+}
+
+@compute @workgroup_size(16, 16)
+fn op_invert(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    if (P.dims.w == 1u) {
+        let c = unpack_rgba(in_c0[idx]);
+        out_c[idx] = pack_rgba(vec4<f32>(vec3<f32>(1.0) - c.xyz, c.w));
+    } else {
+        out_s[idx] = clamp(1.0 - in_s0[idx], 0.0, 1.0);
+    }
+}
+
+@compute @workgroup_size(16, 16)
+fn op_math(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let va = in_s0[idx];
+    let vb = select(P.p0.x, in_s1[idx], P.u_extra.x != 0u);
+    var res = va;
+    switch (P.dims.w) {
+        case 0u: { res = va + vb; }
+        case 1u: { res = va - vb; }
+        case 2u: { res = va * vb; }
+        case 3u: { res = va / max(vb, 1e-5); }
+        case 4u: { res = pow(max(va, 0.0), vb); }
+        case 5u: { res = min(va, vb); }
+        case 6u: { res = max(va, vb); }
+        case 7u: { res = abs(va - 0.5) * 2.0; }
+        case 8u: { res = clamp(va, P.p0.y, P.p0.z); }
+        case 9u: { res = smoothstep(P.p0.y, P.p0.z, va); }
+        default: { res = va; }
+    }
+    out_s[idx] = clamp(res, 0.0, 1.0);
+}
+
+@compute @workgroup_size(16, 16)
+fn op_pbr_clamp(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let p = unpack_rgba(in_c0[idx]);
+    let m = select(0.0, in_s0[idx], P.u_extra.x != 0u);
+    let lo = select(max(P.p0.x, 0.025), max(0.50, P.p0.x), m >= 0.5);
+    let hi = select(min(P.p0.y, 0.86), min(0.98, max(P.p0.y, 0.98)), m >= 0.5);
+    let luma = max(dot(p.xyz, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-6);
+    var rgb = p.xyz;
+    if (luma < lo) {
+        rgb = select(clamp(p.xyz * (lo / luma), vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(lo), luma < 0.002);
+    } else if (luma > hi) {
+        rgb = p.xyz * (hi / luma);
+    }
+    out_c[idx] = pack_rgba(vec4<f32>(rgb, 1.0));
+}
+
+@compute @workgroup_size(16, 16)
+fn op_normal_normalize(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let p = unpack_rgba(in_c0[idx]);
+    let nx = p.x * 2.0 - 1.0;
+    let ny = p.y * 2.0 - 1.0;
+    let nz = max(p.z * 2.0 - 1.0, clamp(P.p0.x, 0.1, 0.95));
+    let n = normalize(vec3<f32>(nx, ny, nz));
+    out_c[idx] = pack_rgba(vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0));
+}
+
+@compute @workgroup_size(16, 16)
+fn op_seam_fix(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let w = P.dims.x;
+    let h = P.dims.y;
+    let bx = clamp(u32(round(f32(w) * clamp(P.p0.x, 0.01, 0.25))), 2u, w / 4u);
+    let by = clamp(u32(round(f32(h) * clamp(P.p0.x, 0.01, 0.25))), 2u, h / 4u);
+    let dx = min(gid.x, w - 1u - gid.x);
+    let dy = min(gid.y, h - 1u - gid.y);
+    let tx = select(1.0, 0.5 * (1.0 - cos(f32(dx) / f32(bx) * PI)), dx < bx);
+    let ty = select(1.0, 0.5 * (1.0 - cos(f32(dy) / f32(by) * PI)), dy < by);
+    let ox = w - 1u - gid.x;
+    let oy = h - 1u - gid.y;
+    if (P.dims.w == 1u) {
+        let a = unpack_rgba(in_c0[idx]);
+        let b = unpack_rgba(in_c0[gid.y * w + ox]);
+        let mx = mix(0.5 * (a + b), a, tx);
+        let c = unpack_rgba(in_c0[oy * w + gid.x]);
+        let d = unpack_rgba(in_c0[oy * w + ox]);
+        let m2 = mix(0.5 * (c + d), c, tx);
+        out_c[idx] = pack_rgba(mix(0.5 * (mx + m2), mx, ty));
+    } else {
+        let a = in_s0[idx];
+        let b = in_s0[gid.y * w + ox];
+        let mx = mix(0.5 * (a + b), a, tx);
+        let c = in_s0[oy * w + gid.x];
+        let d = in_s0[oy * w + ox];
+        let m2 = mix(0.5 * (c + d), c, tx);
+        out_s[idx] = mix(0.5 * (mx + m2), mx, ty);
+    }
+}
+
+@compute @workgroup_size(16, 16)
+fn op_scalar_to_color(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let v = in_s0[idx];
+    out_c[idx] = pack_rgba(vec4<f32>(v, v, v, 1.0));
+}
+
+@compute @workgroup_size(16, 16)
+fn op_color_to_scalar(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let c = unpack_rgba(in_c0[idx]);
+    out_s[idx] = dot(c.xyz, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// Pack roughness(R), metallic(G), ao(B), height(A) into one compact vec2<u32> f16 buffer for fast 4K readback!
+@compute @workgroup_size(16, 16)
+fn op_pack_rmah(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    // in_s0 = roughness, in_s1 = metallic, in_s2 = ao
+    out_c[idx] = pack_rgba(vec4<f32>(in_s0[idx], in_s1[idx], in_s2[idx], 1.0));
+}

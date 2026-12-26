@@ -1,0 +1,1595 @@
+//! Cross-platform `wgpu` (Metal / Vulkan / DX12) GPU Compute DAG Evaluator.
+//! Features:
+//! - Persistent `OnceLock<GpuContext>` (zero repeated device/shader init across runs)
+//! - Single unified BindGroupLayout + dynamic uniform offsets
+//! - Topological GPU buffer liveness pooling (minimal VRAM footprint even at 4K)
+//! - Exact periodic Jump Flooding Algorithm (JFA) for 2D Euclidean Bevel on GPU
+//! - Packed f16 RGBA (vec2<u32>) for 2x memory bandwidth + full f32 scalar height precision
+
+#[cfg(feature = "gpu")]
+mod inner {
+    use crate::dsl::{ArgVal, MaterialGraph, NodeDef};
+    use crate::image::{ColorBuf, NormalFormat, PbrMaps, ScalarBuf};
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    const UNIFORM_STRIDE: u64 = 512; // >= 336 bytes and aligned to 256-byte min_uniform_buffer_offset_alignment
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct GpuParams {
+        dims: [u32; 4],
+        u_extra: [u32; 4],
+        p0: [f32; 4],
+        p1: [f32; 4],
+        p2: [f32; 4],
+        stops: [[f32; 4]; 16],
+    }
+
+    impl Default for GpuParams {
+        fn default() -> Self {
+            Self {
+                dims: [0; 4],
+                u_extra: [0; 4],
+                p0: [0.0; 4],
+                p1: [0.0; 4],
+                p2: [0.0; 4],
+                stops: [[0.0; 4]; 16],
+            }
+        }
+    }
+
+    impl GpuParams {
+        fn as_bytes(&self) -> &[u8] {
+            unsafe {
+                std::slice::from_raw_parts(
+                    (self as *const Self) as *const u8,
+                    std::mem::size_of::<Self>(),
+                )
+            }
+        }
+    }
+
+    struct CachedBuffers {
+        w: u32,
+        h: u32,
+        s_bufs: Vec<wgpu::Buffer>,
+        c_bufs: Vec<wgpu::Buffer>,
+        st_alb: wgpu::Buffer,
+        st_nrm: wgpu::Buffer,
+        st_rma: wgpu::Buffer,
+        st_hgt: wgpu::Buffer,
+    }
+
+    struct GpuContext {
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        backend_name: String,
+        bgl: wgpu::BindGroupLayout,
+        pl: wgpu::PipelineLayout,
+        shader: wgpu::ShaderModule,
+        pipelines: Mutex<HashMap<&'static str, wgpu::ComputePipeline>>,
+        buf_cache: Mutex<Option<CachedBuffers>>,
+        dummy_s_ro: wgpu::Buffer,
+        dummy_s_rw: wgpu::Buffer,
+        dummy_c_ro: wgpu::Buffer,
+        dummy_c_rw: wgpu::Buffer,
+    }
+
+    static GPU_CTX: OnceLock<Result<GpuContext, String>> = OnceLock::new();
+
+    fn get_ctx() -> Result<&'static GpuContext, String> {
+        GPU_CTX
+            .get_or_init(|| {
+                let instance = wgpu::Instance::new(
+                    wgpu::InstanceDescriptor::new_without_display_handle(),
+                );
+                let adapter = pollster::block_on(instance.request_adapter(
+                    &wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::HighPerformance,
+                        compatible_surface: None,
+                        force_fallback_adapter: false,
+                        ..Default::default()
+                    },
+                ))
+                .map_err(|e| format!("no GPU adapter: {e:?}"))?;
+
+                let info = adapter.get_info();
+                let backend_name = format!("gpu-{:?}", info.backend).to_ascii_lowercase();
+                let limits = adapter.limits();
+
+                let (device, queue) = pollster::block_on(adapter.request_device(
+                    &wgpu::DeviceDescriptor {
+                        label: Some("rugor-gpu"),
+                        required_features: wgpu::Features::empty(),
+                        required_limits: limits,
+                        ..Default::default()
+                    },
+                ))
+                .map_err(|e| format!("request_device failed: {e}"))?;
+
+                let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("rugor-bgl"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: true,
+                                min_binding_size: std::num::NonZeroU64::new(
+                                    std::mem::size_of::<GpuParams>() as u64,
+                                ),
+                            },
+                            count: None,
+                        },
+                        storage_entry(1, true),
+                        storage_entry(2, true),
+                        storage_entry(3, true),
+                        storage_entry(4, true),
+                        storage_entry(5, true),
+                        storage_entry(6, false),
+                        storage_entry(7, false),
+                    ],
+                });
+
+                let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("rugor-pl"),
+                    bind_group_layouts: &[Some(&bgl)],
+                    immediate_size: 0,
+                });
+
+                let _guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("rugor-wgsl"),
+                    source: wgpu::ShaderSource::Wgsl(include_str!("shaders.wgsl").into()),
+                });
+                if let Some(err) = pollster::block_on(_guard.pop()) {
+                    let info = pollster::block_on(shader.get_compilation_info());
+                    let mut detail = format!("WGSL shader error: {err}");
+                    for m in &info.messages {
+                        detail.push_str(&format!("\n  {:?}: {}", m.location, m.message));
+                    }
+                    return Err(detail);
+                }
+
+                let mk_dummy = |lbl: &str| {
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some(lbl),
+                        size: 16,
+                        usage: wgpu::BufferUsages::STORAGE,
+                        mapped_at_creation: false,
+                    })
+                };
+                let dummy_s_ro = mk_dummy("dummy-s-ro");
+                let dummy_s_rw = mk_dummy("dummy-s-rw");
+                let dummy_c_ro = mk_dummy("dummy-c-ro");
+                let dummy_c_rw = mk_dummy("dummy-c-rw");
+
+                Ok(GpuContext {
+                    device,
+                    queue,
+                    backend_name,
+                    bgl,
+                    pl,
+                    shader,
+                    pipelines: Mutex::new(HashMap::new()),
+                    buf_cache: Mutex::new(None),
+                    dummy_s_ro,
+                    dummy_s_rw,
+                    dummy_c_ro,
+                    dummy_c_rw,
+                })
+            })
+            .as_ref()
+            .map_err(|e| e.clone())
+    }
+
+    fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+        wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }
+    }
+
+    impl GpuContext {
+        fn get_pipeline(&self, entry: &'static str) -> wgpu::ComputePipeline {
+            let mut map = self.pipelines.lock().unwrap();
+            if let Some(p) = map.get(entry) {
+                return p.clone();
+            }
+            let pipe = self
+                .device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: Some(&self.pl),
+                    module: &self.shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+            map.insert(entry, pipe.clone());
+            pipe
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum SlotKind {
+        Scalar,
+        Color,
+    }
+
+    #[derive(Clone, Copy)]
+    struct NodeSlot {
+        kind: SlotKind,
+        pool_idx: usize,
+    }
+
+    struct DispatchSpec {
+        entry: &'static str,
+        params: GpuParams,
+        in_s0: Option<usize>,
+        in_s1: Option<usize>,
+        in_s2: Option<usize>,
+        in_c0: Option<usize>,
+        in_c1: Option<usize>,
+        out_s: Option<usize>,
+        out_c: Option<usize>,
+    }
+
+    struct PoolTracker {
+        scalar_total: usize,
+        scalar_free: Vec<usize>,
+        color_total: usize,
+        color_free: Vec<usize>,
+    }
+
+    impl PoolTracker {
+        fn new() -> Self {
+            Self {
+                scalar_total: 0,
+                scalar_free: Vec::new(),
+                color_total: 0,
+                color_free: Vec::new(),
+            }
+        }
+
+        fn alloc_s(&mut self) -> usize {
+            if let Some(i) = self.scalar_free.pop() {
+                i
+            } else {
+                let i = self.scalar_total;
+                self.scalar_total += 1;
+                i
+            }
+        }
+
+        fn free_s(&mut self, i: usize) {
+            self.scalar_free.push(i);
+        }
+
+        fn alloc_c(&mut self) -> usize {
+            if let Some(i) = self.color_free.pop() {
+                i
+            } else {
+                let i = self.color_total;
+                self.color_total += 1;
+                i
+            }
+        }
+
+        fn free_c(&mut self, i: usize) {
+            self.color_free.push(i);
+        }
+    }
+
+    pub fn is_available() -> bool {
+        get_ctx().is_ok()
+    }
+
+    pub fn backend_label() -> String {
+        match get_ctx() {
+            Ok(c) => c.backend_name.clone(),
+            Err(_) => "cpu-simd".to_string(),
+        }
+    }
+
+    /// Evaluate the full PBR node graph natively on GPU using `wgpu` Metal/Vulkan/DX12 compute.
+    pub fn evaluate_gpu(
+        graph: &MaterialGraph,
+        res_override: Option<u32>,
+    ) -> Result<PbrMaps, String> {
+        let ctx = get_ctx()?;
+        let t0 = Instant::now();
+
+        let order = graph.topo_order()?;
+        let res = res_override.unwrap_or(graph.res);
+        let w = res;
+        let h = res;
+        let live = graph.live_nodes();
+
+        // Filter topological order to live nodes
+        let active_indices: Vec<usize> = order
+            .into_iter()
+            .filter(|&idx| live.contains(&graph.nodes[idx].id))
+            .collect();
+
+        // Compute last consumer step for buffer liveness pooling
+        let out_ids: HashSet<&str> = [
+            graph.output.albedo.as_str(),
+            graph.output.normal.as_str(),
+            graph.output.roughness.as_str(),
+            graph.output.metallic.as_str(),
+            graph.output.height.as_str(),
+            graph.output.ao.as_str(),
+        ]
+        .into_iter()
+        .collect();
+
+        let mut last_use: HashMap<&str, usize> = HashMap::new();
+        for (step, &node_idx) in active_indices.iter().enumerate() {
+            for dep in graph.nodes[node_idx].input_refs() {
+                last_use.insert(dep, step);
+            }
+        }
+        for &oid in &out_ids {
+            last_use.insert(oid, usize::MAX);
+        }
+
+        // Plan all dispatches & buffer pool assignments
+        let mut pool = PoolTracker::new();
+        let mut slots: HashMap<String, NodeSlot> = HashMap::new();
+        let mut dispatches: Vec<DispatchSpec> = Vec::with_capacity(active_indices.len() + 12);
+
+        for (step, &node_idx) in active_indices.iter().enumerate() {
+            let node = &graph.nodes[node_idx];
+            let slot = plan_node(
+                node,
+                w,
+                h,
+                graph.seed,
+                graph.normal_format,
+                &slots,
+                &mut pool,
+                &mut dispatches,
+            )?;
+            slots.insert(node.id.clone(), slot);
+
+            // Release dead intermediate buffers immediately after their last consumer
+            for dep in node.input_refs() {
+                if last_use.get(dep).copied() == Some(step)
+                    && let Some(s) = slots.get(dep)
+                {
+                    match s.kind {
+                        SlotKind::Scalar => pool.free_s(s.pool_idx),
+                        SlotKind::Color => pool.free_c(s.pool_idx),
+                    }
+                }
+            }
+        }
+
+        // Ensure final outputs have the right types (Color for albedo/normal, Scalar for r/m/h/ao)
+        let ensure_color = |id: &str,
+                            slots: &HashMap<String, NodeSlot>,
+                            pool: &mut PoolTracker,
+                            dispatches: &mut Vec<DispatchSpec>|
+         -> Result<usize, String> {
+            let s = slots.get(id).ok_or_else(|| format!("missing output '{id}'"))?;
+            match s.kind {
+                SlotKind::Color => Ok(s.pool_idx),
+                SlotKind::Scalar => {
+                    let out_c = pool.alloc_c();
+                    let params = GpuParams {
+                        dims: [w, h, 0, 0],
+                        ..Default::default()
+                    };
+                    dispatches.push(DispatchSpec {
+                        entry: "op_scalar_to_color",
+                        params,
+                        in_s0: Some(s.pool_idx),
+                        in_s1: None,
+                        in_s2: None,
+                        in_c0: None,
+                        in_c1: None,
+                        out_s: None,
+                        out_c: Some(out_c),
+                    });
+                    Ok(out_c)
+                }
+            }
+        };
+
+        let ensure_scalar = |id: &str,
+                             slots: &HashMap<String, NodeSlot>,
+                             pool: &mut PoolTracker,
+                             dispatches: &mut Vec<DispatchSpec>|
+         -> Result<usize, String> {
+            let s = slots.get(id).ok_or_else(|| format!("missing output '{id}'"))?;
+            match s.kind {
+                SlotKind::Scalar => Ok(s.pool_idx),
+                SlotKind::Color => {
+                    let out_s = pool.alloc_s();
+                    let params = GpuParams {
+                        dims: [w, h, 0, 0],
+                        ..Default::default()
+                    };
+                    dispatches.push(DispatchSpec {
+                        entry: "op_color_to_scalar",
+                        params,
+                        in_s0: None,
+                        in_s1: None,
+                        in_s2: None,
+                        in_c0: Some(s.pool_idx),
+                        in_c1: None,
+                        out_s: Some(out_s),
+                        out_c: None,
+                    });
+                    Ok(out_s)
+                }
+            }
+        };
+
+        let alb_c = ensure_color(&graph.output.albedo, &slots, &mut pool, &mut dispatches)?;
+        let nrm_c = ensure_color(&graph.output.normal, &slots, &mut pool, &mut dispatches)?;
+        let rgh_s = ensure_scalar(&graph.output.roughness, &slots, &mut pool, &mut dispatches)?;
+        let met_s = ensure_scalar(&graph.output.metallic, &slots, &mut pool, &mut dispatches)?;
+        let hgt_s = ensure_scalar(&graph.output.height, &slots, &mut pool, &mut dispatches)?;
+        let ao_s = ensure_scalar(&graph.output.ao, &slots, &mut pool, &mut dispatches)?;
+
+        // Pack (roughness, metallic, ao) into one compact f16 RGBA buffer for fast 4K readback!
+        let rma_c = pool.alloc_c();
+        {
+            let params = GpuParams {
+                dims: [w, h, 0, 0],
+                ..Default::default()
+            };
+            dispatches.push(DispatchSpec {
+                entry: "op_pack_rmah",
+                params,
+                in_s0: Some(rgh_s),
+                in_s1: Some(met_s),
+                in_s2: Some(ao_s),
+                in_c0: None,
+                in_c1: None,
+                out_s: None,
+                out_c: Some(rma_c),
+            });
+        }
+
+        // Reuse or grow persistent GPU buffer pool for current resolution (eliminates Metal alloc/page-fault stalls!)
+        let px_count = (w as u64) * (h as u64);
+        let s_bytes = px_count * 4;
+        let c_bytes = px_count * 8;
+
+        let mut cache_guard = ctx.buf_cache.lock().unwrap();
+        let need_rebuild = match cache_guard.as_ref() {
+            Some(c) => c.w != w || c.h != h,
+            None => true,
+        };
+        if need_rebuild {
+            let mk_staging = |label: &str, size: u64| {
+                ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                })
+            };
+            *cache_guard = Some(CachedBuffers {
+                w,
+                h,
+                s_bufs: Vec::new(),
+                c_bufs: Vec::new(),
+                st_alb: mk_staging("st-albedo", c_bytes),
+                st_nrm: mk_staging("st-normal", c_bytes),
+                st_rma: mk_staging("st-rma", c_bytes),
+                st_hgt: mk_staging("st-height", s_bytes),
+            });
+        }
+        let cached = cache_guard.as_mut().unwrap();
+        while cached.s_bufs.len() < pool.scalar_total {
+            let i = cached.s_bufs.len();
+            cached.s_bufs.push(ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("pool-s-{i}")),
+                size: s_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+        }
+        while cached.c_bufs.len() < pool.color_total {
+            let i = cached.c_bufs.len();
+            cached.c_bufs.push(ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("pool-c-{i}")),
+                size: c_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+        }
+        let s_bufs = &cached.s_bufs;
+        let c_bufs = &cached.c_bufs;
+        let st_alb = &cached.st_alb;
+        let st_nrm = &cached.st_nrm;
+        let st_rma = &cached.st_rma;
+        let st_hgt = &cached.st_hgt;
+
+        // Pack all dispatch uniforms into ONE contiguous buffer
+        let mut uni_bytes = vec![0u8; (dispatches.len().max(1) as u64 * UNIFORM_STRIDE) as usize];
+        for (i, d) in dispatches.iter().enumerate() {
+            let off = i * UNIFORM_STRIDE as usize;
+            let src = d.params.as_bytes();
+            uni_bytes[off..off + src.len()].copy_from_slice(src);
+        }
+        let uni_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rugor-uniforms"),
+            size: uni_bytes.len() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        ctx.queue.write_buffer(&uni_buf, 0, &uni_bytes);
+
+        // Record entire DAG into ONE CommandEncoder
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rugor-dag"),
+            });
+
+        let wg_x = w.div_ceil(16);
+        let wg_y = h.div_ceil(16);
+
+        for (i, d) in dispatches.iter().enumerate() {
+            let pipe = ctx.get_pipeline(d.entry);
+            let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &ctx.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &uni_buf,
+                            offset: 0,
+                            size: std::num::NonZeroU64::new(
+                                std::mem::size_of::<GpuParams>() as u64,
+                            ),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: d
+                            .in_s0
+                            .map(|idx| s_bufs[idx].as_entire_binding())
+                            .unwrap_or_else(|| ctx.dummy_s_ro.as_entire_binding()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: d
+                            .in_s1
+                            .map(|idx| s_bufs[idx].as_entire_binding())
+                            .unwrap_or_else(|| ctx.dummy_s_ro.as_entire_binding()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: d
+                            .in_s2
+                            .map(|idx| s_bufs[idx].as_entire_binding())
+                            .unwrap_or_else(|| ctx.dummy_s_ro.as_entire_binding()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: d
+                            .in_c0
+                            .map(|idx| c_bufs[idx].as_entire_binding())
+                            .unwrap_or_else(|| ctx.dummy_c_ro.as_entire_binding()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: d
+                            .in_c1
+                            .map(|idx| c_bufs[idx].as_entire_binding())
+                            .unwrap_or_else(|| ctx.dummy_c_ro.as_entire_binding()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: d
+                            .out_s
+                            .map(|idx| s_bufs[idx].as_entire_binding())
+                            .unwrap_or_else(|| ctx.dummy_s_rw.as_entire_binding()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: d
+                            .out_c
+                            .map(|idx| c_bufs[idx].as_entire_binding())
+                            .unwrap_or_else(|| ctx.dummy_c_rw.as_entire_binding()),
+                    },
+                ],
+            });
+
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(d.entry),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipe);
+            pass.set_bind_group(0, &bg, &[(i as u32) * (UNIFORM_STRIDE as u32)]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+
+        // Copy final outputs to staging buffers
+        encoder.copy_buffer_to_buffer(&c_bufs[alb_c], 0, st_alb, 0, c_bytes);
+        encoder.copy_buffer_to_buffer(&c_bufs[nrm_c], 0, st_nrm, 0, c_bytes);
+        encoder.copy_buffer_to_buffer(&c_bufs[rma_c], 0, st_rma, 0, c_bytes);
+        encoder.copy_buffer_to_buffer(&s_bufs[hgt_s], 0, st_hgt, 0, s_bytes);
+
+        ctx.queue.submit(std::iter::once(encoder.finish()));
+
+        // Map all 4 staging buffers concurrently & poll once!
+        let sl_alb = st_alb.slice(..);
+        let sl_nrm = st_nrm.slice(..);
+        let sl_rma = st_rma.slice(..);
+        let sl_hgt = st_hgt.slice(..);
+
+        sl_alb.map_async(wgpu::MapMode::Read, |_| {});
+        sl_nrm.map_async(wgpu::MapMode::Read, |_| {});
+        sl_rma.map_async(wgpu::MapMode::Read, |_| {});
+        sl_hgt.map_async(wgpu::MapMode::Read, |_| {});
+
+        ctx.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| format!("gpu poll failed: {e}"))?;
+        let kernel_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let v_alb = sl_alb
+            .get_mapped_range()
+            .map_err(|e| format!("map albedo failed: {e}"))?;
+        let v_nrm = sl_nrm
+            .get_mapped_range()
+            .map_err(|e| format!("map normal failed: {e}"))?;
+        let v_rma = sl_rma
+            .get_mapped_range()
+            .map_err(|e| format!("map rma failed: {e}"))?;
+        let v_hgt = sl_hgt
+            .get_mapped_range()
+            .map_err(|e| format!("map height failed: {e}"))?;
+
+        let n_px = (w as usize) * (h as usize);
+        let (albedo_data, normal_data, (rough_data, metal_data, ao_data), height_data) =
+            std::thread::scope(|s| {
+                let t1 = s.spawn(|| unpack_f16_rgba_fast(&v_alb, n_px));
+                let t2 = s.spawn(|| unpack_f16_rgba_fast(&v_nrm, n_px));
+                let t3 = s.spawn(|| unpack_f16_rma_fast(&v_rma, n_px));
+                let t4 = s.spawn(|| {
+                    let mut h = Vec::with_capacity(n_px);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            v_hgt.as_ptr(),
+                            h.as_mut_ptr() as *mut u8,
+                            n_px * 4,
+                        );
+                        h.set_len(n_px);
+                    }
+                    h
+                });
+                (
+                    t1.join().unwrap(),
+                    t2.join().unwrap(),
+                    t3.join().unwrap(),
+                    t4.join().unwrap(),
+                )
+            });
+
+        drop(v_alb);
+        drop(v_nrm);
+        drop(v_rma);
+        drop(v_hgt);
+        st_alb.unmap();
+        st_nrm.unmap();
+        st_rma.unmap();
+        st_hgt.unmap();
+
+        Ok(PbrMaps {
+            name: graph.name.clone(),
+            width: w,
+            height_px: h,
+            normal_format: graph.normal_format,
+            albedo: ColorBuf {
+                width: w,
+                height: h,
+                data: albedo_data,
+            },
+            normal: ColorBuf {
+                width: w,
+                height: h,
+                data: normal_data,
+            },
+            roughness: ScalarBuf {
+                width: w,
+                height: h,
+                data: rough_data,
+            },
+            metallic: ScalarBuf {
+                width: w,
+                height: h,
+                data: metal_data,
+            },
+            height: ScalarBuf {
+                width: w,
+                height: h,
+                data: height_data,
+            },
+            ao: ScalarBuf {
+                width: w,
+                height: h,
+                data: ao_data,
+            },
+            backend: ctx.backend_name.clone(),
+            compute_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            kernel_ms,
+        })
+    }
+
+    #[inline(always)]
+    fn f16_to_f32(bits: u16) -> f32 {
+        let sign = ((bits as u32) & 0x8000) << 16;
+        let exp = ((bits as u32) >> 10) & 0x1f;
+        let frac = (bits as u32) & 0x03ff;
+        if exp == 0 {
+            if frac == 0 {
+                return f32::from_bits(sign);
+            }
+            let mut f = frac;
+            let mut e = 127 - 14;
+            while (f & 0x0400) == 0 {
+                f <<= 1;
+                e -= 1;
+            }
+            f &= 0x03ff;
+            return f32::from_bits(sign | (e << 23) | (f << 13));
+        } else if exp == 31 {
+            return f32::from_bits(sign | 0x7f80_0000 | (frac << 13));
+        }
+        f32::from_bits(sign | ((exp + (127 - 15)) << 23) | (frac << 13))
+    }
+
+    fn unpack_f16_rgba_fast(raw: &[u8], n_px: usize) -> Vec<[f32; 4]> {
+        let mut out: Vec<[f32; 4]> = Vec::with_capacity(n_px);
+        let spare = &mut out.spare_capacity_mut()[..n_px];
+        let chunk = n_px.div_ceil(2);
+        std::thread::scope(|s| {
+            for (ci, dst) in spare.chunks_mut(chunk).enumerate() {
+                let start = ci * chunk;
+                let src = &raw[start * 8..(start + dst.len()) * 8];
+                s.spawn(move || {
+                    for (i, slot) in dst.iter_mut().enumerate() {
+                        let o = i * 8;
+                        let r = u16::from_le_bytes([src[o], src[o + 1]]);
+                        let g = u16::from_le_bytes([src[o + 2], src[o + 3]]);
+                        let b = u16::from_le_bytes([src[o + 4], src[o + 5]]);
+                        let a = u16::from_le_bytes([src[o + 6], src[o + 7]]);
+                        slot.write([f16_to_f32(r), f16_to_f32(g), f16_to_f32(b), f16_to_f32(a)]);
+                    }
+                });
+            }
+        });
+        unsafe { out.set_len(n_px); }
+        out
+    }
+
+    fn unpack_f16_rma_fast(raw: &[u8], n_px: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let mut rough: Vec<f32> = Vec::with_capacity(n_px);
+        let mut metal: Vec<f32> = Vec::with_capacity(n_px);
+        let mut ao: Vec<f32> = Vec::with_capacity(n_px);
+        let r_sp = &mut rough.spare_capacity_mut()[..n_px];
+        let m_sp = &mut metal.spare_capacity_mut()[..n_px];
+        let a_sp = &mut ao.spare_capacity_mut()[..n_px];
+        let chunk = n_px.div_ceil(2);
+        std::thread::scope(|s| {
+            let (r0, r1) = r_sp.split_at_mut(chunk.min(n_px));
+            let (m0, m1) = m_sp.split_at_mut(chunk.min(n_px));
+            let (a0, a1) = a_sp.split_at_mut(chunk.min(n_px));
+            let src0 = &raw[0..r0.len() * 8];
+            let src1 = &raw[r0.len() * 8..n_px * 8];
+            s.spawn(move || {
+                for i in 0..r0.len() {
+                    let o = i * 8;
+                    r0[i].write(f16_to_f32(u16::from_le_bytes([src0[o], src0[o + 1]])));
+                    m0[i].write(f16_to_f32(u16::from_le_bytes([src0[o + 2], src0[o + 3]])));
+                    a0[i].write(f16_to_f32(u16::from_le_bytes([src0[o + 4], src0[o + 5]])));
+                }
+            });
+            s.spawn(move || {
+                for i in 0..r1.len() {
+                    let o = i * 8;
+                    r1[i].write(f16_to_f32(u16::from_le_bytes([src1[o], src1[o + 1]])));
+                    m1[i].write(f16_to_f32(u16::from_le_bytes([src1[o + 2], src1[o + 3]])));
+                    a1[i].write(f16_to_f32(u16::from_le_bytes([src1[o + 4], src1[o + 5]])));
+                }
+            });
+        });
+        unsafe {
+            rough.set_len(n_px);
+            metal.set_len(n_px);
+            ao.set_len(n_px);
+        }
+        (rough, metal, ao)
+    }
+
+    fn get_scalar_input(
+        node: &NodeDef,
+        key: &str,
+        slots: &HashMap<String, NodeSlot>,
+        pool: &mut PoolTracker,
+        dispatches: &mut Vec<DispatchSpec>,
+        w: u32,
+        h: u32,
+    ) -> Result<(usize, Option<usize>), String> {
+        let id = node
+            .get_ref(key)
+            .ok_or_else(|| format!("node '{}' ({}) requires input '{key}'", node.id, node.op))?;
+        let s = slots
+            .get(id)
+            .ok_or_else(|| format!("node '{}' missing dep '{id}'", node.id))?;
+        match s.kind {
+            SlotKind::Scalar => Ok((s.pool_idx, None)),
+            SlotKind::Color => {
+                let tmp = pool.alloc_s();
+                let params = GpuParams {
+                    dims: [w, h, 0, 0],
+                    ..Default::default()
+                };
+                dispatches.push(DispatchSpec {
+                    entry: "op_color_to_scalar",
+                    params,
+                    in_s0: None,
+                    in_s1: None,
+                    in_s2: None,
+                    in_c0: Some(s.pool_idx),
+                    in_c1: None,
+                    out_s: Some(tmp),
+                    out_c: None,
+                });
+                Ok((tmp, Some(tmp)))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_node(
+        node: &NodeDef,
+        w: u32,
+        h: u32,
+        base_seed: u32,
+        mat_nf: NormalFormat,
+        slots: &HashMap<String, NodeSlot>,
+        pool: &mut PoolTracker,
+        dispatches: &mut Vec<DispatchSpec>,
+    ) -> Result<NodeSlot, String> {
+        let seed = base_seed.wrapping_add(node.get_u32("seed", 0));
+        let mut params = GpuParams {
+            dims: [w, h, seed, 0],
+            ..Default::default()
+        };
+
+        fn push_s(
+            entry: &'static str,
+            params: GpuParams,
+            in_s0: Option<usize>,
+            in_s1: Option<usize>,
+            in_s2: Option<usize>,
+            in_c0: Option<usize>,
+            pool: &mut PoolTracker,
+            dispatches: &mut Vec<DispatchSpec>,
+        ) -> NodeSlot {
+            let out_s = pool.alloc_s();
+            dispatches.push(DispatchSpec {
+                entry,
+                params,
+                in_s0,
+                in_s1,
+                in_s2,
+                in_c0,
+                in_c1: None,
+                out_s: Some(out_s),
+                out_c: None,
+            });
+            NodeSlot {
+                kind: SlotKind::Scalar,
+                pool_idx: out_s,
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn push_c(
+            entry: &'static str,
+            params: GpuParams,
+            in_s0: Option<usize>,
+            in_s1: Option<usize>,
+            in_s2: Option<usize>,
+            in_c0: Option<usize>,
+            in_c1: Option<usize>,
+            pool: &mut PoolTracker,
+            dispatches: &mut Vec<DispatchSpec>,
+        ) -> NodeSlot {
+            let out_c = pool.alloc_c();
+            dispatches.push(DispatchSpec {
+                entry,
+                params,
+                in_s0,
+                in_s1,
+                in_s2,
+                in_c0,
+                in_c1,
+                out_s: None,
+                out_c: Some(out_c),
+            });
+            NodeSlot {
+                kind: SlotKind::Color,
+                pool_idx: out_c,
+            }
+        }
+
+        match node.op.as_str() {
+            "constant" => {
+                let v = match node.get_arg("value").or_else(|| node.get_arg("_0")) {
+                    Some(ArgVal::Float(f)) => *f,
+                    _ => 0.5,
+                };
+                params.p0[0] = v;
+                Ok(push_s("op_constant", params, None, None, None, None, pool, dispatches))
+            }
+            "color" => {
+                let rgb = match node.get_arg("value").or_else(|| node.get_arg("_0")) {
+                    Some(ArgVal::Color(c)) => *c,
+                    _ => node.get_color("value", [0.5, 0.5, 0.5]),
+                };
+                params.p0 = [rgb[0], rgb[1], rgb[2], 1.0];
+                Ok(push_c("op_color", params, None, None, None, None, None, pool, dispatches))
+            }
+            "perlin" => {
+                params.p0[0] = node.get_f32("scale", 8.0);
+                Ok(push_s("op_perlin", params, None, None, None, None, pool, dispatches))
+            }
+            "simplex" => {
+                params.p0[0] = node.get_f32("scale", 8.0);
+                Ok(push_s("op_simplex", params, None, None, None, None, pool, dispatches))
+            }
+            "fbm" => {
+                params.dims[3] = match node.get_str("mode", "simplex").to_ascii_lowercase().as_str() {
+                    "perlin" => 0,
+                    "ridged" => 2,
+                    "billow" => 3,
+                    _ => 1,
+                };
+                params.u_extra[0] = node.get_u32("octaves", 5);
+                params.p0 = [
+                    node.get_f32("scale", 6.0),
+                    node.get_f32("lacunarity", 2.0),
+                    node.get_f32("gain", 0.5),
+                    node.get_f32("warp", 0.0),
+                ];
+                Ok(push_s("op_fbm", params, None, None, None, None, pool, dispatches))
+            }
+            "voronoi" => {
+                let sc = node.get_f32("scale", 8.0);
+                params.p0 = [
+                    node.get_f32("scale_x", sc),
+                    node.get_f32("scale_y", sc),
+                    node.get_f32("jitter", 0.85),
+                    0.0,
+                ];
+                params.dims[3] = match node.get_str("mode", "f1").to_ascii_lowercase().as_str() {
+                    "f2" => 1,
+                    "f2_f1" | "cracks" | "edge" | "distance_to_edge" => 2,
+                    "cell_id" | "id" | "cells" => 3,
+                    "smooth_f1" | "smooth" => 4,
+                    _ => 0,
+                };
+                params.u_extra[1] = match node.get_str("metric", "euclidean").to_ascii_lowercase().as_str() {
+                    "manhattan" | "l1" => 1,
+                    "chebyshev" | "linf" => 2,
+                    _ => 0,
+                };
+                Ok(push_s("op_voronoi", params, None, None, None, None, pool, dispatches))
+            }
+            "tile_gen" => {
+                params.dims[3] = match node.get_str("pattern", "brick").to_ascii_lowercase().as_str() {
+                    "herringbone" | "parquet" => 1,
+                    "hex" | "hexagon" => 2,
+                    "scales" | "shingles" | "fish_scales" => 3,
+                    "grid" | "pavers" | "square" => 4,
+                    _ => 0,
+                };
+                params.u_extra[0] = node.get_u32("tiles_x", 6);
+                params.u_extra[1] = node.get_u32("tiles_y", 12);
+                params.u_extra[2] = match node.get_str("out", "height").to_ascii_lowercase().as_str() {
+                    "id" | "cell_id" => 1,
+                    "mask" => 2,
+                    _ => 0,
+                };
+                params.p0 = [
+                    node.get_f32("mortar", 0.05),
+                    node.get_f32("bevel", 0.06),
+                    node.get_f32("offset", 0.5),
+                    node.get_f32("rand_height", 0.25),
+                ];
+                params.p1 = [
+                    node.get_f32("rand_rot", 0.0),
+                    node.get_f32("rand_scale", 0.0),
+                    node.get_f32("damage", 0.0),
+                    0.0,
+                ];
+                Ok(push_s("op_tile_gen", params, None, None, None, None, pool, dispatches))
+            }
+            "weave" => {
+                params.dims[3] = match node.get_str("pattern", "twill").to_ascii_lowercase().as_str() {
+                    "plain" => 0,
+                    "satin" => 2,
+                    "basket" => 3,
+                    _ => 1,
+                };
+                params.u_extra[0] = node.get_u32("threads_x", 24);
+                params.u_extra[1] = node.get_u32("threads_y", 24);
+                params.p0 = [
+                    node.get_f32("width", 0.86),
+                    node.get_f32("arch", 0.65),
+                    node.get_f32("twist", 0.2),
+                    node.get_f32("gap", 0.04),
+                ];
+                Ok(push_s("op_weave", params, None, None, None, None, pool, dispatches))
+            }
+            "aniso_scratch" => {
+                params.dims[3] = match node.get_str("mode", "linear").to_ascii_lowercase().as_str() {
+                    "concentric" | "radial" | "lathe" => 1,
+                    "crosshatch" | "cross" => 2,
+                    _ => 0,
+                };
+                params.p0 = [
+                    node.get_f32("scale", 24.0),
+                    node.get_f32("angle", 0.0),
+                    node.get_f32("density", 0.6),
+                    node.get_f32("length", 0.7),
+                ];
+                params.p1[0] = node.get_f32("depth", 0.45);
+                Ok(push_s("op_aniso_scratch", params, None, None, None, None, pool, dispatches))
+            }
+            "gradient" => {
+                params.dims[3] = match node.get_str("mode", "linear").to_ascii_lowercase().as_str() {
+                    "radial" => 1,
+                    "axial" => 2,
+                    "saw" => 3,
+                    "checker" => 4,
+                    _ => 0,
+                };
+                params.p0[0] = node.get_f32("scale", 1.0);
+                Ok(push_s("op_gradient", params, None, None, None, None, pool, dispatches))
+            }
+            "shape" => {
+                params.dims[3] = match node.get_str("kind", "circle").to_ascii_lowercase().as_str() {
+                    "square" | "box" => 1,
+                    "polygon" => 2,
+                    "star" => 3,
+                    "capsule" => 4,
+                    "paraboloid" => 5,
+                    "thorn" => 6,
+                    _ => 0,
+                };
+                params.u_extra[0] = node.get_u32("repeat_x", 4);
+                params.u_extra[1] = node.get_u32("repeat_y", 4);
+                params.u_extra[2] = node.get_u32("sides", 6);
+                params.p0 = [
+                    node.get_f32("radius", 0.35),
+                    node.get_f32("roundness", 0.05),
+                    node.get_f32("falloff", 0.04),
+                    node.get_f32("rotation", 0.0),
+                ];
+                Ok(push_s("op_shape", params, None, None, None, None, pool, dispatches))
+            }
+            "dir_warp" => {
+                let src_id = node.get_ref("src").ok_or("dir_warp requires src")?;
+                let src = *slots.get(src_id).ok_or("dir_warp missing src")?;
+                let (wm, tmp) = get_scalar_input(node, "warp_map", slots, pool, dispatches, w, h)?;
+                params.p0[0] = node.get_f32("intensity", 0.04);
+                params.p0[1] = node.get_f32("angle", 0.0);
+                let out = match src.kind {
+                    SlotKind::Color => {
+                        params.dims[3] = 1;
+                        push_c("op_dir_warp", params, None, Some(wm), None, Some(src.pool_idx), None, pool, dispatches)
+                    }
+                    SlotKind::Scalar => {
+                        params.dims[3] = 0;
+                        push_s("op_dir_warp", params, Some(src.pool_idx), Some(wm), None, None, pool, dispatches)
+                    }
+                };
+                if let Some(t) = tmp {
+                    pool.free_s(t);
+                }
+                Ok(out)
+            }
+            "slope_blur" => {
+                let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
+                let (s1, t1) = get_scalar_input(node, "slope", slots, pool, dispatches, w, h)?;
+                params.p0[0] = node.get_f32("intensity", 0.02);
+                params.u_extra[0] = node.get_u32("samples", 10);
+                params.dims[3] = match node.get_str("mode", "min").to_ascii_lowercase().as_str() {
+                    "max" => 1,
+                    "blur" | "avg" => 2,
+                    _ => 0,
+                };
+                let out = push_s("op_slope_blur", params, Some(s0), Some(s1), None, None, pool, dispatches);
+                if let Some(t) = t0 { pool.free_s(t); }
+                if let Some(t) = t1 { pool.free_s(t); }
+                Ok(out)
+            }
+            "histogram_scan" => {
+                let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
+                params.p0[0] = node.get_f32("position", 0.5);
+                params.p0[1] = node.get_f32("contrast", 0.5);
+                let inv = node.get_f32("invert", 0.0) > 0.5
+                    || node.get_str("invert", "false").eq_ignore_ascii_case("true");
+                params.dims[3] = u32::from(inv);
+                let out = push_s("op_histogram_scan", params, Some(s0), None, None, None, pool, dispatches);
+                if let Some(t) = t0 { pool.free_s(t); }
+                Ok(out)
+            }
+            "histogram_range" => {
+                let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
+                params.p0[0] = node.get_f32("range", 0.5);
+                params.p0[1] = node.get_f32("position", 0.5);
+                let out = push_s("op_histogram_range", params, Some(s0), None, None, None, pool, dispatches);
+                if let Some(t) = t0 { pool.free_s(t); }
+                Ok(out)
+            }
+            "levels" => {
+                let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
+                params.p0 = [
+                    node.get_f32("in_low", 0.0),
+                    node.get_f32("in_high", 1.0),
+                    node.get_f32("gamma", 1.0),
+                    node.get_f32("out_low", 0.0),
+                ];
+                params.p1[0] = node.get_f32("out_high", 1.0);
+                let out = push_s("op_levels", params, Some(s0), None, None, None, pool, dispatches);
+                if let Some(t) = t0 { pool.free_s(t); }
+                Ok(out)
+            }
+            "curve" => {
+                let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
+                let mut pts = node.get_curve("points");
+                pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+                if pts.is_empty() {
+                    pts = vec![(0.0, 0.0), (1.0, 1.0)];
+                }
+                if pts.first().unwrap().0 > 0.0 {
+                    pts.insert(0, (0.0, pts[0].1));
+                }
+                if pts.last().unwrap().0 < 1.0 {
+                    pts.push((1.0, pts.last().unwrap().1));
+                }
+                let n = pts.len().min(16);
+                params.u_extra[3] = n as u32;
+                for (i, &(x, y)) in pts.iter().take(n).enumerate() {
+                    params.stops[i] = [x, y, 0.0, 0.0];
+                }
+                let out = push_s("op_curve", params, Some(s0), None, None, None, pool, dispatches);
+                if let Some(t) = t0 { pool.free_s(t); }
+                Ok(out)
+            }
+            "bevel" => {
+                let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
+                let dist = node.get_f32("distance", 0.03);
+                let smooth = node.get_f32("smoothness", 0.005);
+                let prof = match node.get_str("profile", "round").to_ascii_lowercase().as_str() {
+                    "round" | "smooth" => 1u32,
+                    "step" => 2u32,
+                    _ => 0u32,
+                };
+                // Periodic Jump Flooding Algorithm (JFA) on 2 ping-pong color buffers!
+                let mut c_a = pool.alloc_c();
+                let mut c_b = pool.alloc_c();
+                dispatches.push(DispatchSpec {
+                    entry: "op_jfa_init",
+                    params,
+                    in_s0: Some(s0),
+                    in_s1: None,
+                    in_s2: None,
+                    in_c0: None,
+                    in_c1: None,
+                    out_s: None,
+                    out_c: Some(c_a),
+                });
+                let max_r = (dist.clamp(0.002, 0.25) * w.max(h) as f32).ceil() as u32;
+                let mut step = max_r.next_power_of_two().min(w.max(h) / 2).max(1);
+                while step >= 1 {
+                    let mut sp = params;
+                    sp.u_extra[0] = step;
+                    dispatches.push(DispatchSpec {
+                        entry: "op_jfa_step",
+                        params: sp,
+                        in_s0: None,
+                        in_s1: None,
+                        in_s2: None,
+                        in_c0: Some(c_a),
+                        in_c1: None,
+                        out_s: None,
+                        out_c: Some(c_b),
+                    });
+                    std::mem::swap(&mut c_a, &mut c_b);
+                    if step == 1 {
+                        break;
+                    }
+                    step /= 2;
+                }
+                let mut fp = params;
+                fp.p0[0] = dist;
+                fp.dims[3] = prof;
+                let bev_s = pool.alloc_s();
+                dispatches.push(DispatchSpec {
+                    entry: "op_jfa_finish",
+                    params: fp,
+                    in_s0: None,
+                    in_s1: None,
+                    in_s2: None,
+                    in_c0: Some(c_a),
+                    in_c1: None,
+                    out_s: Some(bev_s),
+                    out_c: None,
+                });
+                pool.free_c(c_a);
+                pool.free_c(c_b);
+                if let Some(t) = t0 { pool.free_s(t); }
+
+                if smooth > 0.001 {
+                    let mid = pool.alloc_s();
+                    let final_s = pool.alloc_s();
+                    let mut bh = params;
+                    bh.p0[0] = smooth * 0.5;
+                    bh.dims[3] = 0;
+                    dispatches.push(DispatchSpec {
+                        entry: "op_blur_sep",
+                        params: bh,
+                        in_s0: Some(bev_s),
+                        in_s1: None,
+                        in_s2: None,
+                        in_c0: None,
+                        in_c1: None,
+                        out_s: Some(mid),
+                        out_c: None,
+                    });
+                    let mut bv = bh;
+                    bv.dims[3] = 1;
+                    dispatches.push(DispatchSpec {
+                        entry: "op_blur_sep",
+                        params: bv,
+                        in_s0: Some(mid),
+                        in_s1: None,
+                        in_s2: None,
+                        in_c0: None,
+                        in_c1: None,
+                        out_s: Some(final_s),
+                        out_c: None,
+                    });
+                    pool.free_s(bev_s);
+                    pool.free_s(mid);
+                    Ok(NodeSlot { kind: SlotKind::Scalar, pool_idx: final_s })
+                } else {
+                    Ok(NodeSlot { kind: SlotKind::Scalar, pool_idx: bev_s })
+                }
+            }
+            "blur" => {
+                let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
+                let rad = node.get_f32("radius", 0.006);
+                let mid = pool.alloc_s();
+                let final_s = pool.alloc_s();
+                params.p0[0] = rad;
+                params.dims[3] = 0;
+                dispatches.push(DispatchSpec {
+                    entry: "op_blur_sep",
+                    params,
+                    in_s0: Some(s0),
+                    in_s1: None,
+                    in_s2: None,
+                    in_c0: None,
+                    in_c1: None,
+                    out_s: Some(mid),
+                    out_c: None,
+                });
+                let mut pv = params;
+                pv.dims[3] = 1;
+                dispatches.push(DispatchSpec {
+                    entry: "op_blur_sep",
+                    params: pv,
+                    in_s0: Some(mid),
+                    in_s1: None,
+                    in_s2: None,
+                    in_c0: None,
+                    in_c1: None,
+                    out_s: Some(final_s),
+                    out_c: None,
+                });
+                pool.free_s(mid);
+                if let Some(t) = t0 { pool.free_s(t); }
+                Ok(NodeSlot { kind: SlotKind::Scalar, pool_idx: final_s })
+            }
+            "height_to_normal" => {
+                let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
+                params.dims[3] = u32::from(node.get_str("kernel", "scharr").eq_ignore_ascii_case("scharr"));
+                params.p0[0] = node.get_f32("strength", 3.5);
+                let fmt = node
+                    .get_ref("format")
+                    .and_then(NormalFormat::from_str_name)
+                    .unwrap_or(mat_nf);
+                params.p0[1] = match fmt {
+                    NormalFormat::OpenGl => 1.0,
+                    NormalFormat::DirectX => -1.0,
+                };
+                let out = push_c("op_height_to_normal", params, Some(s0), None, None, None, None, pool, dispatches);
+                if let Some(t) = t0 { pool.free_s(t); }
+                Ok(out)
+            }
+            "height_to_ao" => {
+                let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
+                params.u_extra[0] = node.get_u32("directions", 10);
+                params.u_extra[1] = node.get_u32("steps", 8);
+                params.p0 = [
+                    node.get_f32("radius", 0.03),
+                    node.get_f32("strength", 1.15),
+                    node.get_f32("bias", 0.02),
+                    0.0,
+                ];
+                let out = push_s("op_height_to_ao", params, Some(s0), None, None, None, pool, dispatches);
+                if let Some(t) = t0 { pool.free_s(t); }
+                Ok(out)
+            }
+            "curvature" => {
+                let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
+                params.p0[0] = node.get_f32("radius", 0.008);
+                params.p0[1] = node.get_f32("intensity", 1.5);
+                params.dims[3] = match node.get_str("mode", "laplacian").to_ascii_lowercase().as_str() {
+                    "convex" | "edge_wear" => 1,
+                    "cavity" | "concave" => 2,
+                    _ => 0,
+                };
+                let out = push_s("op_curvature", params, Some(s0), None, None, None, pool, dispatches);
+                if let Some(t) = t0 { pool.free_s(t); }
+                Ok(out)
+            }
+            "weathering" => {
+                let (sh, th) = get_scalar_input(node, "height", slots, pool, dispatches, w, h)?;
+                let (sa, ta) = get_scalar_input(node, "ao", slots, pool, dispatches, w, h)?;
+                let (sc, tc) = get_scalar_input(node, "curv", slots, pool, dispatches, w, h)?;
+                params.dims[3] = match node.get_str("kind", "moss").to_ascii_lowercase().as_str() {
+                    "rust" => 1,
+                    "water" | "puddle" => 2,
+                    "dust" | "dirt" => 3,
+                    _ => 0,
+                };
+                params.p0[0] = node.get_f32("amount", 0.35);
+                let out = push_s("op_weathering", params, Some(sh), Some(sa), Some(sc), None, pool, dispatches);
+                if let Some(t) = th { pool.free_s(t); }
+                if let Some(t) = ta { pool.free_s(t); }
+                if let Some(t) = tc { pool.free_s(t); }
+                Ok(out)
+            }
+            "blend" => {
+                let a_id = node.get_ref("a").ok_or("blend requires a")?;
+                let b_id = node.get_ref("b").ok_or("blend requires b")?;
+                let sa = *slots.get(a_id).ok_or("blend missing a")?;
+                let sb = *slots.get(b_id).ok_or("blend missing b")?;
+                let (mask_idx, tm) = if node.get_ref("mask").is_some() {
+                    let (mi, t) = get_scalar_input(node, "mask", slots, pool, dispatches, w, h)?;
+                    (Some(mi), t)
+                } else {
+                    (None, None)
+                };
+                params.dims[3] = match node.get_str("mode", "mix").to_ascii_lowercase().as_str() {
+                    "add" => 1,
+                    "sub" | "subtract" => 2,
+                    "mul" | "multiply" => 3,
+                    "screen" => 4,
+                    "overlay" => 5,
+                    "min" | "darken" => 6,
+                    "max" | "lighten" => 7,
+                    "soft_light" => 8,
+                    "height_blend" => 9,
+                    _ => 0,
+                };
+                let is_col = matches!(sa.kind, SlotKind::Color) || matches!(sb.kind, SlotKind::Color);
+                params.u_extra[0] = u32::from(is_col);
+                params.u_extra[1] = u32::from(mask_idx.is_some());
+                params.u_extra[2] = u32::from(matches!(sa.kind, SlotKind::Color))
+                    | (u32::from(matches!(sb.kind, SlotKind::Color)) << 1);
+                params.p0[0] = node.get_f32("opacity", 1.0);
+                params.p0[1] = node.get_f32("contrast", 0.2);
+
+                let in_s0 = matches!(sa.kind, SlotKind::Scalar).then_some(sa.pool_idx);
+                let in_s1 = matches!(sb.kind, SlotKind::Scalar).then_some(sb.pool_idx);
+                let in_c0 = matches!(sa.kind, SlotKind::Color).then_some(sa.pool_idx);
+                let in_c1 = matches!(sb.kind, SlotKind::Color).then_some(sb.pool_idx);
+
+                let out = if is_col {
+                    push_c("op_blend", params, in_s0, in_s1, mask_idx, in_c0, in_c1, pool, dispatches)
+                } else {
+                    push_s("op_blend", params, in_s0, in_s1, mask_idx, None, pool, dispatches)
+                };
+                if let Some(t) = tm { pool.free_s(t); }
+                Ok(out)
+            }
+            "color_ramp" => {
+                let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
+                let mut stops = node.get_stops("stops");
+                stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let n = stops.len().clamp(1, 16);
+                params.u_extra[3] = n as u32;
+                for (i, &(pos, rgb)) in stops.iter().take(n).enumerate() {
+                    params.stops[i] = [rgb[0], rgb[1], rgb[2], pos];
+                }
+                let out = push_c("op_color_ramp", params, Some(s0), None, None, None, None, pool, dispatches);
+                if let Some(t) = t0 { pool.free_s(t); }
+                Ok(out)
+            }
+            "transform" => {
+                let src_id = node.get_ref("src").ok_or("transform requires src")?;
+                let src = *slots.get(src_id).ok_or("transform missing src")?;
+                params.p0 = [
+                    node.get_f32("offset_x", 0.0),
+                    node.get_f32("offset_y", 0.0),
+                    node.get_f32("tile_x", 1.0),
+                    node.get_f32("tile_y", 1.0),
+                ];
+                params.u_extra[0] = (node.get_f32("rot_90", 0.0).round() as i32).rem_euclid(4) as u32;
+                match src.kind {
+                    SlotKind::Color => {
+                        params.dims[3] = 1;
+                        Ok(push_c("op_transform", params, None, None, None, Some(src.pool_idx), None, pool, dispatches))
+                    }
+                    SlotKind::Scalar => {
+                        params.dims[3] = 0;
+                        Ok(push_s("op_transform", params, Some(src.pool_idx), None, None, None, pool, dispatches))
+                    }
+                }
+            }
+            "invert" => {
+                let src_id = node.get_ref("src").ok_or("invert requires src")?;
+                let src = *slots.get(src_id).ok_or("invert missing src")?;
+                match src.kind {
+                    SlotKind::Color => {
+                        params.dims[3] = 1;
+                        Ok(push_c("op_invert", params, None, None, None, Some(src.pool_idx), None, pool, dispatches))
+                    }
+                    SlotKind::Scalar => {
+                        params.dims[3] = 0;
+                        Ok(push_s("op_invert", params, Some(src.pool_idx), None, None, None, pool, dispatches))
+                    }
+                }
+            }
+            "math" => {
+                let key_a = if node.get_ref("a").is_some() { "a" } else { "src" };
+                let (s0, t0) = get_scalar_input(node, key_a, slots, pool, dispatches, w, h)?;
+                let (s1, t1) = if node.get_ref("b").is_some() {
+                    let (b, t) = get_scalar_input(node, "b", slots, pool, dispatches, w, h)?;
+                    (Some(b), t)
+                } else {
+                    (None, None)
+                };
+                params.u_extra[0] = u32::from(s1.is_some());
+                params.dims[3] = match node.get_str("op", "mul").to_ascii_lowercase().as_str() {
+                    "add" => 0,
+                    "sub" => 1,
+                    "mul" => 2,
+                    "div" => 3,
+                    "pow" => 4,
+                    "min" => 5,
+                    "max" => 6,
+                    "abs" => 7,
+                    "clamp" => 8,
+                    "smoothstep" => 9,
+                    _ => 2,
+                };
+                params.p0 = [
+                    node.get_f32("value", 1.0),
+                    node.get_f32("min", 0.0),
+                    node.get_f32("max", 1.0),
+                    0.0,
+                ];
+                let out = push_s("op_math", params, Some(s0), s1, None, None, pool, dispatches);
+                if let Some(t) = t0 { pool.free_s(t); }
+                if let Some(t) = t1 { pool.free_s(t); }
+                Ok(out)
+            }
+            "pbr_clamp" => {
+                let src_id = node.get_ref("src").ok_or("pbr_clamp requires src")?;
+                let src = *slots.get(src_id).ok_or("pbr_clamp missing src")?;
+                let (src_c, tmp_c) = match src.kind {
+                    SlotKind::Color => (src.pool_idx, None),
+                    SlotKind::Scalar => {
+                        let c = pool.alloc_c();
+                        dispatches.push(DispatchSpec {
+                            entry: "op_scalar_to_color",
+                            params,
+                            in_s0: Some(src.pool_idx),
+                            in_s1: None,
+                            in_s2: None,
+                            in_c0: None,
+                            in_c1: None,
+                            out_s: None,
+                            out_c: Some(c),
+                        });
+                        (c, Some(c))
+                    }
+                };
+                let (met_s, tm) = if node.get_ref("metallic").is_some() {
+                    let (m, t) = get_scalar_input(node, "metallic", slots, pool, dispatches, w, h)?;
+                    (Some(m), t)
+                } else {
+                    (None, None)
+                };
+                params.u_extra[0] = u32::from(met_s.is_some());
+                params.p0[0] = node.get_f32("min_luma", 0.03);
+                params.p0[1] = node.get_f32("max_luma", 0.85);
+                let out = push_c("op_pbr_clamp", params, met_s, None, None, Some(src_c), None, pool, dispatches);
+                if let Some(t) = tmp_c { pool.free_c(t); }
+                if let Some(t) = tm { pool.free_s(t); }
+                Ok(out)
+            }
+            "normal_normalize" => {
+                let src_id = node.get_ref("src").ok_or("normal_normalize requires src")?;
+                let src = *slots.get(src_id).ok_or("normal_normalize missing src")?;
+                params.p0[0] = node.get_f32("min_z", 0.15);
+                Ok(push_c(
+                    "op_normal_normalize",
+                    params,
+                    None,
+                    None,
+                    None,
+                    Some(src.pool_idx),
+                    None,
+                    pool,
+                    dispatches,
+                ))
+            }
+            "seam_fix" => {
+                let src_id = node.get_ref("src").ok_or("seam_fix requires src")?;
+                let src = *slots.get(src_id).ok_or("seam_fix missing src")?;
+                params.p0[0] = node.get_f32("width", 0.06);
+                match src.kind {
+                    SlotKind::Color => {
+                        params.dims[3] = 1;
+                        Ok(push_c("op_seam_fix", params, None, None, None, Some(src.pool_idx), None, pool, dispatches))
+                    }
+                    SlotKind::Scalar => {
+                        params.dims[3] = 0;
+                        Ok(push_s("op_seam_fix", params, Some(src.pool_idx), None, None, None, pool, dispatches))
+                    }
+                }
+            }
+            other => Err(format!("unsupported gpu op '{other}'")),
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+pub use inner::{backend_label, evaluate_gpu, is_available};
+
+#[cfg(not(feature = "gpu"))]
+pub fn is_available() -> bool {
+    false
+}
+
+#[cfg(not(feature = "gpu"))]
+pub fn backend_label() -> String {
+    "cpu-simd (lite)".to_string()
+}
+
+#[cfg(not(feature = "gpu"))]
+pub fn evaluate_gpu(
+    _graph: &crate::dsl::MaterialGraph,
+    _res_override: Option<u32>,
+) -> Result<crate::image::PbrMaps, String> {
+    Err("built in lite mode without GPU support".to_string())
+}

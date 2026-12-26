@@ -1,0 +1,399 @@
+//! Rugor CLI — Zero-dependency command-line interface & MCP server for procedural 4K PBR synthesis.
+
+use rugor::audit::{audit_pbr_maps, autofix_graph};
+use rugor::dsl::{all_op_specs, parse_rgm, MaterialGraph};
+use rugor::export::{export_pbr_maps, sanitize_name, ExportOptions};
+use rugor::presets::{find_preset, PRESETS};
+use rugor::preview::{render_contact_sheet_png, render_material_ball_png, render_tiled_2x2_png};
+use rugor::{evaluate, EvalBackend};
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process;
+use std::time::Instant;
+
+fn print_help() {
+    println!(
+        r#"rugor {} — AI-Native Pure-Rust GPU Procedural 4K PBR Material Node Engine
+Backend: {}
+
+USAGE:
+  rugor <COMMAND> [OPTIONS]
+
+COMMANDS:
+  generate  Evaluate .rgm or --preset and export 6-channel PBR maps (PNG/EXR/ORM/.glb)
+  eval      Run deterministic PBR physics & seamless-MSE audit (with optional --autofix)
+  preview   Render Cook-Torrance GGX raytraced studio material ball + 2x2 tiled & 6-ch sheets
+  patch     Semantically patch parameters (<node>.<param>=<val>) in a .rgm graph
+  bench     Benchmark 1K/2K/4K PBR synthesis speed across GPU & CPU SIMD backends
+  presets   List built-in AAA procedural PBR presets (use --dump <id> to print .rgm DSL)
+  ops       List all supported procedural node ops & parameters
+  fmt       Format and validate a .rgm material file
+  mcp       Start the Slim 5-tool MCP JSON-RPC 2.0 stdio server
+
+COMMON OPTIONS:
+  -i, --input <file.rgm>   Input .rgm material graph
+  --preset <id>            Use built-in preset (e.g. weathered_brick, rusty_steel, carbon_fiber)
+  -o, --out <dir>          Output directory (default: ./out)
+  -r, --res <px>           Override square texture resolution (64..8192, e.g. 1024, 2048, 4096)
+  --backend <auto|gpu|cpu> Execution backend (default: auto)
+  --exr                    Export lossless 32-bit float OpenEXR channels
+  --no-glb                 Skip Khronos glTF 2.0 .glb material sphere export
+  --autofix                (eval) Automatically repair graph & re-verify 100/100 score
+  --write-fixed <file.rgm> (eval --autofix) Write repaired .rgm DSL to disk
+  --json                   Emit machine-readable JSON output
+"#,
+        env!("CARGO_PKG_VERSION"),
+        rugor::gpu::backend_label()
+    );
+}
+
+fn load_graph(args: &[String]) -> Result<MaterialGraph, String> {
+    let mut input: Option<String> = None;
+    let mut preset: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-i" | "--input" => {
+                i += 1;
+                input = args.get(i).cloned();
+            }
+            "--preset" => {
+                i += 1;
+                preset = args.get(i).cloned();
+            }
+            other if !other.starts_with('-') && input.is_none() && preset.is_none() => {
+                if other.ends_with(".rgm") || PathBuf::from(other).exists() {
+                    input = Some(other.to_string());
+                } else if find_preset(other).is_some() {
+                    preset = Some(other.to_string());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if let Some(path) = input {
+        let src = fs::read_to_string(&path).map_err(|e| format!("read '{path}' failed: {e}"))?;
+        parse_rgm(&src)
+    } else if let Some(p) = preset {
+        let info = find_preset(&p).ok_or_else(|| format!("unknown preset '{p}'"))?;
+        parse_rgm(info.dsl)
+    } else {
+        Err("specify an input file (-i <file.rgm>) or --preset <id>".to_string())
+    }
+}
+
+fn flag_val(args: &[String], short: &str, long: &str) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        if (!short.is_empty() && args[i] == short) || args[i] == long {
+            return args.get(i + 1).cloned();
+        }
+        i += 1;
+    }
+    None
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+fn run() -> Result<(), String> {
+    let argv: Vec<String> = env::args().collect();
+    if argv.len() < 2 || matches!(argv[1].as_str(), "-h" | "--help" | "help") {
+        print_help();
+        return Ok(());
+    }
+    if matches!(argv[1].as_str(), "-V" | "--version") {
+        println!("rugor {} ({})", env!("CARGO_PKG_VERSION"), rugor::gpu::backend_label());
+        return Ok(());
+    }
+
+    let cmd = argv[1].as_str();
+    let rest = &argv[2..];
+
+    match cmd {
+        "presets" => {
+            if let Some(id) = flag_val(rest, "", "--dump") {
+                let p = find_preset(&id).ok_or_else(|| format!("unknown preset '{id}'"))?;
+                print!("{}", p.dsl);
+                return Ok(());
+            }
+            for p in PRESETS {
+                let g = parse_rgm(p.dsl)?;
+                println!(
+                    "{:<20} [{:<10}] {:>3} tok  {}",
+                    p.id,
+                    p.category,
+                    g.estimated_tokens(),
+                    p.summary
+                );
+            }
+            Ok(())
+        }
+        "ops" => {
+            for &(op, cat, params) in all_op_specs() {
+                println!("{:<18} [{:<9}]  {}", op, cat, params);
+            }
+            Ok(())
+        }
+        "fmt" => {
+            let graph = load_graph(rest)?;
+            print!("{}", graph.to_dsl());
+            Ok(())
+        }
+        "generate" => {
+            let graph = load_graph(rest)?;
+            let res = flag_val(rest, "-r", "--res")
+                .map(|s| s.parse::<u32>().map_err(|_| format!("invalid res '{s}'")))
+                .transpose()?;
+            let backend = flag_val(rest, "", "--backend")
+                .map(|s| EvalBackend::from_str_name(&s))
+                .transpose()?
+                .unwrap_or(EvalBackend::Auto);
+            let out_dir = PathBuf::from(flag_val(rest, "-o", "--out").unwrap_or_else(|| "out".to_string()));
+            let opts = ExportOptions {
+                png: !has_flag(rest, "--no-png"),
+                exr: has_flag(rest, "--exr"),
+                orm: !has_flag(rest, "--no-orm"),
+                glb: !has_flag(rest, "--no-glb"),
+                glb_max_res: flag_val(rest, "", "--glb-res")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(1024),
+            };
+
+            let maps = evaluate(&graph, res, backend)?;
+            let audit = audit_pbr_maps(&maps);
+            let summary = export_pbr_maps(&maps, &out_dir, &opts)?;
+
+            if has_flag(rest, "--preview") {
+                let sz: u32 = flag_val(rest, "", "--preview-size")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(512);
+                let prefix = sanitize_name(&maps.name);
+                fs::write(
+                    out_dir.join(format!("{prefix}_ball.png")),
+                    render_material_ball_png(&maps, sz),
+                )
+                .map_err(|e| format!("write preview failed: {e}"))?;
+            }
+
+            if has_flag(rest, "--json") {
+                println!("{}", audit.to_json().to_json_pretty());
+            } else {
+                println!(
+                    "Generated '{}' ({}x{}) via [{}] in {:.2} ms | export {:.2} ms | PBR audit: {}/100 ({})",
+                    maps.name,
+                    maps.width,
+                    maps.height_px,
+                    maps.backend,
+                    maps.compute_ms,
+                    summary.export_ms,
+                    audit.score,
+                    if audit.passed { "PASS" } else { "FAIL" }
+                );
+                for f in &summary.files {
+                    println!("  -> {}", f.display());
+                }
+            }
+            Ok(())
+        }
+        "eval" => {
+            let graph = load_graph(rest)?;
+            let res = flag_val(rest, "-r", "--res")
+                .map(|s| s.parse::<u32>().map_err(|_| format!("invalid res '{s}'")))
+                .transpose()?
+                .or(Some(512));
+            let backend = flag_val(rest, "", "--backend")
+                .map(|s| EvalBackend::from_str_name(&s))
+                .transpose()?
+                .unwrap_or(EvalBackend::Auto);
+            let autofix = has_flag(rest, "--autofix");
+
+            let maps = evaluate(&graph, res, backend)?;
+            let before = audit_pbr_maps(&maps);
+
+            if !autofix {
+                if has_flag(rest, "--json") {
+                    println!("{}", before.to_json().to_json_pretty());
+                } else {
+                    print_audit(&before);
+                }
+                if !before.passed {
+                    process::exit(2);
+                }
+                return Ok(());
+            }
+
+            let (fixed_graph, patches) = autofix_graph(&graph, &before);
+            let fixed_maps = evaluate(&fixed_graph, res, backend)?;
+            let after = audit_pbr_maps(&fixed_maps);
+
+            if let Some(out_rgm) = flag_val(rest, "", "--write-fixed") {
+                fs::write(&out_rgm, fixed_graph.to_dsl())
+                    .map_err(|e| format!("write '{out_rgm}' failed: {e}"))?;
+            }
+
+            if has_flag(rest, "--json") {
+                let obj = rugor::json::JsonValue::obj(vec![
+                    ("before", before.to_json()),
+                    ("after", after.to_json()),
+                    (
+                        "patches",
+                        rugor::json::JsonValue::arr(
+                            patches.into_iter().map(rugor::json::JsonValue::s).collect(),
+                        ),
+                    ),
+                    ("fixed_dsl", rugor::json::JsonValue::s(fixed_graph.to_dsl())),
+                ]);
+                println!("{}", obj.to_json_pretty());
+            } else {
+                println!("=== BEFORE AUTOFIX ===");
+                print_audit(&before);
+                println!("=== APPLIED {} PATCH(ES) ===", patches.len());
+                for p in &patches {
+                    println!("  * {p}");
+                }
+                println!("=== AFTER AUTOFIX ===");
+                print_audit(&after);
+            }
+            if !after.passed {
+                process::exit(2);
+            }
+            Ok(())
+        }
+        "preview" => {
+            let graph = load_graph(rest)?;
+            let res = flag_val(rest, "-r", "--res")
+                .map(|s| s.parse::<u32>().map_err(|_| format!("invalid res '{s}'")))
+                .transpose()?;
+            let size: u32 = flag_val(rest, "", "--size")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(512);
+            let backend = flag_val(rest, "", "--backend")
+                .map(|s| EvalBackend::from_str_name(&s))
+                .transpose()?
+                .unwrap_or(EvalBackend::Auto);
+            let out_dir = PathBuf::from(flag_val(rest, "-o", "--out").unwrap_or_else(|| "out".to_string()));
+            fs::create_dir_all(&out_dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
+
+            let maps = evaluate(&graph, res, backend)?;
+            let prefix = sanitize_name(&maps.name);
+            let t0 = Instant::now();
+            let ball_path = out_dir.join(format!("{prefix}_ball.png"));
+            fs::write(&ball_path, render_material_ball_png(&maps, size))
+                .map_err(|e| format!("write ball failed: {e}"))?;
+            let tile_path = out_dir.join(format!("{prefix}_tiled2x2.png"));
+            fs::write(&tile_path, render_tiled_2x2_png(&maps, size))
+                .map_err(|e| format!("write tiled failed: {e}"))?;
+            let sheet_path = out_dir.join(format!("{prefix}_contact.png"));
+            fs::write(&sheet_path, render_contact_sheet_png(&maps, (size / 2).max(256)))
+                .map_err(|e| format!("write contact failed: {e}"))?;
+            let render_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            println!(
+                "Rendered preview for '{}' ({}x{} maps via [{}] in {:.2} ms, raytrace+sheets {:.2} ms):",
+                maps.name, maps.width, maps.height_px, maps.backend, maps.compute_ms, render_ms
+            );
+            println!("  -> {}", ball_path.display());
+            println!("  -> {}", tile_path.display());
+            println!("  -> {}", sheet_path.display());
+            Ok(())
+        }
+        "patch" => {
+            let mut graph = load_graph(rest)?;
+            let mut i = 0;
+            while i < rest.len() {
+                if rest[i] == "--set" {
+                    i += 1;
+                    let kv = rest.get(i).ok_or("--set requires key=value")?;
+                    let (k, v) = kv
+                        .split_once('=')
+                        .ok_or_else(|| format!("--set expects key=value, got '{kv}'"))?;
+                    let msg = graph.apply_patch(k, v)?;
+                    eprintln!("patched: {msg}");
+                }
+                i += 1;
+            }
+            if let Some(out_path) = flag_val(rest, "-o", "--out") {
+                fs::write(&out_path, graph.to_dsl())
+                    .map_err(|e| format!("write '{out_path}' failed: {e}"))?;
+            } else {
+                print!("{}", graph.to_dsl());
+            }
+            Ok(())
+        }
+        "bench" => {
+            let preset_id = flag_val(rest, "", "--preset").unwrap_or_else(|| "weathered_brick".to_string());
+            let info = find_preset(&preset_id).ok_or_else(|| format!("unknown preset '{preset_id}'"))?;
+            let graph = parse_rgm(info.dsl)?;
+            let backend = flag_val(rest, "", "--backend")
+                .map(|s| EvalBackend::from_str_name(&s))
+                .transpose()?
+                .unwrap_or(EvalBackend::Auto);
+
+            // Warm up GPU context/shader pipeline before timed measurements
+            let _ = evaluate(&graph, Some(256), backend)?;
+
+            println!(
+                "Benchmarking '{}' ({} nodes, ~{} tokens) on [{}]",
+                graph.name,
+                graph.nodes.len(),
+                graph.estimated_tokens(),
+                rugor::gpu::backend_label()
+            );
+            for res in [1024u32, 2048, 4096] {
+                if has_flag(rest, "--max-2k") && res > 2048 {
+                    continue;
+                }
+                let cold_ms = {
+                    let cold = evaluate(&graph, Some(res), backend)?;
+                    cold.compute_ms
+                };
+                let warm = evaluate(&graph, Some(res), backend)?;
+                let audit = audit_pbr_maps(&warm);
+                println!(
+                    "  {:>4}x{:<4} [{}] : warm={:>7.2} ms (gpu={:>6.2} ms) | cold={:>7.2} ms | seam_mse={:.6} | nrm_err={:.5} | score={}/100",
+                    res, res, warm.backend, warm.compute_ms, warm.kernel_ms, cold_ms, audit.seam_mse_max, audit.normal_len_max_err, audit.score
+                );
+            }
+            Ok(())
+        }
+        "mcp" => rugor::mcp::run_mcp_stdio(),
+        other => Err(format!("unknown command '{other}'. Run `rugor --help`.")),
+    }
+}
+
+fn print_audit(r: &rugor::audit::AuditReport) {
+    println!(
+        "Material: {} ({}x{}) | Score: {}/100 [{}]",
+        r.material,
+        r.resolution,
+        r.resolution,
+        r.score,
+        if r.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "  seam_mse_max={:.6} (ratio={:.2}x) | normal_len_err={:.5} (min_z={:.3}) | rough_min={:.3} | ao_min={:.3} | height_std={:.4}",
+        r.seam_mse_max, r.seam_ratio_max, r.normal_len_max_err, r.normal_min_z, r.roughness_min, r.ao_min, r.height_std
+    );
+    for issue in &r.issues {
+        println!(
+            "  [{}] {} ({}) [-{}]: {}",
+            issue.severity.to_uppercase(),
+            issue.code,
+            issue.channel,
+            issue.penalty,
+            issue.message
+        );
+    }
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("error: {e}");
+        process::exit(1);
+    }
+}

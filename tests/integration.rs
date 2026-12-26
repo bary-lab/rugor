@@ -1,0 +1,420 @@
+use rugor::audit::{audit_pbr_maps, autofix_graph};
+use rugor::dsl::parse_rgm;
+use rugor::export::{export_pbr_maps, ExportOptions};
+use rugor::json::{parse_json, JsonValue};
+use rugor::mcp::handle_jsonrpc;
+use rugor::presets::{find_preset, PRESETS};
+use rugor::preview::{render_contact_sheet_png, render_material_ball_png, render_tiled_2x2_png};
+use rugor::{evaluate, EvalBackend};
+use std::fs;
+
+#[test]
+fn test_all_presets_token_budget_roundtrip_and_audit() {
+    assert!(PRESETS.len() >= 8);
+    for p in PRESETS {
+        let g = parse_rgm(p.dsl).unwrap_or_else(|e| panic!("preset '{}' failed parse: {e}", p.id));
+        let tok = g.estimated_tokens();
+        assert!(
+            tok < 1000,
+            "preset '{}' exceeded 1000 token budget: {tok} tokens",
+            p.id
+        );
+        // Round-trip format -> re-parse
+        let formatted = g.to_dsl();
+        let g2 = parse_rgm(&formatted).unwrap_or_else(|e| panic!("round-trip '{}' failed: {e}", p.id));
+        assert_eq!(g.nodes.len(), g2.nodes.len());
+
+        // Evaluate and verify 100% seamless & physically valid PBR score >= 95!
+        let maps = evaluate(&g, Some(128), EvalBackend::Auto).unwrap();
+        let report = audit_pbr_maps(&maps);
+        assert!(
+            report.passed && report.score >= 95,
+            "preset '{}' failed audit: score={}/100 issues={:?}",
+            p.id,
+            report.score,
+            report.issues
+        );
+        assert!(
+            report.normal_len_max_err < 0.02,
+            "preset '{}' normal non-unit: {}",
+            p.id,
+            report.normal_len_max_err
+        );
+        assert!(
+            report.normal_min_z > 0.05,
+            "preset '{}' normal min_z too low: {}",
+            p.id,
+            report.normal_min_z
+        );
+    }
+}
+
+#[test]
+fn test_every_generator_and_filter_op_seamless() {
+    let dsl = r#"material "op_coverage" {
+  res: 128
+  normal_format: directx
+  seed: 13
+
+  p1 = perlin(scale=6)
+  p2 = simplex(scale=5.5)
+  p3 = fbm(mode=billow, scale=6, octaves=4, warp=0.05)
+  v1 = voronoi(scale=6, mode=smooth_f1, metric=manhattan)
+  t1 = tile_gen(pattern=scales, tiles_x=6, tiles_y=6, mortar=0.04, bevel=0.06, damage=0.1)
+  w1 = weave(pattern=basket, threads_x=16, threads_y=16)
+  a1 = aniso_scratch(mode=crosshatch, scale=18)
+  g1 = gradient(mode=radial, scale=2)
+  sh = shape(kind=polygon, sides=5, repeat_x=4, repeat_y=4, radius=0.32)
+
+  dw = dir_warp(src=t1, warp_map=p2, intensity=0.03, angle=45)
+  sb = slope_blur(src=dw, slope=p1, intensity=0.015, samples=6, mode=blur)
+  hs = histogram_scan(src=sh, position=0.45, contrast=0.7)
+  hr = histogram_range(src=p3, range=0.4, position=0.5)
+  cv = curve(src=v1, points=[0.0:0.1, 0.4:0.65, 1.0:0.95])
+  bv = bevel(src=hs, distance=0.04, smoothness=0.008, profile=round)
+  bl = blur(src=bv, radius=0.006)
+  tr = transform(src=w1, offset_x=0.25, offset_y=0.5, tile_x=2, tile_y=2, rot_90=1)
+  iv = invert(src=g1)
+  m1 = math(a=a1, b=hr, op=max)
+  hb = blend(a=sb, b=bl, mask=cv, mode=height_blend, contrast=0.25)
+  h_all = blend(a=hb, b=m1, mode=soft_light, opacity=0.3)
+  height = blend(a=h_all, b=tr, mode=overlay, opacity=0.15)
+
+  normal = height_to_normal(src=height, strength=3.5, kernel=sobel)
+  ao = height_to_ao(src=height, radius=0.03, directions=8, steps=6, strength=1.1)
+  curv = curvature(src=height, radius=0.01, intensity=1.5, mode=edge_wear)
+  w_mask = weathering(kind=water, height=height, ao=ao, curv=curv, amount=0.3)
+
+  c1 = color_ramp(src=height, stops=[0.0:#4a443e, 0.5:#7c7468, 1.0:#b2a898])
+  c2 = color(#3e5266)
+  albedo = blend(a=c1, b=c2, mask=w_mask, mode=mix, opacity=0.5)
+  roughness = levels(src=iv, in_low=0.0, in_high=1.0, out_low=0.25, out_high=0.85)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#;
+    let g = parse_rgm(dsl).expect("parse coverage graph");
+    let maps_cpu = evaluate(&g, Some(128), EvalBackend::Cpu).expect("cpu eval");
+    let audit_cpu = audit_pbr_maps(&maps_cpu);
+    assert!(
+        audit_cpu.passed,
+        "cpu coverage failed audit: {:?}",
+        audit_cpu.issues
+    );
+
+    if rugor::gpu::is_available() {
+        let maps_gpu = evaluate(&g, Some(128), EvalBackend::Gpu).expect("gpu eval");
+        let audit_gpu = audit_pbr_maps(&maps_gpu);
+        assert!(
+            audit_gpu.passed,
+            "gpu coverage failed audit: {:?}",
+            audit_gpu.issues
+        );
+    }
+}
+
+#[test]
+fn test_cpu_gpu_parity() {
+    #[cfg(feature = "gpu")]
+    assert!(
+        rugor::gpu::is_available(),
+        "GPU feature enabled but wgpu GPU initialization failed! backend={}",
+        rugor::gpu::backend_label()
+    );
+    if !rugor::gpu::is_available() {
+        return;
+    }
+    for preset_id in ["weathered_brick", "rusty_steel", "carbon_fiber", "brushed_titanium"] {
+        let g = parse_rgm(find_preset(preset_id).unwrap().dsl).unwrap();
+        let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).unwrap();
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).unwrap();
+
+        let mae = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y).abs())
+                .sum::<f32>()
+                / a.len() as f32
+        };
+        let mae_col = |a: &[[f32; 4]], b: &[[f32; 4]]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| {
+                    ((x[0] - y[0]).abs() + (x[1] - y[1]).abs() + (x[2] - y[2]).abs()) / 3.0
+                })
+                .sum::<f32>()
+                / a.len() as f32
+        };
+
+        let h_mae = mae(&cpu.height.data, &gpu.height.data);
+        let a_mae = mae_col(&cpu.albedo.data, &gpu.albedo.data);
+        let n_mae = mae_col(&cpu.normal.data, &gpu.normal.data);
+        let r_mae = mae(&cpu.roughness.data, &gpu.roughness.data);
+        let ao_mae = mae(&cpu.ao.data, &gpu.ao.data);
+
+        assert!(
+            h_mae < 0.015 && a_mae < 0.015 && n_mae < 0.025 && r_mae < 0.015 && ao_mae < 0.02,
+            "CPU/GPU parity drift on {preset_id}: h={h_mae:.4} a={a_mae:.4} n={n_mae:.4} r={r_mae:.4} ao={ao_mae:.4}"
+        );
+    }
+}
+
+#[test]
+fn test_eval_autofix_repairs_broken_material_to_100() {
+    // Intentionally physically broken material:
+    // - pitch-black dielectric albedo (#030303)
+    // - zero roughness (GGX division-by-zero fireflies!)
+    // - broken non-unit / inverted-Z normal map (all #101010)
+    // - crushed zero AO
+    let broken_dsl = r#"material "broken_demo" {
+  res: 128
+  normal_format: opengl
+  seed: 1
+
+  h = fbm(mode=simplex, scale=6, octaves=4)
+  bad_albedo = color(#030303)
+  bad_normal = color(#101010)
+  bad_rough = constant(0.0)
+  bad_ao = constant(0.0)
+  met = constant(0.0)
+
+  output {
+    albedo: bad_albedo
+    normal: bad_normal
+    roughness: bad_rough
+    metallic: met
+    height: h
+    ao: bad_ao
+  }
+}
+"#;
+    let graph = parse_rgm(broken_dsl).unwrap();
+    let maps_before = evaluate(&graph, Some(128), EvalBackend::Auto).unwrap();
+    let before = audit_pbr_maps(&maps_before);
+    assert!(!before.passed);
+    assert!(before.score <= 35, "expected low broken score, got {}", before.score);
+
+    let (fixed_graph, patches) = autofix_graph(&graph, &before);
+    assert!(patches.len() >= 4, "expected >=4 autofix patches, got {:?}", patches);
+
+    // Ensure repaired DSL still parses & stays compact
+    let reparsed = parse_rgm(&fixed_graph.to_dsl()).unwrap();
+    assert!(reparsed.estimated_tokens() < 400);
+
+    let maps_after = evaluate(&reparsed, Some(128), EvalBackend::Auto).unwrap();
+    let after = audit_pbr_maps(&maps_after);
+    assert!(
+        after.passed && after.score == 100,
+        "autofix should achieve 100/100, got {}/100 issues={:?}",
+        after.score,
+        after.issues
+    );
+}
+
+#[test]
+fn test_export_png_exr_glb_and_preview() {
+    let g = parse_rgm(find_preset("hex_gold_tiles").unwrap().dsl).unwrap();
+    let maps = evaluate(&g, Some(128), EvalBackend::Auto).unwrap();
+
+    let tmp_dir = std::env::temp_dir().join("rugor_test_export");
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    let opts = ExportOptions {
+        png: true,
+        exr: true,
+        orm: true,
+        glb: true,
+        glb_max_res: 128,
+    };
+    let summary = export_pbr_maps(&maps, &tmp_dir, &opts).unwrap();
+    assert!(summary.files.len() >= 15);
+
+    // Verify PNG header on albedo & 16-bit height
+    let alb_bytes = fs::read(tmp_dir.join("hex_gold_tiles_albedo.png")).unwrap();
+    assert_eq!(&alb_bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    let hgt_bytes = fs::read(tmp_dir.join("hex_gold_tiles_height.png")).unwrap();
+    assert_eq!(&hgt_bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    assert_eq!(hgt_bytes[24], 16, "height PNG must be 16-bit");
+
+    // Verify OpenEXR magic + version 2
+    let exr_bytes = fs::read(tmp_dir.join("hex_gold_tiles_height.exr")).unwrap();
+    assert_eq!(u32::from_le_bytes(exr_bytes[0..4].try_into().unwrap()), 20000630);
+    assert_eq!(u32::from_le_bytes(exr_bytes[4..8].try_into().unwrap()), 2);
+
+    // Verify Khronos glTF 2.0 .glb binary structure
+    let glb_bytes = fs::read(tmp_dir.join("hex_gold_tiles_sphere.glb")).unwrap();
+    assert_eq!(&glb_bytes[0..4], b"glTF");
+    assert_eq!(u32::from_le_bytes(glb_bytes[4..8].try_into().unwrap()), 2);
+    let total_len = u32::from_le_bytes(glb_bytes[8..12].try_into().unwrap()) as usize;
+    assert_eq!(total_len, glb_bytes.len());
+    let json_len = u32::from_le_bytes(glb_bytes[12..16].try_into().unwrap()) as usize;
+    assert_eq!(&glb_bytes[16..20], b"JSON");
+    let gltf_json_str = std::str::from_utf8(&glb_bytes[20..20 + json_len]).unwrap();
+    let gltf_doc = parse_json(gltf_json_str.trim()).unwrap();
+    assert_eq!(
+        gltf_doc.get("asset").unwrap().get("version").unwrap().as_str(),
+        Some("2.0")
+    );
+
+    // Verify built-in PBR raytraced sphere + 2x2 tiled + 6-ch contact sheet
+    let ball_png = render_material_ball_png(&maps, 128);
+    assert_eq!(&ball_png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    let tiled_png = render_tiled_2x2_png(&maps, 128);
+    assert_eq!(&tiled_png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    let contact_png = render_contact_sheet_png(&maps, 64);
+    assert_eq!(&contact_png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_mcp_slim_5_tools_end_to_end() {
+    // 1. initialize
+    let init_resp = handle_jsonrpc(&JsonValue::obj(vec![
+        ("jsonrpc", JsonValue::s("2.0")),
+        ("id", JsonValue::i(1)),
+        ("method", JsonValue::s("initialize")),
+    ]))
+    .unwrap();
+    assert!(init_resp.get("result").is_some());
+
+    // 2. tools/list -> assert exactly 5 slim tools
+    let list_resp = handle_jsonrpc(&JsonValue::obj(vec![
+        ("jsonrpc", JsonValue::s("2.0")),
+        ("id", JsonValue::i(2)),
+        ("method", JsonValue::s("tools/list")),
+    ]))
+    .unwrap();
+    let tools = list_resp
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(tools.len(), 5, "MCP must expose exactly 5 slim tools");
+
+    // 3. rugor_describe
+    let call = |id: i64, name: &str, args: JsonValue| -> JsonValue {
+        let resp = handle_jsonrpc(&JsonValue::obj(vec![
+            ("jsonrpc", JsonValue::s("2.0")),
+            ("id", JsonValue::i(id)),
+            ("method", JsonValue::s("tools/call")),
+            (
+                "params",
+                JsonValue::obj(vec![("name", JsonValue::s(name)), ("arguments", args)]),
+            ),
+        ]))
+        .unwrap();
+        let res = resp.get("result").unwrap();
+        assert_eq!(res.get("isError").unwrap().as_bool(), Some(false), "tool {name} errored: {}", res.to_json_pretty());
+        let txt = res
+            .get("content")
+            .unwrap()
+            .as_array()
+            .unwrap()[0]
+            .get("text")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        parse_json(txt).unwrap()
+    };
+
+    let desc = call(3, "rugor_describe", JsonValue::obj(vec![("preset", JsonValue::s("carbon_fiber"))]));
+    assert!(desc.get("preset_dsl").unwrap().as_str().unwrap().contains("weave("));
+
+    // 4. rugor_patch
+    let patched = call(
+        4,
+        "rugor_patch",
+        JsonValue::obj(vec![
+            ("preset", JsonValue::s("weathered_brick")),
+            (
+                "patches",
+                JsonValue::obj(vec![
+                    ("bricks.damage", JsonValue::s("0.32")),
+                    ("seed", JsonValue::i(99)),
+                ]),
+            ),
+        ]),
+    );
+    assert!(patched.get("dsl").unwrap().as_str().unwrap().contains("seed: 99"));
+
+    // 5. rugor_eval (autofix)
+    let ev = call(
+        5,
+        "rugor_eval",
+        JsonValue::obj(vec![
+            ("preset", JsonValue::s("rusty_steel")),
+            ("res", JsonValue::i(128)),
+            ("autofix", JsonValue::b(true)),
+        ]),
+    );
+    assert_eq!(ev.get("after").unwrap().get("passed").unwrap().as_bool(), Some(true));
+
+    // 6. rugor_generate + 7. rugor_preview
+    let tmp_dir = std::env::temp_dir().join("rugor_test_mcp");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let gen_res = call(
+        6,
+        "rugor_generate",
+        JsonValue::obj(vec![
+            ("preset", JsonValue::s("carbon_fiber")),
+            ("res", JsonValue::i(128)),
+            ("out_dir", JsonValue::s(tmp_dir.display().to_string())),
+            ("glb", JsonValue::b(true)),
+        ]),
+    );
+    assert!(gen_res.get("files").unwrap().as_array().unwrap().len() >= 8);
+
+    let prev = call(
+        7,
+        "rugor_preview",
+        JsonValue::obj(vec![
+            ("preset", JsonValue::s("carbon_fiber")),
+            ("res", JsonValue::i(128)),
+            ("size", JsonValue::i(128)),
+            ("out_dir", JsonValue::s(tmp_dir.display().to_string())),
+        ]),
+    );
+    assert_eq!(prev.get("files").unwrap().as_array().unwrap().len(), 3);
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_seam_discontinuity_detected_and_cured() {
+    // Construct a synthetic non-seamless buffer (linear ramp x/W with hard 1.0 -> 0.0 wrap jump!)
+    let g = parse_rgm(find_preset("brushed_titanium").unwrap().dsl).unwrap();
+    let mut maps = evaluate(&g, Some(128), EvalBackend::Cpu).unwrap();
+    let w = maps.width as usize;
+    let h = maps.height_px as usize;
+    for y in 0..h {
+        for x in 0..w {
+            let ramp = x as f32 / (w - 1) as f32;
+            maps.roughness.data[y * w + x] = 0.1 + 0.85 * ramp;
+        }
+    }
+    let bad = audit_pbr_maps(&maps);
+    assert!(
+        bad.issues.iter().any(|i| i.code == "SEAM_DISCONTINUITY" && i.channel == "roughness"),
+        "audit MUST detect hard wrap seam on roughness, got {:?}",
+        bad.issues
+    );
+    // Apply periodic seam_fix and verify boundary discontinuity is eliminated!
+    let fixed_r = rugor::cpu::filters::seam_fix(&rugor::image::NodeBuf::Scalar(maps.roughness.clone()), 0.10);
+    maps.roughness = fixed_r.as_scalar();
+    let cured = audit_pbr_maps(&maps);
+    assert!(
+        !cured.issues.iter().any(|i| i.code == "SEAM_DISCONTINUITY"),
+        "seam_fix must eliminate SEAM_DISCONTINUITY, got {:?}",
+        cured.issues
+    );
+}

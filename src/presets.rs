@@ -1,0 +1,317 @@
+//! Built-in AAA Substance-grade procedural PBR material presets in compact `.rgm` DSL (< 350 tokens each).
+
+pub struct PresetInfo {
+    pub id: &'static str,
+    pub category: &'static str,
+    pub summary: &'static str,
+    pub dsl: &'static str,
+}
+
+pub const PRESETS: &[PresetInfo] = &[
+    PresetInfo {
+        id: "weathered_brick",
+        category: "masonry",
+        summary: "Chipped running-bond red brick masonry with recessed mortar, slope-blur edge erosion, cracks, and crevice moss.",
+        dsl: r#"material "weathered_brick" {
+  res: 1024
+  normal_format: opengl
+  seed: 42
+
+  bricks = tile_gen(pattern=brick, tiles_x=6, tiles_y=12, mortar=0.055, bevel=0.075, offset=0.5, rand_height=0.28, rand_rot=0.08, damage=0.24)
+  brick_id = tile_gen(pattern=brick, tiles_x=6, tiles_y=12, mortar=0.055, bevel=0.075, offset=0.5, out=id)
+  grit = fbm(mode=simplex, scale=16, octaves=5, gain=0.55, warp=0.04)
+  chipped = slope_blur(src=bricks, slope=grit, intensity=0.016, samples=10, mode=min)
+  cracks = voronoi(scale=7, mode=f2_f1, jitter=0.88)
+  crack_mask = histogram_scan(src=cracks, position=0.08, contrast=0.82, invert=1)
+  micro = fbm(mode=ridged, scale=36, octaves=4, gain=0.5)
+  h_base = blend(a=chipped, b=micro, mode=overlay, opacity=0.14)
+  height = blend(a=h_base, b=crack_mask, mode=sub, opacity=0.16)
+  normal = height_to_normal(src=height, strength=4.8, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.032, directions=10, steps=8, strength=1.25)
+  curv = curvature(src=height, radius=0.009, intensity=1.6)
+  moss_mask = weathering(kind=moss, height=height, ao=ao, curv=curv, amount=0.58, seed=7)
+  brick_var = blend(a=height, b=brick_id, mode=overlay, opacity=0.38)
+  brick_col = color_ramp(src=brick_var, stops=[0.0:#57524b, 0.14:#6c665d, 0.21:#6e2d20, 0.52:#96402c, 0.80:#b5583a, 1.0:#c8724e])
+  edge_col = color_ramp(src=curv, stops=[0.0:#4a261d, 0.55:#8f4130, 1.0:#cc8469])
+  brick_wear = blend(a=brick_col, b=edge_col, mode=soft_light, opacity=0.32)
+  moss_col = color_ramp(src=grit, stops=[0.0:#2c471e, 0.55:#476c2a, 1.0:#6b8f3c])
+  albedo = blend(a=brick_wear, b=moss_col, mask=moss_mask, mode=mix, opacity=0.92)
+  rough_b = levels(src=height, in_low=0.1, in_high=0.92, out_low=0.92, out_high=0.62)
+  rough_m = blend(a=rough_b, b=grit, mode=overlay, opacity=0.22)
+  roughness = blend(a=rough_m, b=moss_mask, mode=max, opacity=0.35)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#,
+    },
+    PresetInfo {
+        id: "rusty_steel",
+        category: "metal",
+        summary: "Industrial bolted brushed steel plate with pitted corrosion, crevice rust streaks, and metallic edge wear.",
+        dsl: r#"material "rusty_steel" {
+  res: 1024
+  normal_format: opengl
+  seed: 108
+
+  plates = tile_gen(pattern=grid, tiles_x=2, tiles_y=2, mortar=0.018, bevel=0.035, rand_height=0.08)
+  rivets = shape(kind=circle, repeat_x=8, repeat_y=8, radius=0.085, falloff=0.03)
+  brush = aniso_scratch(mode=linear, scale=26, angle=0, density=0.8, length=0.75, depth=0.35)
+  pits = fbm(mode=ridged, scale=14, octaves=5, gain=0.58, warp=0.05)
+  plate_r = blend(a=plates, b=rivets, mode=max, opacity=0.85)
+  h_s = blend(a=plate_r, b=brush, mode=overlay, opacity=0.12)
+  height = blend(a=h_s, b=pits, mode=sub, opacity=0.14)
+  normal = height_to_normal(src=height, strength=3.6, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.028, directions=10, steps=8, strength=1.15)
+  curv = curvature(src=height, radius=0.008, intensity=1.8)
+  rust_raw = weathering(kind=rust, height=height, ao=ao, curv=curv, amount=0.78, seed=19)
+  rust_bloom = fbm(mode=simplex, scale=6, octaves=5, gain=0.55, warp=0.08, seed=23)
+  rust_mix = blend(a=rust_raw, b=rust_bloom, mode=max, opacity=0.68)
+  rust_mask = histogram_scan(src=rust_mix, position=0.52, contrast=0.72)
+  steel_col = color_ramp(src=brush, stops=[0.0:#aeb5bc, 0.5:#c5ccd3, 1.0:#dce2e8])
+  rust_col = color_ramp(src=pits, stops=[0.0:#4a2514, 0.45:#7b3818, 0.8:#a64e1f, 1.0:#c46a2c])
+  albedo = blend(a=steel_col, b=rust_col, mask=rust_mask, mode=mix)
+  rough_steel = levels(src=brush, in_low=0.1, in_high=0.9, out_low=0.22, out_high=0.42)
+  rough_rust = levels(src=pits, in_low=0.0, in_high=1.0, out_low=0.72, out_high=0.94)
+  roughness = blend(a=rough_steel, b=rough_rust, mask=rust_mask, mode=mix)
+  met_clean = constant(0.96)
+  met_rust = constant(0.0)
+  metallic = blend(a=met_clean, b=met_rust, mask=rust_mask, mode=mix)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#,
+    },
+    PresetInfo {
+        id: "carbon_fiber",
+        category: "composite",
+        summary: "Aerospace 2x2 diagonal twill carbon-fiber weave with clear-coat resin micro-gloss and directional yarn sheen.",
+        dsl: r#"material "carbon_fiber" {
+  res: 1024
+  normal_format: opengl
+  seed: 7
+
+  weave_h = weave(pattern=twill, threads_x=28, threads_y=28, width=0.9, arch=0.72, twist=0.24, gap=0.03)
+  micro = fbm(mode=simplex, scale=48, octaves=3, gain=0.45)
+  height = blend(a=weave_h, b=micro, mode=overlay, opacity=0.06)
+  normal = height_to_normal(src=height, strength=3.4, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.016, directions=8, steps=6, strength=1.1)
+  albedo = color_ramp(src=weave_h, stops=[0.0:#2b2d30, 0.35:#36393e, 0.72:#4a4f57, 1.0:#5e646e])
+  roughness = levels(src=weave_h, in_low=0.1, in_high=0.95, out_low=0.38, out_high=0.16)
+  metallic = levels(src=weave_h, in_low=0.3, in_high=0.95, out_low=0.05, out_high=0.22)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#,
+    },
+    PresetInfo {
+        id: "mossy_cobblestone",
+        category: "stone",
+        summary: "Old-world irregular cobblestone paving with smooth Voronoi stones, slope-blur chiseling, wet soil crevices, and lush moss.",
+        dsl: r#"material "mossy_cobblestone" {
+  res: 1024
+  normal_format: opengl
+  seed: 303
+
+  cells = voronoi(scale=7, mode=f2_f1, jitter=0.82)
+  stone_id = voronoi(scale=7, mode=cell_id, jitter=0.82)
+  mask_raw = histogram_scan(src=cells, position=0.14, contrast=0.72)
+  bev = bevel(src=mask_raw, distance=0.038, smoothness=0.008, profile=round)
+  rock_n = fbm(mode=simplex, scale=14, octaves=5, gain=0.56, warp=0.06)
+  chiseled = slope_blur(src=bev, slope=rock_n, intensity=0.022, samples=10, mode=min)
+  var_h = blend(a=chiseled, b=stone_id, mode=mul, opacity=0.26)
+  detail = fbm(mode=ridged, scale=32, octaves=4, gain=0.5)
+  height = blend(a=var_h, b=detail, mode=overlay, opacity=0.15)
+  normal = height_to_normal(src=height, strength=5.2, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.04, directions=12, steps=8, strength=1.35)
+  curv = curvature(src=height, radius=0.01, intensity=1.7)
+  moss = weathering(kind=moss, height=height, ao=ao, curv=curv, amount=0.68, seed=11)
+  puddle = weathering(kind=water, height=height, ao=ao, curv=curv, amount=0.26, seed=12)
+  stone_col = color_ramp(src=stone_id, stops=[0.0:#585a5d, 0.35:#6e6b65, 0.7:#7d776e, 1.0:#8f897f])
+  soil_col = color_ramp(src=rock_n, stops=[0.0:#3b332b, 1.0:#54483c])
+  paved = blend(a=soil_col, b=stone_col, mask=mask_raw, mode=mix)
+  moss_col = color_ramp(src=rock_n, stops=[0.0:#2c4c1c, 0.55:#477129, 1.0:#6e943a])
+  albedo = blend(a=paved, b=moss_col, mask=moss, mode=mix, opacity=0.92)
+  r_stone = levels(src=detail, in_low=0.1, in_high=0.9, out_low=0.52, out_high=0.82)
+  r_moss = blend(a=r_stone, b=moss, mode=max, opacity=0.4)
+  r_wet = constant(0.08)
+  roughness = blend(a=r_moss, b=r_wet, mask=puddle, mode=mix, opacity=0.85)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#,
+    },
+    PresetInfo {
+        id: "brushed_titanium",
+        category: "metal",
+        summary: "Precision CNC-machined aerospace brushed titanium with fine anisotropic lathe grooves and subtle directional micro-scratches.",
+        dsl: r#"material "brushed_titanium" {
+  res: 1024
+  normal_format: opengl
+  seed: 512
+
+  lathe = aniso_scratch(mode=concentric, scale=28, density=0.55, length=0.8, depth=0.42)
+  cross = aniso_scratch(mode=linear, scale=40, angle=45, density=0.35, length=0.65, depth=0.2)
+  height = blend(a=lathe, b=cross, mode=overlay, opacity=0.25)
+  normal = height_to_normal(src=height, strength=1.8, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.015, directions=8, steps=6, strength=0.65)
+  albedo = color_ramp(src=height, stops=[0.0:#b2b6bc, 0.5:#c9cdd2, 1.0:#dde0e5])
+  roughness = levels(src=height, in_low=0.15, in_high=0.88, out_low=0.16, out_high=0.36)
+  metallic = constant(0.98)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#,
+    },
+    PresetInfo {
+        id: "herringbone_parquet",
+        category: "wood",
+        summary: "Interlocking herringbone oak wood parquet flooring with warped wood grain fibers, plank height variation, and satin varnish.",
+        dsl: r#"material "herringbone_parquet" {
+  res: 1024
+  normal_format: opengl
+  seed: 88
+
+  planks = tile_gen(pattern=herringbone, tiles_x=8, tiles_y=8, mortar=0.03, bevel=0.05, rand_height=0.22, damage=0.06)
+  plank_id = tile_gen(pattern=herringbone, tiles_x=8, tiles_y=8, mortar=0.03, bevel=0.05, out=id)
+  grain_raw = aniso_scratch(mode=linear, scale=22, angle=0, density=0.7, length=0.85, depth=0.5)
+  warp_n = fbm(mode=simplex, scale=6, octaves=4, gain=0.5)
+  grain = dir_warp(src=grain_raw, warp_map=warp_n, intensity=0.045, angle=90)
+  height = blend(a=planks, b=grain, mode=overlay, opacity=0.18)
+  normal = height_to_normal(src=height, strength=2.6, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.022, directions=8, steps=6, strength=1.05)
+  tone_mix = blend(a=plank_id, b=grain, mode=overlay, opacity=0.45)
+  albedo = color_ramp(src=tone_mix, stops=[0.0:#5c3c24, 0.35:#7c5332, 0.7:#996a41, 1.0:#b28252])
+  roughness = levels(src=grain, in_low=0.1, in_high=0.9, out_low=0.28, out_high=0.52)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#,
+    },
+    PresetInfo {
+        id: "cracked_concrete",
+        category: "concrete",
+        summary: "Weathered architectural poured concrete with aggregate pitting, Voronoi stress fractures, slope-blur spalling, and damp grime.",
+        dsl: r#"material "cracked_concrete" {
+  res: 1024
+  normal_format: opengl
+  seed: 204
+
+  base_n = fbm(mode=simplex, scale=7, octaves=6, gain=0.56, warp=0.07)
+  cracks_raw = voronoi(scale=5, mode=f2_f1, jitter=0.92)
+  cracks_w = dir_warp(src=cracks_raw, warp_map=base_n, intensity=0.035, angle=35)
+  cracks = histogram_scan(src=cracks_w, position=0.06, contrast=0.88, invert=1)
+  spall = slope_blur(src=cracks, slope=base_n, intensity=0.014, samples=8, mode=max)
+  pits = fbm(mode=ridged, scale=28, octaves=4, gain=0.52)
+  h1 = blend(a=base_n, b=pits, mode=overlay, opacity=0.24)
+  height = blend(a=h1, b=spall, mode=sub, opacity=0.42)
+  normal = height_to_normal(src=height, strength=4.2, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.035, directions=10, steps=8, strength=1.2)
+  curv = curvature(src=height, radius=0.008, intensity=1.8)
+  grime = weathering(kind=dust, height=height, ao=ao, curv=curv, amount=0.42, seed=9)
+  conc_col = color_ramp(src=height, stops=[0.0:#4c4c4a, 0.35:#72716d, 0.72:#8c8a84, 1.0:#a6a39c])
+  grime_col = color_ramp(src=base_n, stops=[0.0:#3d3b36, 1.0:#5a564e])
+  albedo = blend(a=conc_col, b=grime_col, mask=grime, mode=mix, opacity=0.6)
+  roughness = levels(src=height, in_low=0.1, in_high=0.9, out_low=0.92, out_high=0.66)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#,
+    },
+    PresetInfo {
+        id: "hex_gold_tiles",
+        category: "decorative",
+        summary: "Luxury beveled hexagonal brushed-gold & slate mosaic tiles with dark grout and metallic specular contrast.",
+        dsl: r#"material "hex_gold_tiles" {
+  res: 1024
+  normal_format: opengl
+  seed: 777
+
+  hex_h = tile_gen(pattern=hex, tiles_x=6, tiles_y=10, mortar=0.042, bevel=0.075, rand_height=0.18, damage=0.05)
+  hex_id = tile_gen(pattern=hex, tiles_x=6, tiles_y=10, mortar=0.042, bevel=0.075, out=id)
+  hex_mask = tile_gen(pattern=hex, tiles_x=6, tiles_y=10, mortar=0.042, bevel=0.075, out=mask)
+  gold_sel = histogram_scan(src=hex_id, position=0.62, contrast=0.95)
+  gold_mask = blend(a=gold_sel, b=hex_mask, mode=mul)
+  brush = aniso_scratch(mode=linear, scale=32, angle=45, density=0.5, length=0.75, depth=0.25)
+  height = blend(a=hex_h, b=brush, mode=overlay, opacity=0.08)
+  normal = height_to_normal(src=height, strength=4.0, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.025, directions=10, steps=8, strength=1.2)
+  slate_col = color_ramp(src=hex_h, stops=[0.0:#33363b, 0.3:#3f434a, 1.0:#535861])
+  gold_col = color_ramp(src=brush, stops=[0.0:#d4a74a, 0.5:#e8be63, 1.0:#f5d27e])
+  albedo = blend(a=slate_col, b=gold_col, mask=gold_mask, mode=mix)
+  r_slate = levels(src=brush, in_low=0.1, in_high=0.9, out_low=0.45, out_high=0.72)
+  r_gold = levels(src=brush, in_low=0.1, in_high=0.9, out_low=0.14, out_high=0.28)
+  roughness = blend(a=r_slate, b=r_gold, mask=gold_mask, mode=mix)
+  metallic = levels(src=gold_mask, in_low=0.0, in_high=1.0, out_low=0.0, out_high=0.97)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#,
+    },
+];
+
+pub fn find_preset(name: &str) -> Option<&'static PresetInfo> {
+    let q = name.trim().to_ascii_lowercase();
+    PRESETS
+        .iter()
+        .find(|p| p.id == q || p.id.replace('_', "-") == q)
+}
