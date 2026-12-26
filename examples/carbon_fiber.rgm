@@ -1,0 +1,23 @@
+material "carbon_fiber" {
+  res: 1024
+  normal_format: opengl
+  seed: 7
+
+  weave_h = weave(pattern=twill, threads_x=28, threads_y=28, width=0.9, arch=0.72, twist=0.24, gap=0.03)
+  micro = fbm(mode=simplex, scale=48, octaves=3, gain=0.45)
+  height = blend(a=weave_h, b=micro, mode=overlay, opacity=0.06)
+  normal = height_to_normal(src=height, strength=3.4, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.016, directions=8, steps=6, strength=1.1)
+  albedo = color_ramp(src=weave_h, stops=[0.0:#2b2d30, 0.35:#36393e, 0.72:#4a4f57, 1.0:#5e646e])
+  roughness = levels(src=weave_h, in_low=0.1, in_high=0.95, out_low=0.38, out_high=0.16)
+  metallic = levels(src=weave_h, in_low=0.3, in_high=0.95, out_low=0.05, out_high=0.22)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}

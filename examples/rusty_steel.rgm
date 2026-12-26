@@ -1,0 +1,38 @@
+material "rusty_steel" {
+  res: 1024
+  normal_format: opengl
+  seed: 108
+
+  plates = tile_gen(pattern=grid, tiles_x=2, tiles_y=2, mortar=0.018, bevel=0.035, rand_height=0.08)
+  rivets = shape(kind=circle, repeat_x=8, repeat_y=8, radius=0.085, falloff=0.03)
+  brush = aniso_scratch(mode=linear, scale=26, angle=0, density=0.8, length=0.75, depth=0.35)
+  pits = fbm(mode=ridged, scale=14, octaves=5, gain=0.58, warp=0.05)
+  plate_r = blend(a=plates, b=rivets, mode=max, opacity=0.85)
+  h_s = blend(a=plate_r, b=brush, mode=overlay, opacity=0.12)
+  height = blend(a=h_s, b=pits, mode=sub, opacity=0.14)
+  normal = height_to_normal(src=height, strength=3.6, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.028, directions=10, steps=8, strength=1.15)
+  curv = curvature(src=height, radius=0.008, intensity=1.8)
+  rust_raw = weathering(kind=rust, height=height, ao=ao, curv=curv, amount=0.78, seed=19)
+  rust_bloom = fbm(mode=simplex, scale=6, octaves=5, gain=0.55, warp=0.08, seed=23)
+  rust_mix = blend(a=rust_raw, b=rust_bloom, mode=max, opacity=0.68)
+  rust_mask = histogram_scan(src=rust_mix, position=0.52, contrast=0.72)
+  steel_col = color_ramp(src=brush, stops=[0.0:#aeb5bc, 0.5:#c5ccd3, 1.0:#dce2e8])
+  rust_col = color_ramp(src=pits, stops=[0.0:#4a2514, 0.45:#7b3818, 0.8:#a64e1f, 1.0:#c46a2c])
+  albedo = blend(a=steel_col, b=rust_col, mask=rust_mask, mode=mix)
+  rough_steel = levels(src=brush, in_low=0.1, in_high=0.9, out_low=0.22, out_high=0.42)
+  rough_rust = levels(src=pits, in_low=0.0, in_high=1.0, out_low=0.72, out_high=0.94)
+  roughness = blend(a=rough_steel, b=rough_rust, mask=rust_mask, mode=mix)
+  met_clean = constant(0.96)
+  met_rust = constant(0.0)
+  metallic = blend(a=met_clean, b=met_rust, mask=rust_mask, mode=mix)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}

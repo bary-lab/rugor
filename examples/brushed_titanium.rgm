@@ -1,0 +1,23 @@
+material "brushed_titanium" {
+  res: 1024
+  normal_format: opengl
+  seed: 512
+
+  lathe = aniso_scratch(mode=concentric, scale=28, density=0.55, length=0.8, depth=0.42)
+  cross = aniso_scratch(mode=linear, scale=40, angle=45, density=0.35, length=0.65, depth=0.2)
+  height = blend(a=lathe, b=cross, mode=overlay, opacity=0.25)
+  normal = height_to_normal(src=height, strength=1.8, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.015, directions=8, steps=6, strength=0.65)
+  albedo = color_ramp(src=height, stops=[0.0:#b2b6bc, 0.5:#c9cdd2, 1.0:#dde0e5])
+  roughness = levels(src=height, in_low=0.15, in_high=0.88, out_low=0.16, out_high=0.36)
+  metallic = constant(0.98)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}

@@ -1,0 +1,32 @@
+material "cracked_concrete" {
+  res: 1024
+  normal_format: opengl
+  seed: 204
+
+  base_n = fbm(mode=simplex, scale=7, octaves=6, gain=0.56, warp=0.07)
+  cracks_raw = voronoi(scale=5, mode=f2_f1, jitter=0.92)
+  cracks_w = dir_warp(src=cracks_raw, warp_map=base_n, intensity=0.035, angle=35)
+  cracks = histogram_scan(src=cracks_w, position=0.06, contrast=0.88, invert=1)
+  spall = slope_blur(src=cracks, slope=base_n, intensity=0.014, samples=8, mode=max)
+  pits = fbm(mode=ridged, scale=28, octaves=4, gain=0.52)
+  h1 = blend(a=base_n, b=pits, mode=overlay, opacity=0.24)
+  height = blend(a=h1, b=spall, mode=sub, opacity=0.42)
+  normal = height_to_normal(src=height, strength=4.2, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.035, directions=10, steps=8, strength=1.2)
+  curv = curvature(src=height, radius=0.008, intensity=1.8)
+  grime = weathering(kind=dust, height=height, ao=ao, curv=curv, amount=0.42, seed=9)
+  conc_col = color_ramp(src=height, stops=[0.0:#4c4c4a, 0.35:#72716d, 0.72:#8c8a84, 1.0:#a6a39c])
+  grime_col = color_ramp(src=base_n, stops=[0.0:#3d3b36, 1.0:#5a564e])
+  albedo = blend(a=conc_col, b=grime_col, mask=grime, mode=mix, opacity=0.6)
+  roughness = levels(src=height, in_low=0.1, in_high=0.9, out_low=0.92, out_high=0.66)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}

@@ -1,0 +1,39 @@
+material "mossy_cobblestone" {
+  res: 1024
+  normal_format: opengl
+  seed: 303
+
+  cells = voronoi(scale=7, mode=f2_f1, jitter=0.82)
+  stone_id = voronoi(scale=7, mode=cell_id, jitter=0.82)
+  mask_raw = histogram_scan(src=cells, position=0.14, contrast=0.72)
+  bev = bevel(src=mask_raw, distance=0.038, smoothness=0.008, profile=round)
+  rock_n = fbm(mode=simplex, scale=14, octaves=5, gain=0.56, warp=0.06)
+  chiseled = slope_blur(src=bev, slope=rock_n, intensity=0.022, samples=10, mode=min)
+  var_h = blend(a=chiseled, b=stone_id, mode=mul, opacity=0.26)
+  detail = fbm(mode=ridged, scale=32, octaves=4, gain=0.5)
+  height = blend(a=var_h, b=detail, mode=overlay, opacity=0.15)
+  normal = height_to_normal(src=height, strength=5.2, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.04, directions=12, steps=8, strength=1.35)
+  curv = curvature(src=height, radius=0.01, intensity=1.7)
+  moss = weathering(kind=moss, height=height, ao=ao, curv=curv, amount=0.68, seed=11)
+  puddle = weathering(kind=water, height=height, ao=ao, curv=curv, amount=0.26, seed=12)
+  stone_col = color_ramp(src=stone_id, stops=[0.0:#585a5d, 0.35:#6e6b65, 0.7:#7d776e, 1.0:#8f897f])
+  soil_col = color_ramp(src=rock_n, stops=[0.0:#3b332b, 1.0:#54483c])
+  paved = blend(a=soil_col, b=stone_col, mask=mask_raw, mode=mix)
+  moss_col = color_ramp(src=rock_n, stops=[0.0:#2c4c1c, 0.55:#477129, 1.0:#6e943a])
+  albedo = blend(a=paved, b=moss_col, mask=moss, mode=mix, opacity=0.92)
+  r_stone = levels(src=detail, in_low=0.1, in_high=0.9, out_low=0.52, out_high=0.82)
+  r_moss = blend(a=r_stone, b=moss, mode=max, opacity=0.4)
+  r_wet = constant(0.08)
+  roughness = blend(a=r_moss, b=r_wet, mask=puddle, mode=mix, opacity=0.85)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}

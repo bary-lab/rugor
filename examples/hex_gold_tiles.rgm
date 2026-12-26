@@ -1,0 +1,31 @@
+material "hex_gold_tiles" {
+  res: 1024
+  normal_format: opengl
+  seed: 777
+
+  hex_h = tile_gen(pattern=hex, tiles_x=6, tiles_y=10, mortar=0.042, bevel=0.075, rand_height=0.18, damage=0.05)
+  hex_id = tile_gen(pattern=hex, tiles_x=6, tiles_y=10, mortar=0.042, bevel=0.075, out=id)
+  hex_mask = tile_gen(pattern=hex, tiles_x=6, tiles_y=10, mortar=0.042, bevel=0.075, out=mask)
+  gold_sel = histogram_scan(src=hex_id, position=0.62, contrast=0.95)
+  gold_mask = blend(a=gold_sel, b=hex_mask, mode=mul)
+  brush = aniso_scratch(mode=linear, scale=32, angle=45, density=0.5, length=0.75, depth=0.25)
+  height = blend(a=hex_h, b=brush, mode=overlay, opacity=0.08)
+  normal = height_to_normal(src=height, strength=4.0, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.025, directions=10, steps=8, strength=1.2)
+  slate_col = color_ramp(src=hex_h, stops=[0.0:#33363b, 0.3:#3f434a, 1.0:#535861])
+  gold_col = color_ramp(src=brush, stops=[0.0:#d4a74a, 0.5:#e8be63, 1.0:#f5d27e])
+  albedo = blend(a=slate_col, b=gold_col, mask=gold_mask, mode=mix)
+  r_slate = levels(src=brush, in_low=0.1, in_high=0.9, out_low=0.45, out_high=0.72)
+  r_gold = levels(src=brush, in_low=0.1, in_high=0.9, out_low=0.14, out_high=0.28)
+  roughness = blend(a=r_slate, b=r_gold, mask=gold_mask, mode=mix)
+  metallic = levels(src=gold_mask, in_low=0.0, in_high=1.0, out_low=0.0, out_high=0.97)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
