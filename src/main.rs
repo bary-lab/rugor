@@ -1,8 +1,10 @@
+#![forbid(unsafe_code)]
 //! Rugor CLI — Zero-dependency command-line interface & MCP server for procedural 4K PBR synthesis.
 
 use rugor::audit::{audit_pbr_maps, autofix_graph};
 use rugor::dsl::{all_op_specs, parse_res_spec, parse_rgm, MaterialGraph};
 use rugor::export::{export_pbr_maps, sanitize_name, ExportOptions, PackTarget};
+use rugor::photo::{photo_to_pbr, PhotoToPbrOptions};
 use rugor::presets::{find_preset, PRESETS};
 use rugor::preview::{render_contact_sheet_png, render_material_ball_png, render_tiled_2x2_png};
 use rugor::{evaluate, evaluate_dims, EvalBackend};
@@ -21,15 +23,16 @@ USAGE:
   rugor <COMMAND> [OPTIONS]
 
 COMMANDS:
-  generate  Evaluate .rgm or --preset and export 6-to-8-ch PBR maps (PNG/EXR/ORM/.glb)
-  eval      Run deterministic PBR physics & seamless-MSE audit (with optional --autofix)
-  preview   Render Cook-Torrance GGX raytraced studio material ball + 2x2 tiled & contact sheets
-  patch     Semantically patch parameters (<node>.<param>=<val>) in a .rgm graph
-  bench     Benchmark 1K/2K/4K PBR synthesis speed across GPU & CPU SIMD backends
-  presets   List built-in AAA procedural PBR presets (use --dump <id> to print .rgm DSL)
-  ops       List all supported procedural node ops & parameters
-  fmt       Format and validate a .rgm material file
-  mcp       Start the Slim 5-tool MCP JSON-RPC 2.0 stdio server
+  generate    Evaluate .rgm or --preset and export 6-to-9-ch PBR maps (PNG/EXR/ORM/.glb/.mtlx)
+  from-image  Convert ANY PNG photo into seamless 4K PBR maps + .glb/.mtlx/.html (Deliot-Heitz + delight)
+  eval        Run deterministic PBR physics & seamless-MSE audit (with optional --autofix)
+  preview     Render Cook-Torrance GGX raytraced studio material ball + 2x2 tiled & contact sheets
+  patch       Semantically patch parameters (<node>.<param>=<val>) in a .rgm graph
+  bench       Benchmark 1K/2K/4K PBR synthesis speed across GPU & CPU SIMD backends
+  presets     List built-in AAA procedural PBR presets (use --dump <id> to print .rgm DSL)
+  ops         List all supported procedural node ops & parameters
+  fmt         Format and validate a .rgm material file
+  mcp         Start the Slim 5-tool MCP JSON-RPC 2.0 stdio server
 
 COMMON OPTIONS:
   -i, --input <file.rgm>   Input .rgm material graph
@@ -40,12 +43,14 @@ COMMON OPTIONS:
   --height <px>            Explicit output height (64..8192, for non-square trim sheets)
   --backend <auto|gpu|cpu> Execution backend (default: auto)
   --pack <engine>          Channel packing preset: unreal (ORM), unity (MaskMap), godot, all
+  --tile / --no-tile       (from-image) Enable/disable Deliot-Heitz hex stochastic tiling (default on)
   --html                   Export zero-CDN single-file interactive HTML5 PBR inspector
   --mtlx                   Export ASWF MaterialX v1.38 .mtlx XML (OpenPBR + Standard Surface)
   --exr                    Export lossless 32-bit float OpenEXR channels
   --no-glb                 Skip Khronos glTF 2.0 .glb material sphere export
   --autofix                (eval) Automatically repair graph & re-verify 100/100 score
   --write-fixed <file.rgm> (eval --autofix) Write repaired .rgm DSL to disk
+  --write-rgm <file.rgm>   (from-image) Save synthesized photo-to-PBR .rgm graph to disk
   --json                   Emit machine-readable JSON output
 "#,
         env!("CARGO_PKG_VERSION"),
@@ -218,6 +223,152 @@ fn run() -> Result<(), String> {
                 println!(
                     "Generated '{}' ({}x{}) via [{}] in {:.2} ms | export {:.2} ms | PBR audit: {}/100 ({})",
                     maps.name,
+                    maps.width,
+                    maps.height_px,
+                    maps.backend,
+                    maps.compute_ms,
+                    summary.export_ms,
+                    audit.score,
+                    if audit.passed { "PASS" } else { "FAIL" }
+                );
+                for f in &summary.files {
+                    println!("  -> {}", f.display());
+                }
+            }
+            Ok(())
+        }
+        "from-image" => {
+            let input_path = flag_val(rest, "-i", "--input").or_else(|| {
+                let mut i = 0;
+                while i < rest.len() {
+                    let a = rest[i].as_str();
+                    if matches!(
+                        a,
+                        "-o" | "--out"
+                            | "-r"
+                            | "--res"
+                            | "--width"
+                            | "--height"
+                            | "--backend"
+                            | "--pack"
+                            | "--name"
+                            | "--scale"
+                            | "--rot-jitter"
+                            | "--delight"
+                            | "--normal-strength"
+                            | "--seed"
+                            | "--glb-res"
+                            | "--preview-size"
+                            | "--write-rgm"
+                    ) {
+                        i += 2;
+                        continue;
+                    }
+                    if !a.starts_with('-') {
+                        return Some(a.to_string());
+                    }
+                    i += 1;
+                }
+                None
+            }).ok_or_else(|| "from-image requires an input PNG path: `rugor from-image <input.png> -r 1024 -o out`".to_string())?;
+
+            let default_name = PathBuf::from(&input_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(sanitize_name)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "photo_material".to_string());
+
+            let res_dims = flag_val(rest, "-r", "--res")
+                .map(|s| parse_res_spec(&s))
+                .transpose()?;
+            let w_flag = flag_val(rest, "", "--width")
+                .map(|s| s.parse::<u32>().map_err(|_| format!("invalid --width '{s}'")))
+                .transpose()?;
+            let h_flag = flag_val(rest, "", "--height")
+                .map(|s| s.parse::<u32>().map_err(|_| format!("invalid --height '{s}'")))
+                .transpose()?;
+            let (bw, bh) = res_dims.unwrap_or((1024, 1024));
+            let width = w_flag.unwrap_or(bw);
+            let height = h_flag.unwrap_or(bh);
+            if !(64..=8192).contains(&width) || !(64..=8192).contains(&height) {
+                return Err("width and height must be between 64 and 8192".to_string());
+            }
+
+            let tile = !has_flag(rest, "--no-tile");
+            let photo_opts = PhotoToPbrOptions {
+                name: flag_val(rest, "", "--name").unwrap_or(default_name),
+                width,
+                height,
+                tile,
+                tile_scale: flag_val(rest, "", "--scale")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(4.0),
+                rot_jitter: flag_val(rest, "", "--rot-jitter")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0.35),
+                delight_strength: flag_val(rest, "", "--delight")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0.65),
+                normal_strength: flag_val(rest, "", "--normal-strength")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(3.6),
+                seed: flag_val(rest, "", "--seed")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(42),
+                ..Default::default()
+            };
+
+            let backend = flag_val(rest, "", "--backend")
+                .map(|s| EvalBackend::from_str_name(&s))
+                .transpose()?
+                .unwrap_or(EvalBackend::Auto);
+            let out_dir = PathBuf::from(
+                flag_val(rest, "-o", "--out").unwrap_or_else(|| "out".to_string()),
+            );
+            let pack = flag_val(rest, "", "--pack")
+                .map(|s| PackTarget::from_str_name(&s))
+                .transpose()?
+                .unwrap_or(PackTarget::Unreal);
+            let export_opts = ExportOptions {
+                png: !has_flag(rest, "--no-png"),
+                exr: has_flag(rest, "--exr"),
+                orm: !has_flag(rest, "--no-orm"),
+                pack,
+                glb: !has_flag(rest, "--no-glb"),
+                glb_max_res: flag_val(rest, "", "--glb-res")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(1024),
+                html: has_flag(rest, "--html"),
+                mtlx: has_flag(rest, "--mtlx"),
+            };
+
+            let (graph, maps, audit) = photo_to_pbr(&input_path, &photo_opts, backend)?;
+            let summary = export_pbr_maps(&maps, &out_dir, &export_opts)?;
+
+            if let Some(rgm_path) = flag_val(rest, "", "--write-rgm") {
+                fs::write(&rgm_path, graph.to_dsl())
+                    .map_err(|e| format!("write '{rgm_path}' failed: {e}"))?;
+            }
+            if has_flag(rest, "--preview") {
+                let sz: u32 = flag_val(rest, "", "--preview-size")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(512);
+                let prefix = sanitize_name(&maps.name);
+                fs::write(
+                    out_dir.join(format!("{prefix}_ball.png")),
+                    render_material_ball_png(&maps, sz),
+                )
+                .map_err(|e| format!("write preview failed: {e}"))?;
+            }
+
+            if has_flag(rest, "--json") {
+                println!("{}", audit.to_json().to_json_pretty());
+            } else {
+                println!(
+                    "Extracted PBR '{}' from '{}' ({}x{}) via [{}] in {:.2} ms | export {:.2} ms | PBR audit: {}/100 ({})",
+                    maps.name,
+                    input_path,
                     maps.width,
                     maps.height_px,
                     maps.backend,

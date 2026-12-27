@@ -1,4 +1,4 @@
-# Rugor Benchmarks & Verification Report (`v1.2.0`)
+# Rugor Benchmarks & Verification Report (`v1.3.0`)
 
 > **Hardware**: Apple M1 (8-Core CPU, 8-Core GPU, Metal 4, 16 GB Unified Memory)  
 > **Toolchain**: `rustc 1.97.1` / `cargo 1.97.1`, macOS ARM64  
@@ -6,12 +6,12 @@
 
 ---
 
-## 1. Dual-Tier Binary Size Gate (`v1.2.0`)
+## 1. Dual-Tier Binary Size Gate (`v1.3.0`, `#![forbid(unsafe_code)]`)
 
-| Build Tier | Cargo Flags | Budget | **Actual Size (`v1.2.0`)** | Margin |
+| Build Tier | Cargo Flags | Budget | **Actual Size (`v1.3.0`)** | Margin |
 |---|---|---|---|---|
-| **`rugor-lite`** (Zero GPU, pure CPU SIMD, 39 ops, PNG decoder, MaterialX, HTML5 viewer) | `--profile release-lite --no-default-features` | `<= 720 KB` | **`669,728 B` (`654 KB`)** | **66 KB under budget** |
-| **`rugor`** (Full `wgpu 31` Metal GPU Compute, 39 ops, PNG decoder, MaterialX, HTML5 viewer) | `--profile release-lite --features gpu` | `<= 2.38 MiB` | **`2,255,040 B` (`2.15 MiB`)** | **240 KB under budget** |
+| **`rugor-lite`** (Zero GPU, 100% safe Rust, 41 ops, Photo-to-PBR, MaterialX, HTML5 viewer) | `--profile release-lite --no-default-features` | `<= 740 KB` | **`686,352 B` (`670 KB`)** | **70 KB under budget** |
+| **`rugor`** (Full `wgpu 31` Metal GPU Compute, 100% safe Rust, 41 ops, Photo-to-PBR, MaterialX) | `--profile release-lite --features gpu` | `<= 2.40 MiB` | **`2,288,208 B` (`2.18 MiB`)** | **228 KB under budget** |
 
 ---
 
@@ -38,11 +38,13 @@ Every run synthesizes **all active full-resolution PBR channels** (6 core channe
 *‡`chipped_painted_metal` runs 27 nodes including morphological `edge_detect`, 3-layer faceted polygon `splatter` + 2-layer flake `splatter`, 2× `dir_warp`, and 10-direction HBAO.*  
 *§`slate_flagstone_courtyard` runs 31 nodes including cached 4-edge torus Union-Find (`flood_fill_random`, `flood_fill_gradient`, `flood_fill_bbox`) + JFA Bevel + `edge_detect` + 10-direction HBAO.*
 
-### Non-Square Trim Sheet (`2048×1024`, 8-Channel Extended PBR)
+### Non-Square Trim Sheet (`2048×1024`, 8-Channel Extended PBR) & Photo-to-PBR (`from-image`)
 
-| Material Preset | Dimensions | Channels | GPU Synthesis | Full Export (PNG + ORM + `.glb` + Manifest) | Audit |
+| Workload | Dimensions | Channels | GPU Synthesis | Full Export | Audit |
 |---|---|---:|---:|---:|---:|
-| `lacquered_carbon_emissive` | **`2048×1024`** | **8** | **`117.44 ms`** | `530.97 ms` (11 files) | **100/100 [PASS]** |
+| `lacquered_carbon_emissive` (trim sheet) | **`2048×1024`** | **8** | **`117.44 ms`** | `530.97 ms` (11 files) | **100/100 [PASS]** |
+| `rugor from-image` (non-seamless PNG → seamless PBR) | **`512×512`** | **7** (incl. `bent_normal`) | **`152.28 ms`** | `245.96 ms` (12 files incl. `.glb`/`.mtlx`/`.html`) | **100/100 [PASS]** |
+| `weathered_brick` (100% safe `#![forbid(unsafe_code)]` GPU) | **`4096×4096`** | **6** | **`673.21 ms`** (`554.31 ms` kernel) | — | **100/100 [PASS]** |
 
 ---
 
@@ -57,14 +59,15 @@ Speedup of `gpu-metal` over 8-core Apple M1 CPU SIMD at 2K on `weathered_brick`:
 
 ---
 
-## 4. Quality & CI Verification Summary (`v1.2.0`)
+## 4. Quality & CI Verification Summary (`v1.3.0`)
 
+- Memory Safety Audit: **`#![forbid(unsafe_code)]`** in `src/lib.rs` & `src/main.rs` (**`0` `unsafe` blocks**)
 - Static Production Panic Audit: **`0` `.unwrap()/.expect()` calls** in non-test `src/`
 - `RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings`: **PASS (0 warnings)**
 - `RUSTFLAGS="-D warnings" cargo clippy --no-default-features --all-targets -- -D warnings`: **PASS (0 warnings)**
-- `RUSTFLAGS="-D warnings" cargo test --no-default-features`: **66/66 PASS** (56 unit tests + 10 integration tests)
-- `RUSTFLAGS="-D warnings" cargo test`: **66/66 PASS** (56 unit tests + 10 integration tests, including strict CPU↔GPU numerical parity `< 0.015` MAE across `height_to_bent_normal`, `multi_dir_warp`, `flood_fill_*`, `image_input`, `edge_detect`, `splatter`, `emissive`/`clearcoat`, and non-square trim sheets)
+- `RUSTFLAGS="-D warnings" cargo test --no-default-features`: **69/69 PASS** (58 unit tests + 11 integration tests)
+- `RUSTFLAGS="-D warnings" cargo test`: **69/69 PASS** (58 unit tests + 11 integration tests, including strict CPU↔GPU numerical parity `< 0.015` MAE across `stochastic_tile`, `delight`, `photo_to_pbr`, `height_to_bent_normal`, `multi_dir_warp`, `flood_fill_*`, `image_input`, `edge_detect`, `splatter`, `emissive`/`clearcoat`, and non-square trim sheets)
 - Cross-platform CI matrix: `ubuntu-latest`, `macos-latest`, `windows-latest` + automated `release.yml` binaries (`macos-arm64`, `linux-x86_64`, `windows-x86_64`) with `SHA256SUMS.txt`
 - `rugor eval -i examples/broken_demo.rgm --autofix`: **`15/100 [FAIL]` → 4 semantic patches → `100/100 [PASS]`**
-- All 11 presets pass `100/100` PBR physical & seamlessness audit
-- Live `rugor mcp` JSON-RPC 2.0 stdio verification (framed + NDJSON) across all 5 tools: **PASS**
+- All 11 presets + `from-image` Photo-to-PBR pass `100/100` PBR physical & seamlessness audit
+- Live `rugor mcp` JSON-RPC 2.0 stdio verification (framed + NDJSON) across all 5 tools (incl. `image_path` Photo-to-PBR): **PASS**

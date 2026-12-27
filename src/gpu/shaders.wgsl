@@ -1436,3 +1436,117 @@ fn op_multi_dir_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
         out_s[idx] = clamp(acc_s, 0.0, 1.0);
     }
 }
+
+// ---------- Deliot & Heitz (2019) Hex-Tile Stochastic Seamless Tiling ----------
+
+fn div_euclid_i32(a: i32, m: i32) -> i32 {
+    let r = rem_i32(a, m);
+    return (a - r) / m;
+}
+
+@compute @workgroup_size(16, 16)
+fn op_stochastic_tile(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let u = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let v = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let is_col = P.dims.w == 1u;
+    let px = max(i32(P.u_extra.x), 2);
+    let py = max(i32(P.u_extra.y), 2);
+    let rj = P.p0.x;
+    let p_exp = P.p0.y;
+    let margin = P.p0.z;
+    let span = P.p0.w;
+    let seed = P.dims.z;
+
+    let sx = fract1(u) * f32(px);
+    let sy = fract1(v) * f32(py);
+    let tx = sx - 0.5 * sy;
+    let ty = sy;
+    let ix = i32(floor(tx));
+    let iy = i32(floor(ty));
+    let fx = tx - f32(ix);
+    let fy = ty - f32(iy);
+
+    var vx0 = ix; var vy0 = iy;
+    var vx1 = ix + 1; var vy1 = iy;
+    var vx2 = ix; var vy2 = iy + 1;
+    var rw0 = 1.0 - fx - fy;
+    var rw1 = fx;
+    var rw2 = fy;
+    if (fx + fy > 1.0) {
+        vx0 = ix + 1; vy0 = iy + 1;
+        rw0 = fx + fy - 1.0;
+        rw1 = 1.0 - fy;
+        rw2 = 1.0 - fx;
+    }
+
+    let w0r = pow(max(rw0, 0.0), p_exp);
+    let w1r = pow(max(rw1, 0.0), p_exp);
+    let w2r = pow(max(rw2, 0.0), p_exp);
+    let wsum = max(w0r + w1r + w2r, 1e-6);
+    let w0 = w0r / wsum;
+    let w1 = w1r / wsum;
+    let w2 = w2r / wsum;
+    let norm = max(sqrt(w0 * w0 + w1 * w1 + w2 * w2), 1e-5);
+
+    var uvs = array<vec2<f32>, 3>();
+    let vs = array<vec2<i32>, 3>(vec2<i32>(vx0, vy0), vec2<i32>(vx1, vy1), vec2<i32>(vx2, vy2));
+    for (var k = 0; k < 3; k = k + 1) {
+        let vx = vs[k].x;
+        let vy = vs[k].y;
+        let q = div_euclid_i32(vy, py);
+        let jw = rem_i32(vy, py);
+        let iw = rem_i32(vx + q * (py / 2), px);
+        let h = hash2(iw, jw, seed);
+        let h2 = hash_u32(h + 0x9e3779b9u);
+        let h3 = hash_u32(h2 + 0x85ebca6bu);
+
+        let ou = margin + hash_f32(h) * span;
+        let ov = margin + hash_f32(h2) * span;
+        let ang = (hash_f32(h3) - 0.5) * TAU * rj;
+        let sa = sin(ang);
+        let ca = cos(ang);
+
+        let du = (sx - (f32(vx) + 0.5 * f32(vy))) / f32(px);
+        let dv = (sy - f32(vy)) / f32(py);
+        let rdu = du * ca - dv * sa;
+        let rdv = du * sa + dv * ca;
+        uvs[k] = vec2<f32>(
+            clamp(ou + rdu * 0.62, 0.005, 0.995),
+            clamp(ov + rdv * 0.62, 0.005, 0.995)
+        );
+    }
+
+    if (is_col) {
+        let c0 = c0_bilerp(uvs[0].x, uvs[0].y).xyz;
+        let c1 = c0_bilerp(uvs[1].x, uvs[1].y).xyz;
+        let c2 = c0_bilerp(uvs[2].x, uvs[2].y).xyz;
+        let mu = (c0 + c1 + c2) * (1.0 / 3.0);
+        let blended = mu + (w0 * (c0 - mu) + w1 * (c1 - mu) + w2 * (c2 - mu)) / norm;
+        out_c[idx] = pack_rgba(vec4<f32>(clamp(blended, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+    } else {
+        let c0 = s0_bilerp(uvs[0].x, uvs[0].y);
+        let c1 = s0_bilerp(uvs[1].x, uvs[1].y);
+        let c2 = s0_bilerp(uvs[2].x, uvs[2].y);
+        let mu = (c0 + c1 + c2) * (1.0 / 3.0);
+        let blended = mu + (w0 * (c0 - mu) + w1 * (c1 - mu) + w2 * (c2 - mu)) / norm;
+        out_s[idx] = clamp(blended, 0.0, 1.0);
+    }
+}
+
+// ---------- Photo Delighting (Two-Scale Illumination Normalization) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_delight_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let corr = clamp((in_s2[idx] + 0.08) / (in_s1[idx] + 0.08), 0.55, 1.85);
+    let sc = 1.0 + (corr - 1.0) * clamp(P.p0.x, 0.0, 1.0);
+    if (P.dims.w == 1u) {
+        let p = unpack_rgba(in_c0[idx]);
+        out_c[idx] = pack_rgba(vec4<f32>(clamp(p.xyz * sc, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+    } else {
+        out_s[idx] = clamp(in_s0[idx] * sc, 0.0, 1.0);
+    }
+}

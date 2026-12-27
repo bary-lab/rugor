@@ -720,3 +720,153 @@ fn test_bent_normal_multi_dir_warp_parity_and_mtlx_export() {
     assert!(mtlx_str.contains("vfx_bent_mtlx_clearcoat.png"));
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_stochastic_tile_delight_gpu_parity_and_photo_to_pbr() {
+    let tmp_dir = std::env::temp_dir().join("rugor_test_v130_photo");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Synthesize a deliberately NON-SEAMLESS brick/stone photograph with strong uneven directional lighting!
+    let (sw, sh) = (128u32, 128u32);
+    let mut rgb = Vec::with_capacity((sw * sh * 3) as usize);
+    for y in 0..sh {
+        for x in 0..sw {
+            let u = x as f32 / sw as f32;
+            let v = y as f32 / sh as f32;
+            // Non-integer brick frequency (3.7 x 5.3) guarantees hard seam mismatch on source photo!
+            let row = (v * 5.3).floor() as i32;
+            let bx = (u * 3.7 + if row % 2 == 0 { 0.0 } else { 0.5 }).fract();
+            let by = (v * 5.3).fract();
+            let mortar = bx < 0.08 || by < 0.10;
+            // Uneven diagonal cast shadow from top-left bright to bottom-right dark
+            let lighting = 0.58 + 0.55 * (1.0 - 0.65 * u - 0.35 * v);
+            let grain = ((x.wrapping_mul(37) ^ y.wrapping_mul(91)) & 31) as f32 / 255.0;
+            let (r, g, b) = if mortar {
+                (0.32, 0.30, 0.28)
+            } else {
+                (0.62 + grain, 0.34 + grain * 0.5, 0.24 + grain * 0.3)
+            };
+            rgb.push(((r * lighting).clamp(0.0, 1.0) * 255.0) as u8);
+            rgb.push(((g * lighting).clamp(0.0, 1.0) * 255.0) as u8);
+            rgb.push(((b * lighting).clamp(0.0, 1.0) * 255.0) as u8);
+        }
+    }
+    let photo_path = tmp_dir.join("nonseamless_brick_photo.png");
+    fs::write(&photo_path, rugor::export::png::encode_rgb8(sw, sh, &rgb)).unwrap();
+    let photo_str = photo_path.to_string_lossy().to_string();
+
+    let opts = rugor::photo::PhotoToPbrOptions {
+        name: "brick_photo_pbr".to_string(),
+        width: 128,
+        height: 128,
+        tile: true,
+        ..Default::default()
+    };
+
+    let (graph, maps_cpu, audit_cpu) =
+        rugor::photo::photo_to_pbr(&photo_str, &opts, EvalBackend::Cpu).expect("cpu photo_to_pbr");
+    assert_eq!(
+        audit_cpu.score, 100,
+        "photo_to_pbr must achieve 100/100 PBR audit score, got {}/100: {:?}",
+        audit_cpu.score, audit_cpu.issues
+    );
+    assert!(audit_cpu.passed);
+    assert!(
+        audit_cpu.seam_mse_max < 0.005,
+        "stochastic_tile photo_to_pbr seam_mse_max too high: {:.6}",
+        audit_cpu.seam_mse_max
+    );
+    assert!(maps_cpu.bent_normal.is_some());
+
+    // Verify CPU <-> GPU parity on the full photo_to_pbr graph (stochastic_tile + delight + bent_normal)!
+    if rugor::gpu::is_available() {
+        let maps_gpu = evaluate(&graph, Some(128), EvalBackend::Gpu).expect("gpu photo_to_pbr");
+        let audit_gpu = audit_pbr_maps(&maps_gpu);
+        assert_eq!(
+            audit_gpu.score, 100,
+            "GPU photo_to_pbr audit score must be 100/100, got {:?}",
+            audit_gpu.issues
+        );
+        let alb_mae = maps_cpu
+            .albedo
+            .data
+            .iter()
+            .zip(maps_gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>()
+            / maps_cpu.albedo.data.len() as f32;
+        let h_mae = maps_cpu
+            .height
+            .data
+            .iter()
+            .zip(maps_gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / maps_cpu.height.data.len() as f32;
+        assert!(alb_mae < 0.015, "stochastic_tile+delight CPU/GPU albedo drift: {alb_mae:.5}");
+        assert!(h_mae < 0.015, "stochastic_tile+delight CPU/GPU height drift: {h_mae:.5}");
+    }
+
+    // Export full PBR + GLB + MaterialX + HTML5 inspector
+    let out_dir = tmp_dir.join("out");
+    let exp_opts = ExportOptions {
+        png: true,
+        exr: false,
+        orm: true,
+        pack: PackTarget::Unreal,
+        glb: true,
+        glb_max_res: 128,
+        html: true,
+        mtlx: true,
+    };
+    export_pbr_maps(&maps_cpu, &out_dir, &exp_opts).unwrap();
+    assert!(out_dir.join("brick_photo_pbr_sphere.glb").exists());
+    assert!(out_dir.join("brick_photo_pbr.mtlx").exists());
+    assert!(out_dir.join("brick_photo_pbr_viewer.html").exists());
+    assert!(out_dir.join("brick_photo_pbr_bent_normal.png").exists());
+
+    // Also test MCP rugor_generate with image_path!
+    let mcp_out = tmp_dir.join("mcp_out");
+    let mcp_resp = handle_jsonrpc(&JsonValue::obj(vec![
+        ("jsonrpc", JsonValue::s("2.0")),
+        ("id", JsonValue::i(99)),
+        ("method", JsonValue::s("tools/call")),
+        (
+            "params",
+            JsonValue::obj(vec![
+                ("name", JsonValue::s("rugor_generate")),
+                (
+                    "arguments",
+                    JsonValue::obj(vec![
+                        ("image_path", JsonValue::s(&photo_str)),
+                        ("res", JsonValue::i(128)),
+                        ("out_dir", JsonValue::s(mcp_out.display().to_string())),
+                        ("mtlx", JsonValue::b(true)),
+                        ("html", JsonValue::b(true)),
+                    ]),
+                ),
+            ]),
+        ),
+    ]))
+    .unwrap();
+    let mcp_payload = mcp_resp
+        .get("result")
+        .unwrap()
+        .get("content")
+        .unwrap()
+        .as_array()
+        .unwrap()[0]
+        .get("text")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    let mcp_res = parse_json(mcp_payload).unwrap();
+    assert_eq!(
+        mcp_res.get("audit").unwrap().get("score").unwrap().as_u64(),
+        Some(100)
+    );
+    assert!(mcp_out.join("nonseamless_brick_photo.mtlx").exists());
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

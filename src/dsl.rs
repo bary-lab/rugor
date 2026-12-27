@@ -472,6 +472,8 @@ pub fn is_known_op(op: &str) -> bool {
             | "image_input"
             | "dir_warp"
             | "multi_dir_warp"
+            | "stochastic_tile"
+            | "delight"
             | "slope_blur"
             | "edge_detect"
             | "flood_fill_random"
@@ -516,6 +518,8 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("image_input", "generator", "path(\"file.png\"), mode(luma|rgb), colorspace(srgb|linear)"),
         ("dir_warp", "filter", "src, warp_map, intensity, angle"),
         ("multi_dir_warp", "filter", "src, warp_map, intensity, directions, angle, mode(avg|min|max|chain)"),
+        ("stochastic_tile", "filter", "src, scale, rot_jitter, blend, seed (Deliot-Heitz hex stochastic tiling)"),
+        ("delight", "filter", "src, radius, strength (high-pass photo shadow/highlight delighting)"),
         ("slope_blur", "filter", "src, slope, intensity, samples, mode(min|max|blur)"),
         ("edge_detect", "filter", "src, width, strength, roundness, mode(sobel|laplacian|morph)"),
         ("flood_fill_random", "filter", "src, threshold, min, max, seed (periodic torus island random ID)"),
@@ -1215,6 +1219,8 @@ mod tests {
         assert!(is_known_op("image_input"));
         assert!(is_known_op("height_to_bent_normal"));
         assert!(is_known_op("multi_dir_warp"));
-        assert_eq!(all_op_specs().len(), 39);
+        assert!(is_known_op("stochastic_tile"));
+        assert!(is_known_op("delight"));
+        assert_eq!(all_op_specs().len(), 41);
     }
 }

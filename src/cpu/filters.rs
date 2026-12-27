@@ -1884,6 +1884,170 @@ pub fn load_image_input(
     }
 }
 
+/// Deliot & Heitz (2019) Hex-Tile Stochastic Seamless Tiling with variance-preserving blending.
+/// Guarantees exact 4-way periodicity on [0, 1)^2 and breaks visible repetition on ANY photo or procedural texture!
+pub fn stochastic_tile(
+    src: &NodeBuf,
+    scale: f32,
+    rot_jitter: f32,
+    blend: f32,
+    seed: u32,
+) -> NodeBuf {
+    let px = (scale.round() as i32).clamp(2, 32);
+    // Even vertical period ensures exact 4-way toroidal wrap of the staggered hex lattice!
+    let py = (((px as f32 * 0.866_025_4).round() as i32).max(2) + 1) & !1;
+    let rj = rot_jitter.clamp(0.0, 1.0);
+    let p_exp = 1.0 + (1.0 - blend.clamp(0.05, 1.0)) * 3.0;
+    let margin = (0.65 / px as f32).clamp(0.05, 0.38);
+    let span = (1.0 - 2.0 * margin).max(0.1);
+
+    let hex_uvs = |u: f32, v: f32| -> ([(f32, f32); 3], [f32; 3]) {
+        let sx = u.rem_euclid(1.0) * px as f32;
+        let sy = v.rem_euclid(1.0) * py as f32;
+        let tx = sx - 0.5 * sy;
+        let ty = sy;
+        let ix = tx.floor() as i32;
+        let iy = ty.floor() as i32;
+        let fx = tx - ix as f32;
+        let fy = ty - iy as f32;
+
+        let (verts, raw_w) = if fx + fy <= 1.0 {
+            ([(ix, iy), (ix + 1, iy), (ix, iy + 1)], [1.0 - fx - fy, fx, fy])
+        } else {
+            (
+                [(ix + 1, iy + 1), (ix + 1, iy), (ix, iy + 1)],
+                [fx + fy - 1.0, 1.0 - fy, 1.0 - fx],
+            )
+        };
+
+        let w0 = raw_w[0].max(0.0).powf(p_exp);
+        let w1 = raw_w[1].max(0.0).powf(p_exp);
+        let w2 = raw_w[2].max(0.0).powf(p_exp);
+        let wsum = (w0 + w1 + w2).max(1e-6);
+        let weights = [w0 / wsum, w1 / wsum, w2 / wsum];
+
+        let mut uvs = [(0.0f32, 0.0f32); 3];
+        for k in 0..3 {
+            let (vx, vy) = verts[k];
+            // Exact toroidal lattice canonical wrapping:
+            // shifting v -> v+1 shifts (vx, vy) -> (vx - py/2, vy + py)
+            let q = vy.div_euclid(py);
+            let jw = vy.rem_euclid(py);
+            let iw = (vx + q * (py / 2)).rem_euclid(px);
+            let h = crate::cpu::noise::hash2(iw, jw, seed);
+            let h2 = crate::cpu::noise::hash_u32(h.wrapping_add(0x9e37_79b9));
+            let h3 = crate::cpu::noise::hash_u32(h2.wrapping_add(0x85eb_ca6b));
+
+            // Keep vertex origin inside safe interior [margin, 1-margin] so non-seamless source borders never appear!
+            let ou = margin + crate::cpu::noise::hash_f32(h) * span;
+            let ov = margin + crate::cpu::noise::hash_f32(h2) * span;
+            let ang = (crate::cpu::noise::hash_f32(h3) - 0.5) * TAU * rj;
+            let (sa, ca) = ang.sin_cos();
+
+            // Local offset from vertex center in normalized tile space (continuous across torus seams!)
+            let du = (sx - (vx as f32 + 0.5 * vy as f32)) / px as f32;
+            let dv = (sy - vy as f32) / py as f32;
+            let rdu = du * ca - dv * sa;
+            let rdv = du * sa + dv * ca;
+            uvs[k] = (
+                (ou + rdu * 0.62).clamp(0.005, 0.995),
+                (ov + rdv * 0.62).clamp(0.005, 0.995),
+            );
+        }
+        (uvs, weights)
+    };
+
+    match src {
+        NodeBuf::Scalar(s) => {
+            let inv_w = 1.0 / s.width.max(1) as f32;
+            let inv_h = 1.0 / s.height.max(1) as f32;
+            NodeBuf::Scalar(parallel_rows_scalar(s.width, s.height, |x, y| {
+                let (uvs, w) = hex_uvs((x as f32 + 0.5) * inv_w, (y as f32 + 0.5) * inv_h);
+                let c0 = s.sample_bilinear(uvs[0].0, uvs[0].1);
+                let c1 = s.sample_bilinear(uvs[1].0, uvs[1].1);
+                let c2 = s.sample_bilinear(uvs[2].0, uvs[2].1);
+                let mu = (c0 + c1 + c2) * (1.0 / 3.0);
+                let norm = (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt().max(1e-5);
+                let val = mu + (w[0] * (c0 - mu) + w[1] * (c1 - mu) + w[2] * (c2 - mu)) / norm;
+                val.clamp(0.0, 1.0)
+            }))
+        }
+        NodeBuf::Color(c) => {
+            let inv_w = 1.0 / c.width.max(1) as f32;
+            let inv_h = 1.0 / c.height.max(1) as f32;
+            NodeBuf::Color(parallel_rows_color(c.width, c.height, |x, y| {
+                let (uvs, w) = hex_uvs((x as f32 + 0.5) * inv_w, (y as f32 + 0.5) * inv_h);
+                let c0 = c.sample_bilinear(uvs[0].0, uvs[0].1);
+                let c1 = c.sample_bilinear(uvs[1].0, uvs[1].1);
+                let c2 = c.sample_bilinear(uvs[2].0, uvs[2].1);
+                let norm = (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt().max(1e-5);
+                let mut out = [0.0f32; 4];
+                for ch in 0..3 {
+                    let mu = (c0[ch] + c1[ch] + c2[ch]) * (1.0 / 3.0);
+                    let v = mu + (w[0] * (c0[ch] - mu) + w[1] * (c1[ch] - mu) + w[2] * (c2[ch] - mu)) / norm;
+                    out[ch] = v.clamp(0.0, 1.0);
+                }
+                out[3] = 1.0;
+                out
+            }))
+        }
+    }
+}
+
+/// Photo Delighting filter: removes uneven low-frequency cast shadows and specular hotspots
+/// via two-scale high-pass illumination ratio while preserving global albedo brightness.
+pub fn delight(src: &NodeBuf, radius: f32, strength: f32) -> NodeBuf {
+    let r1 = radius.clamp(0.01, 0.08);
+    let r2 = (r1 * 2.5).clamp(0.06, 0.1);
+    let st = strength.clamp(0.0, 1.0);
+    let luma = src.as_scalar();
+    let l_blur = gaussian_blur(&luma, r1);
+    let l_wide_1 = gaussian_blur(&l_blur, r2);
+    let l_wide = gaussian_blur(&l_wide_1, r2);
+
+    match src {
+        NodeBuf::Scalar(s) => {
+            let data = s
+                .data
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| {
+                    let corr = ((l_wide.data[i] + 0.08) / (l_blur.data[i] + 0.08)).clamp(0.55, 1.85);
+                    let scale = 1.0 + (corr - 1.0) * st;
+                    (v * scale).clamp(0.0, 1.0)
+                })
+                .collect();
+            NodeBuf::Scalar(ScalarBuf {
+                width: s.width,
+                height: s.height,
+                data,
+            })
+        }
+        NodeBuf::Color(c) => {
+            let data = c
+                .data
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let corr = ((l_wide.data[i] + 0.08) / (l_blur.data[i] + 0.08)).clamp(0.55, 1.85);
+                    let scale = 1.0 + (corr - 1.0) * st;
+                    [
+                        (p[0] * scale).clamp(0.0, 1.0),
+                        (p[1] * scale).clamp(0.0, 1.0),
+                        (p[2] * scale).clamp(0.0, 1.0),
+                        1.0,
+                    ]
+                })
+                .collect();
+            NodeBuf::Color(ColorBuf {
+                width: c.width,
+                height: c.height,
+                data,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2138,5 +2302,89 @@ mod tests {
             assert!(os.data.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
             assert!(oc.data.iter().all(|p| p[0].is_finite() && (0.0..=1.0).contains(&p[0])));
         }
+    }
+
+    #[test]
+    fn test_stochastic_tile_eliminates_seams_and_preserves_flat_color() {
+        // 1. Flat constant input must stay identical (variance-preserving zero-drift)
+        let flat_c = NodeBuf::Color(ColorBuf::new(32, 32, [0.42, 0.61, 0.28, 1.0]));
+        let tiled_flat = stochastic_tile(&flat_c, 4.0, 0.5, 0.4, 11).as_color();
+        for p in &tiled_flat.data {
+            assert!((p[0] - 0.42).abs() < 1e-4 && (p[1] - 0.61).abs() < 1e-4 && (p[2] - 0.28).abs() < 1e-4);
+        }
+
+        // 2. Hard non-seamless linear gradient (massive jump at u=0/1 and v=0/1) -> becomes 4-way seamless!
+        let (w, h) = (128u32, 128u32);
+        let mut grad_s = ScalarBuf::new(w, h, 0.0);
+        let mut grad_c = ColorBuf::new(w, h, [0.0, 0.0, 0.0, 1.0]);
+        for y in 0..h {
+            for x in 0..w {
+                let u = x as f32 / (w - 1) as f32;
+                let v = y as f32 / (h - 1) as f32;
+                let idx = (y * w + x) as usize;
+                grad_s.data[idx] = (0.15 + 0.7 * u).clamp(0.0, 1.0);
+                grad_c.data[idx] = [0.2 + 0.65 * u, 0.2 + 0.65 * v, 0.4, 1.0];
+            }
+        }
+        let ts = stochastic_tile(&NodeBuf::Scalar(grad_s), 4.0, 0.4, 0.55, 7).as_scalar();
+        let tc = stochastic_tile(&NodeBuf::Color(grad_c), 4.0, 0.4, 0.55, 7).as_color();
+
+        let seam_mse_s_x: f32 = (0..h)
+            .map(|y| (ts.get_wrap(0, y as i32) - ts.get_wrap(w as i32 - 1, y as i32)).powi(2))
+            .sum::<f32>()
+            / h as f32;
+        let seam_mse_s_y: f32 = (0..w)
+            .map(|x| (ts.get_wrap(x as i32, 0) - ts.get_wrap(x as i32, h as i32 - 1)).powi(2))
+            .sum::<f32>()
+            / w as f32;
+        assert!(seam_mse_s_x < 0.001, "scalar stochastic_tile X seam MSE too high: {seam_mse_s_x:.6}");
+        assert!(seam_mse_s_y < 0.001, "scalar stochastic_tile Y seam MSE too high: {seam_mse_s_y:.6}");
+
+        let seam_mse_c_x: f32 = (0..h)
+            .map(|y| {
+                let a = tc.get_wrap(0, y as i32);
+                let b = tc.get_wrap(w as i32 - 1, y as i32);
+                ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)) / 3.0
+            })
+            .sum::<f32>()
+            / h as f32;
+        let seam_mse_c_y: f32 = (0..w)
+            .map(|x| {
+                let a = tc.get_wrap(x as i32, 0);
+                let b = tc.get_wrap(x as i32, h as i32 - 1);
+                ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)) / 3.0
+            })
+            .sum::<f32>()
+            / w as f32;
+        assert!(seam_mse_c_x < 0.001, "color stochastic_tile X seam MSE too high: {seam_mse_c_x:.6}");
+        assert!(seam_mse_c_y < 0.001, "color stochastic_tile Y seam MSE too high: {seam_mse_c_y:.6}");
+    }
+
+    #[test]
+    fn test_delight_preserves_flat_and_lifts_cast_shadow() {
+        let flat = NodeBuf::Color(ColorBuf::new(32, 32, [0.5, 0.4, 0.3, 1.0]));
+        let dl_flat = delight(&flat, 0.05, 0.8).as_color();
+        assert!((dl_flat.data[0][0] - 0.5).abs() < 1e-4);
+
+        // Create a gray surface with a soft cast shadow dip in the center
+        let (w, h) = (64u32, 64u32);
+        let mut lit = ColorBuf::new(w, h, [0.55, 0.55, 0.55, 1.0]);
+        for y in 0..h {
+            for x in 0..w {
+                let dx = (x as f32 - 32.0) / 10.0;
+                let dy = (y as f32 - 32.0) / 10.0;
+                let shadow = 1.0 - 0.55 * (-0.5 * (dx * dx + dy * dy)).exp();
+                let v = 0.55 * shadow;
+                lit.data[(y * w + x) as usize] = [v, v, v, 1.0];
+            }
+        }
+        let orig_center = lit.get_wrap(32, 32)[0];
+        let dl = delight(&NodeBuf::Color(lit), 0.06, 0.85).as_color();
+        let new_center = dl.get_wrap(32, 32)[0];
+        assert!(
+            new_center > orig_center + 0.04,
+            "delight should lift shadow dip: orig={orig_center:.4}, after={new_center:.4}"
+        );
+        assert!(dl.data.iter().all(|p| p[0].is_finite() && (0.0..=1.0).contains(&p[0])));
     }
 }

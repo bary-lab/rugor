@@ -1,4 +1,5 @@
 //! Rugor — AI-native pure-Rust GPU procedural 4K PBR material node engine.
+#![forbid(unsafe_code)]
 
 pub mod audit;
 pub mod cpu;
@@ -8,6 +9,7 @@ pub mod gpu;
 pub mod image;
 pub mod json;
 pub mod mcp;
+pub mod photo;
 pub mod presets;
 pub mod preview;
 

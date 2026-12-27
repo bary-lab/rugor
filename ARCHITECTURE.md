@@ -1,19 +1,19 @@
-# Rugor Architecture (`v1.2.0`)
+# Rugor Architecture (`v1.3.0`)
 
 ## 1. End-to-End Pipeline
 
 ```text
   .rgm DSL (< 650 tokens)  ──►  Lexer / Parser / DAG Topo-Sort  ──►  Semantic Patch / Formatter
-  (square or WxH trim sheet)               │
-  (+ external PNG image_input)             │
+  OR Raw PNG (`from-image`)                │
+  (Photo-to-PBR Auto-Graph)                │
                      ┌─────────────────────┴─────────────────────┐
                      ▼                                           ▼
         [GPU Backend: wgpu 31]                     [Lite Backend: CPU Multi-Core SIMD]
         Metal / Vulkan / DX12                      std::thread::scope row-banded f32
-        • Unified 39-op hybrid DAG                 • Exact mathematical parity (< 0.015 MAE)
+        • Unified 41-op hybrid DAG                 • Exact mathematical parity (< 0.015 MAE)
         • Liveness-pooled f32 + f16(vec2<u32>)     • O(N) Periodic 2D Felzenszwalb EDT Bevel
-        • JFA Bevel + Bent Normals + Flood-Fill    • Torus Union-Find Flood-Fill Suite
-        • Zero production unwrap/expect calls      • Zero GPU dependency (~654 KB binary)
+        • Deliot-Heitz Hex Tile + Delight + JFA    • Torus Union-Find Flood-Fill Suite
+        • #![forbid(unsafe_code)] + 0 prod unwrap  • Zero GPU dependency (~670 KB binary)
                      │                                           │
                      └─────────────────────┬─────────────────────┘
                                            ▼
@@ -50,7 +50,9 @@ Every procedural generator and filter in Rugor operates strictly on the flat 2-t
   - **Multi-Directional Warp (`multi_dir_warp`)**: Warps scalar or color maps across `2..=8` evenly-spaced angles in `avg`, `min`, `max`, or sequential `chain` mode on both CPU & WGSL GPU.
   - **Horizon Bent Normal Baker (`height_to_bent_normal`)**: Marches `directions × steps` horizon rays to integrate the average unoccluded sky direction in tangent space (OpenGL `+Y` or DirectX `-Y`), eliminating indirect specular light-leaking in Unreal Engine 5 / Unity HDRP.
   - **MaterialX v1.38 `.mtlx` Exporter (`src/export/mtlx.rs`)**: Emits zero-dependency well-formed XML with `<open_pbr_surface>`, companion `<standard_surface>`, `<displacement>`, `<surfacematerial>`, and `<tiledimage>` bindings across all active channels.
-  - **Zero-Panic Hardening**: Zero `.unwrap()/.expect()` calls in production `src/`; bounded zlib inflation (`decompress_to_vec_zlib_with_limit`) and `8192×8192` / 64M-pixel DoS guards in `decode_png`.
+  - **Deliot & Heitz (2019) Hex-Tile Stochastic Seamless Tiling (`stochastic_tile`)**: Maps any non-seamless photographic or procedural input onto a 4-way toroidal staggered hex lattice (`py` snapped to even integers so vertical wrap shifts `vx -> vx - py/2` canonically via `div_euclid`/`rem_euclid`), keeps patch origins inside a safe interior margin so non-seamless photo borders never leak in, and applies variance-preserving barycentric blending on both CPU & WGSL GPU (`seam_mse < 0.001`).
+  - **Photo Delighting & Photo-to-4K-PBR Pipeline (`delight`, `src/photo.rs`, `rugor from-image`)**: Removes uneven cast shadows and specular hotspots via multi-scale Gaussian illumination ratio normalization (`(l_wide + 0.08) / (l_blur + 0.08)`), synthesizes multi-scale height, Scharr normal, HBAO, horizon bent normal, roughness, and physically clamped albedo, and automatically runs `eval --autofix` to guarantee `100/100 [PASS]`.
+  - **100% Memory-Safe & Zero-Panic Hardening**: `#![forbid(unsafe_code)]` enforced crate-wide in both `src/lib.rs` and `src/main.rs` (0 `unsafe` blocks, safe little-endian uniform/staging serialization and safe thread-scoped `f16` unpacking), zero `.unwrap()/.expect()` calls in production `src/`, bounded zlib inflation (`decompress_to_vec_zlib_with_limit`), and `8192×8192` / 64M-pixel DoS guards in `decode_png`.
 
 ---
 
@@ -87,4 +89,4 @@ Designed for **sub-second 4K (`4096×4096`, 16.78M pixels)** synthesis while kee
 | `wgpu` 31 (`std`, platform backend only, `wgsl`) | Metal (macOS) / Vulkan (Linux) / DX12+Vulkan (Win) Compute | `gpu` only |
 | `pollster` 1.0 | Blocking async GPU adapter/device init | `gpu` only |
 
-No `serde`, `serde_json`, `clap`, `image`, `exr`, `gltf`, `rayon`, or `tokio` — custom zero-dependency JSON (`src/json.rs`), PNG encoder/decoder, OpenEXR/MaterialX/glTF `.glb`/HTML5 inspector (`src/export/`), thread-scoped parallelism (`std::thread::scope`), and stdio MCP server (`src/mcp.rs`) keep `rugor-lite` at **654 KB** and full GPU `rugor` at **2.15 MiB**.
+No `serde`, `serde_json`, `clap`, `image`, `exr`, `gltf`, `rayon`, or `tokio` — custom zero-dependency JSON (`src/json.rs`), PNG encoder/decoder, OpenEXR/MaterialX/glTF `.glb`/HTML5 inspector (`src/export/`), thread-scoped parallelism (`std::thread::scope`), and stdio MCP server (`src/mcp.rs`) keep `rugor-lite` at **670 KB** and full GPU `rugor` at **2.18 MiB**.

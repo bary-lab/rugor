@@ -332,6 +332,19 @@ fn eval_node(
             let mode = node.get_str("mode", "avg");
             Ok(filters::multi_dir_warp(src, &wm, intensity, dirs, angle, mode))
         }
+        "stochastic_tile" => {
+            let src = req_node(node, "src", bufs)?;
+            let scale = node.get_f32("scale", 4.0);
+            let rot_jitter = node.get_f32("rot_jitter", 1.0);
+            let blend = node.get_f32("blend", 0.4);
+            Ok(filters::stochastic_tile(src, scale, rot_jitter, blend, seed))
+        }
+        "delight" => {
+            let src = req_node(node, "src", bufs)?;
+            let radius = node.get_f32("radius", 0.06);
+            let strength = node.get_f32("strength", 0.65);
+            Ok(filters::delight(src, radius, strength))
+        }
         "slope_blur" => {
             let src = req_scalar(node, "src", bufs)?;
             let slope = req_scalar(node, "slope", bufs)?;

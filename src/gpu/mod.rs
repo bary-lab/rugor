@@ -40,15 +40,48 @@ mod inner {
         }
     }
 
+    const GPU_PARAMS_BYTES: usize = 336;
+    const _: () = assert!(std::mem::size_of::<GpuParams>() == GPU_PARAMS_BYTES);
+
     impl GpuParams {
-        fn as_bytes(&self) -> &[u8] {
-            unsafe {
-                std::slice::from_raw_parts(
-                    (self as *const Self) as *const u8,
-                    std::mem::size_of::<Self>(),
-                )
+        fn write_le_bytes(&self, dst: &mut [u8]) {
+            let mut off = 0usize;
+            for v in self.dims {
+                dst[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                off += 4;
+            }
+            for v in self.u_extra {
+                dst[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                off += 4;
+            }
+            for arr in [self.p0, self.p1, self.p2] {
+                for v in arr {
+                    dst[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                    off += 4;
+                }
+            }
+            for stop in self.stops {
+                for v in stop {
+                    dst[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                    off += 4;
+                }
             }
         }
+    }
+
+    fn f32_slice_to_le_bytes(data: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() * 4);
+        for &v in data {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn le_bytes_to_f32_vec(raw: &[u8], n_px: usize) -> Vec<f32> {
+        raw.chunks_exact(4)
+            .take(n_px)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect()
     }
 
     struct CachedBuffers {
@@ -607,8 +640,7 @@ mod inner {
         for step in &steps {
             if let GpuStep::Dispatch(d) = step {
                 let off = u_cursor * UNIFORM_STRIDE as usize;
-                let src = d.params.as_bytes();
-                uni_bytes[off..off + src.len()].copy_from_slice(src);
+                d.params.write_le_bytes(&mut uni_bytes[off..off + GPU_PARAMS_BYTES]);
                 u_cursor += 1;
             }
         }
@@ -727,10 +759,8 @@ mod inner {
                             });
                         has_pending_dispatches = false;
                     }
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4)
-                    };
-                    ctx.queue.write_buffer(&s_bufs[*dst_s], 0, bytes);
+                    let bytes = f32_slice_to_le_bytes(data);
+                    ctx.queue.write_buffer(&s_bufs[*dst_s], 0, &bytes);
                     ff_cache.retain(|&(src_i, _, _), _| src_i != *dst_s);
                 }
                 GpuStep::UploadColor { dst_c, data } => {
@@ -774,15 +804,7 @@ mod inner {
                             .get_mapped_range()
                             .map_err(|e| format!("gpu flood_fill map failed: {e}"))?;
                         let n_px = (w as usize) * (h as usize);
-                        let mut host_s = Vec::with_capacity(n_px);
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                view.as_ptr(),
-                                host_s.as_mut_ptr() as *mut u8,
-                                n_px * 4,
-                            );
-                            host_s.set_len(n_px);
-                        }
+                        let host_s = le_bytes_to_f32_vec(&view, n_px);
                         drop(view);
                         st_hgt.unmap();
 
@@ -819,13 +841,8 @@ mod inner {
                             crate::cpu::filters::flood_fill_bbox_from_field(field, mode, *invert)
                         }
                     };
-                    let out_bytes = unsafe {
-                        std::slice::from_raw_parts(
-                            result.data.as_ptr() as *const u8,
-                            result.data.len() * 4,
-                        )
-                    };
-                    ctx.queue.write_buffer(&s_bufs[*dst_s], 0, out_bytes);
+                    let out_bytes = f32_slice_to_le_bytes(&result.data);
+                    ctx.queue.write_buffer(&s_bufs[*dst_s], 0, &out_bytes);
                     ff_cache.retain(|&(src_i, _, _), _| src_i != *dst_s);
                 }
             }
@@ -916,18 +933,7 @@ mod inner {
                 let t1 = s.spawn(|| unpack_f16_rgba_fast(&v_alb, n_px));
                 let t2 = s.spawn(|| unpack_f16_rgba_fast(&v_nrm, n_px));
                 let t3 = s.spawn(|| unpack_f16_rma_fast(&v_rma, n_px));
-                let t4 = s.spawn(|| {
-                    let mut h = Vec::with_capacity(n_px);
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            v_hgt.as_ptr(),
-                            h.as_mut_ptr() as *mut u8,
-                            n_px * 4,
-                        );
-                        h.set_len(n_px);
-                    }
-                    h
-                });
+                let t4 = s.spawn(|| le_bytes_to_f32_vec(&v_hgt, n_px));
                 Ok((
                     t1.join().map_err(|_| "gpu albedo unpack worker panicked".to_string())?,
                     t2.join().map_err(|_| "gpu normal unpack worker panicked".to_string())?,
@@ -941,21 +947,10 @@ mod inner {
             height: h,
             data: unpack_f16_rgba_fast(buf, n_px),
         });
-        let clearcoat = v_cc.as_ref().map(|buf| {
-            let mut cc = Vec::with_capacity(n_px);
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    buf.as_ptr(),
-                    cc.as_mut_ptr() as *mut u8,
-                    n_px * 4,
-                );
-                cc.set_len(n_px);
-            }
-            ScalarBuf {
-                width: w,
-                height: h,
-                data: cc,
-            }
+        let clearcoat = v_cc.as_ref().map(|buf| ScalarBuf {
+            width: w,
+            height: h,
+            data: le_bytes_to_f32_vec(buf, n_px),
         });
         let bent_normal = v_bn.as_ref().map(|buf| ColorBuf {
             width: w,
@@ -1092,41 +1087,36 @@ mod inner {
     }
 
     fn unpack_f16_rgba_fast(raw: &[u8], n_px: usize) -> Vec<[f32; 4]> {
-        let mut out: Vec<[f32; 4]> = Vec::with_capacity(n_px);
-        let spare = &mut out.spare_capacity_mut()[..n_px];
+        let mut out: Vec<[f32; 4]> = vec![[0.0; 4]; n_px];
         let chunk = n_px.div_ceil(2);
         std::thread::scope(|s| {
-            for (ci, dst) in spare.chunks_mut(chunk).enumerate() {
+            for (ci, dst) in out.chunks_mut(chunk).enumerate() {
                 let start = ci * chunk;
                 let src = &raw[start * 8..(start + dst.len()) * 8];
                 s.spawn(move || {
-                    for (i, slot) in dst.iter_mut().enumerate() {
-                        let o = i * 8;
-                        let r = u16::from_le_bytes([src[o], src[o + 1]]);
-                        let g = u16::from_le_bytes([src[o + 2], src[o + 3]]);
-                        let b = u16::from_le_bytes([src[o + 4], src[o + 5]]);
-                        let a = u16::from_le_bytes([src[o + 6], src[o + 7]]);
-                        slot.write([f16_to_f32(r), f16_to_f32(g), f16_to_f32(b), f16_to_f32(a)]);
+                    for (slot, px) in dst.iter_mut().zip(src.chunks_exact(8)) {
+                        let r = u16::from_le_bytes([px[0], px[1]]);
+                        let g = u16::from_le_bytes([px[2], px[3]]);
+                        let b = u16::from_le_bytes([px[4], px[5]]);
+                        let a = u16::from_le_bytes([px[6], px[7]]);
+                        *slot = [f16_to_f32(r), f16_to_f32(g), f16_to_f32(b), f16_to_f32(a)];
                     }
                 });
             }
         });
-        unsafe { out.set_len(n_px); }
         out
     }
 
     fn unpack_f16_rma_fast(raw: &[u8], n_px: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-        let mut rough: Vec<f32> = Vec::with_capacity(n_px);
-        let mut metal: Vec<f32> = Vec::with_capacity(n_px);
-        let mut ao: Vec<f32> = Vec::with_capacity(n_px);
-        let r_sp = &mut rough.spare_capacity_mut()[..n_px];
-        let m_sp = &mut metal.spare_capacity_mut()[..n_px];
-        let a_sp = &mut ao.spare_capacity_mut()[..n_px];
+        let mut rough: Vec<f32> = vec![0.0; n_px];
+        let mut metal: Vec<f32> = vec![0.0; n_px];
+        let mut ao: Vec<f32> = vec![0.0; n_px];
         let chunk = n_px.div_ceil(2);
         std::thread::scope(|s| {
-            let (r0, r1) = r_sp.split_at_mut(chunk.min(n_px));
-            let (m0, m1) = m_sp.split_at_mut(chunk.min(n_px));
-            let (a0, a1) = a_sp.split_at_mut(chunk.min(n_px));
+            let split = chunk.min(n_px);
+            let (r0, r1) = rough.split_at_mut(split);
+            let (m0, m1) = metal.split_at_mut(split);
+            let (a0, a1) = ao.split_at_mut(split);
             let src0 = &raw[0..r0.len() * 8];
             let src1 = &raw[r0.len() * 8..n_px * 8];
             s.spawn(move || {
@@ -1135,9 +1125,9 @@ mod inner {
                     .zip(m0.iter_mut())
                     .zip(a0.iter_mut().zip(src0.chunks_exact(8)))
                 {
-                    r.write(f16_to_f32(u16::from_le_bytes([px[0], px[1]])));
-                    m.write(f16_to_f32(u16::from_le_bytes([px[2], px[3]])));
-                    a.write(f16_to_f32(u16::from_le_bytes([px[4], px[5]])));
+                    *r = f16_to_f32(u16::from_le_bytes([px[0], px[1]]));
+                    *m = f16_to_f32(u16::from_le_bytes([px[2], px[3]]));
+                    *a = f16_to_f32(u16::from_le_bytes([px[4], px[5]]));
                 }
             });
             s.spawn(move || {
@@ -1146,17 +1136,12 @@ mod inner {
                     .zip(m1.iter_mut())
                     .zip(a1.iter_mut().zip(src1.chunks_exact(8)))
                 {
-                    r.write(f16_to_f32(u16::from_le_bytes([px[0], px[1]])));
-                    m.write(f16_to_f32(u16::from_le_bytes([px[2], px[3]])));
-                    a.write(f16_to_f32(u16::from_le_bytes([px[4], px[5]])));
+                    *r = f16_to_f32(u16::from_le_bytes([px[0], px[1]]));
+                    *m = f16_to_f32(u16::from_le_bytes([px[2], px[3]]));
+                    *a = f16_to_f32(u16::from_le_bytes([px[4], px[5]]));
                 }
             });
         });
-        unsafe {
-            rough.set_len(n_px);
-            metal.set_len(n_px);
-            ao.set_len(n_px);
-        }
         (rough, metal, ao)
     }
 
@@ -2082,6 +2067,163 @@ mod inner {
                         Ok(push_s("op_seam_fix", params, Some(src.pool_idx), None, None, None, pool, dispatches))
                     }
                 }
+            }
+            "stochastic_tile" => {
+                let src_id = node.get_ref("src").ok_or("stochastic_tile requires src")?;
+                let src = *slots.get(src_id).ok_or("stochastic_tile missing src")?;
+                let scale = node.get_f32("scale", 4.0);
+                let px = (scale.round() as i32).clamp(2, 32);
+                let py = (((px as f32 * 0.866_025_4).round() as i32).max(2) + 1) & !1;
+                let rj = node.get_f32("rot_jitter", 0.35).clamp(0.0, 1.0);
+                let blend = node.get_f32("blend", 0.38).clamp(0.05, 1.0);
+                let p_exp = 1.0 + (1.0 - blend) * 3.0;
+                let margin = (0.65 / px as f32).clamp(0.05, 0.38);
+                let span = (1.0 - 2.0 * margin).max(0.1);
+                params.u_extra[0] = px as u32;
+                params.u_extra[1] = py as u32;
+                params.p0 = [rj, p_exp, margin, span];
+                match src.kind {
+                    SlotKind::Color => {
+                        params.dims[3] = 1;
+                        Ok(push_c("op_stochastic_tile", params, None, None, None, Some(src.pool_idx), None, pool, dispatches))
+                    }
+                    SlotKind::Scalar => {
+                        params.dims[3] = 0;
+                        Ok(push_s("op_stochastic_tile", params, Some(src.pool_idx), None, None, None, pool, dispatches))
+                    }
+                }
+            }
+            "delight" => {
+                let src_id = node.get_ref("src").ok_or("delight requires src")?;
+                let src = *slots.get(src_id).ok_or("delight missing src")?;
+                let r1 = node.get_f32("radius", 0.05).clamp(0.01, 0.08);
+                let r2 = (r1 * 2.5).clamp(0.06, 0.1);
+                let st = node.get_f32("strength", 0.7).clamp(0.0, 1.0);
+                let (luma_s, tmp_luma) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
+
+                // Pass 1: l_blur = gaussian_blur(luma, r1)
+                let mid1 = pool.alloc_s();
+                let l_blur = pool.alloc_s();
+                let mut bh1 = params;
+                bh1.p0[0] = r1;
+                bh1.dims[3] = 0;
+                dispatches.push(GpuStep::dispatch(DispatchSpec {
+                    entry: "op_blur_sep",
+                    params: bh1,
+                    in_s0: Some(luma_s),
+                    in_s1: None,
+                    in_s2: None,
+                    in_c0: None,
+                    in_c1: None,
+                    out_s: Some(mid1),
+                    out_c: None,
+                }));
+                let mut bv1 = bh1;
+                bv1.dims[3] = 1;
+                dispatches.push(GpuStep::dispatch(DispatchSpec {
+                    entry: "op_blur_sep",
+                    params: bv1,
+                    in_s0: Some(mid1),
+                    in_s1: None,
+                    in_s2: None,
+                    in_c0: None,
+                    in_c1: None,
+                    out_s: Some(l_blur),
+                    out_c: None,
+                }));
+                pool.free_s(mid1);
+                if let Some(t) = tmp_luma { pool.free_s(t); }
+
+                // Pass 2 & 3: l_wide = gaussian_blur(gaussian_blur(l_blur, r2), r2)
+                let mid2 = pool.alloc_s();
+                let l_wide_1 = pool.alloc_s();
+                let mut bh2 = params;
+                bh2.p0[0] = r2;
+                bh2.dims[3] = 0;
+                dispatches.push(GpuStep::dispatch(DispatchSpec {
+                    entry: "op_blur_sep",
+                    params: bh2,
+                    in_s0: Some(l_blur),
+                    in_s1: None,
+                    in_s2: None,
+                    in_c0: None,
+                    in_c1: None,
+                    out_s: Some(mid2),
+                    out_c: None,
+                }));
+                let mut bv2 = bh2;
+                bv2.dims[3] = 1;
+                dispatches.push(GpuStep::dispatch(DispatchSpec {
+                    entry: "op_blur_sep",
+                    params: bv2,
+                    in_s0: Some(mid2),
+                    in_s1: None,
+                    in_s2: None,
+                    in_c0: None,
+                    in_c1: None,
+                    out_s: Some(l_wide_1),
+                    out_c: None,
+                }));
+                let l_wide = pool.alloc_s();
+                dispatches.push(GpuStep::dispatch(DispatchSpec {
+                    entry: "op_blur_sep",
+                    params: bh2,
+                    in_s0: Some(l_wide_1),
+                    in_s1: None,
+                    in_s2: None,
+                    in_c0: None,
+                    in_c1: None,
+                    out_s: Some(mid2),
+                    out_c: None,
+                }));
+                dispatches.push(GpuStep::dispatch(DispatchSpec {
+                    entry: "op_blur_sep",
+                    params: bv2,
+                    in_s0: Some(mid2),
+                    in_s1: None,
+                    in_s2: None,
+                    in_c0: None,
+                    in_c1: None,
+                    out_s: Some(l_wide),
+                    out_c: None,
+                }));
+                pool.free_s(mid2);
+                pool.free_s(l_wide_1);
+
+                let mut ap = params;
+                ap.p0[0] = st;
+                let out = match src.kind {
+                    SlotKind::Color => {
+                        ap.dims[3] = 1;
+                        push_c(
+                            "op_delight_apply",
+                            ap,
+                            None,
+                            Some(l_blur),
+                            Some(l_wide),
+                            Some(src.pool_idx),
+                            None,
+                            pool,
+                            dispatches,
+                        )
+                    }
+                    SlotKind::Scalar => {
+                        ap.dims[3] = 0;
+                        push_s(
+                            "op_delight_apply",
+                            ap,
+                            Some(src.pool_idx),
+                            Some(l_blur),
+                            Some(l_wide),
+                            None,
+                            pool,
+                            dispatches,
+                        )
+                    }
+                };
+                pool.free_s(l_blur);
+                pool.free_s(l_wide);
+                Ok(out)
             }
             other => Err(format!("unsupported gpu op '{other}'")),
         }

@@ -208,10 +208,12 @@ fn tool_schemas() -> JsonValue {
         ]),
         JsonValue::obj(vec![
             ("name", JsonValue::s("rugor_generate")),
-            ("description", JsonValue::s("Evaluate a .rgm DSL material graph (or preset) at 64..8192 square or non-square trim-sheet resolution on GPU/CPU and export 6-to-8-channel PNG/EXR, ORM, and glTF .glb (with emissive & KHR_materials_clearcoat).")),
+            ("description", JsonValue::s("Evaluate a .rgm DSL material graph, built-in preset, or external PNG photo (`image_path` -> Photo-to-PBR via Deliot-Heitz stochastic tiling + delighting) at 64..8192 square or trim-sheet resolution on GPU/CPU and export 6-to-9-channel PNG/EXR, ORM/MaskMap, MaterialX .mtlx, HTML5 inspector, and glTF .glb.")),
             ("inputSchema", schema_obj(vec![
                 ("dsl", "string", "Declarative .rgm material DSL"),
                 ("preset", "string", "Built-in preset id (if dsl omitted)"),
+                ("image_path", "string", "External PNG photo path for automatic seamless Photo-to-PBR extraction"),
+                ("tile", "boolean", "Enable Deliot-Heitz hex stochastic tiling when image_path is set (default true)"),
                 ("res", "integer", "Target square resolution (e.g. 1024, 2048, 4096) or WxH string"),
                 ("width", "integer", "Optional explicit width for non-square trim sheets (64..8192)"),
                 ("height", "integer", "Optional explicit height for non-square trim sheets (64..8192)"),
@@ -336,11 +338,52 @@ fn dispatch_tool(name: &str, args: &JsonValue) -> Result<JsonValue, String> {
             ]))
         }
         "rugor_generate" => {
-            let dsl = load_dsl_from_args(args)?;
-            let graph = parse_rgm(&dsl)?;
-            let dims = parse_mcp_dims(args, &graph, None)?;
-            let maps = evaluate_dims(&graph, dims, EvalBackend::Auto)?;
-            let audit = audit_pbr_maps(&maps);
+            let (graph, maps, audit) = if let Some(img_path) = args
+                .get("image_path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                let res_dims = match args.get("res") {
+                    Some(JsonValue::Number(n)) if *n >= 64.0 => {
+                        let r = (*n as u32).clamp(64, 8192);
+                        Some((r, r))
+                    }
+                    Some(JsonValue::String(s)) => Some(parse_res_spec(s)?),
+                    _ => None,
+                };
+                let (bw, bh) = res_dims.unwrap_or((1024, 1024));
+                let width = args
+                    .get("width")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| (v as u32).clamp(64, 8192))
+                    .unwrap_or(bw);
+                let height = args
+                    .get("height")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| (v as u32).clamp(64, 8192))
+                    .unwrap_or(bh);
+                let default_name = PathBuf::from(img_path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(sanitize_name)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "photo_material".to_string());
+                let opts = crate::photo::PhotoToPbrOptions {
+                    name: default_name,
+                    width,
+                    height,
+                    tile: args.get("tile").and_then(|v| v.as_bool()).unwrap_or(true),
+                    ..Default::default()
+                };
+                crate::photo::photo_to_pbr(img_path, &opts, EvalBackend::Auto)?
+            } else {
+                let dsl = load_dsl_from_args(args)?;
+                let graph = parse_rgm(&dsl)?;
+                let dims = parse_mcp_dims(args, &graph, None)?;
+                let maps = evaluate_dims(&graph, dims, EvalBackend::Auto)?;
+                let audit = audit_pbr_maps(&maps);
+                (graph, maps, audit)
+            };
             let mut out_files = Vec::new();
             let mut export_ms = 0.0;
             if let Some(dir) = args.get("out_dir").and_then(|v| v.as_str()) {

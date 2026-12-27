@@ -1,9 +1,9 @@
 [package]
 name = "rugor"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 rust-version = "1.87"
-description = "AI-native pure-Rust GPU procedural 4K PBR material node engine — MaterialX .mtlx (OpenPBR), bent normals, periodic flood_fill, multi_dir_warp, PNG image_input, 9-ch PBR, trim sheets, Unreal/Unity/Godot packing, HTML5 PBR inspector, glTF .glb, eval --autofix, and 5-tool MCP."
+description = "AI-native 100% safe pure-Rust GPU procedural 4K PBR & Photo-to-PBR engine — Deliot-Heitz stochastic hex tiling, delighting, MaterialX .mtlx (OpenPBR), bent normals, periodic flood_fill, 9-ch PBR, Unreal/Unity/Godot packing, HTML5 PBR inspector, glTF .glb, eval --autofix, and 5-tool MCP."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/bary-lab/rugor"

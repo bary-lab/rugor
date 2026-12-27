@@ -4,26 +4,27 @@
 >
 > **[English](./README.md)** | **简体中文**
 
-用 **2.15 MiB**（`wgpu` Metal/Vulkan/DX12 计算管线）/ **654 KB**（`lite` 零 GPU 多核 CPU SIMD）零膨胀、生产零 panic 纯 Rust 二进制，替代动辄数 GB、订阅制锁定的 Adobe Substance 3D Designer——亚秒级生成 100% 四方连续的 4K **多达 9 通道 PBR 贴图**（支持 `emissive`、`clearcoat`、地平线烘焙 `bent_normal`、周期性环面 `flood_fill`、`multi_dir_warp`、外部 PNG `image_input` 与非正方形 Trim Sheet），原生导出 **ASWF MaterialX v1.38 `.mtlx`（OpenPBR + Standard Surface）**、Unreal/Unity/Godot 多引擎打包（`--pack`）、零 CDN 交互式 HTML5 PBR 检视器（`--html`）、Khronos glTF 2.0 `.glb`、确定性 `eval --autofix` 与精简 5 工具 MCP 服务器。
+用 **2.18 MiB**（`wgpu` Metal/Vulkan/DX12 计算管线）/ **670 KB**（`lite` 零 GPU 多核 CPU SIMD）**100% 内存安全（`#![forbid(unsafe_code)]`）、生产零 panic** 纯 Rust 二进制，替代动辄数 GB、订阅制锁定的 Adobe Substance 3D Designer——既支持由紧凑 `.rgm` 节点图谱亚秒级合成 4K 9 通道 PBR 贴图，也支持通过 **`rugor from-image`** 将**任意非无缝 PNG 照片**一键提取为 100% 四方连续 PBR 材质（Deliot-Heitz 六边形随机无缝平铺 + 双尺度去光照 + 法线/AO/Bent Normal/粗糙度估计 + `eval --autofix` 满分保障），原生导出 **ASWF MaterialX v1.38 `.mtlx`（OpenPBR + Standard Surface）**、Unreal/Unity/Godot 多引擎打包（`--pack`）、零 CDN 交互式 HTML5 PBR 检视器（`--html`）、Khronos glTF 2.0 `.glb` 与精简 5 工具 MCP 服务器。
 
 ---
 
-## 核心亮点与实测指标（`v1.2.0` — Apple M1，8 核 GPU / 8 核 CPU）
+## 核心亮点与实测指标（`v1.3.0` — Apple M1，8 核 GPU / 8 核 CPU）
 
-| 能力维度 | 目标预算 | **实测结果（`rugor v1.2.0`）** |
+| 能力维度 | 目标预算 | **实测结果（`rugor v1.3.0`）** |
 |---|---|---|
-| **`lite` 二进制（`release-lite`，零 GPU，多核 CPU SIMD）** | `<= 720 KB` | **`654 KB`**（`669,728 bytes`） |
-| **完整 GPU 二进制（`release-lite`，`wgpu 31` Metal/Vulkan/DX12）** | `<= 2.38 MiB` | **`2.15 MiB`**（`2,255,040 bytes`） |
-| **生产零 Panic 安全加固** | 0 处生产 `.unwrap()` | **生产代码 `0` 处 `.unwrap()/.expect()`** + PNG 解码 DoS/防解压炸弹与截断防护 |
+| **`lite` 二进制（`release-lite`，零 GPU，多核 CPU SIMD）** | `<= 740 KB` | **`670 KB`**（`686,352 bytes`） |
+| **完整 GPU 二进制（`release-lite`，`wgpu 31` Metal/Vulkan/DX12）** | `<= 2.40 MiB` | **`2.18 MiB`**（`2,288,208 bytes`） |
+| **100% 内存安全与生产零 Panic 加固** | 0 `unsafe` / 0 `.unwrap()` | **`#![forbid(unsafe_code)]`**（`0` 处 `unsafe`）+ **生产 `0` 处 `.unwrap()/.expect()`** + PNG DoS 防护 |
+| **Deliot & Heitz (2019) 六边形随机无缝平铺** | `seam_mse < 0.001` | `stochastic_tile`（方差保持型六边形晶格，CPU 与 WGSL GPU 对齐 `< 0.015` MAE） |
+| **照片转 4K PBR 全自动管线（`rugor from-image`）** | 任意 PNG → 满分 PBR | `from-image` CLI / `photo_to_pbr` 库 / MCP `image_path`：`stochastic_tile` + `delight` + 法线/AO/Bent Normal + `eval --autofix`（`100/100`） |
 | **ASWF MaterialX v1.38 `.mtlx` 导出（`--mtlx`）** | 影视 / USD 标准 | `<open_pbr_surface>` + `<standard_surface>` + `<displacement>` + `<tiledimage>`（一键导入 Houdini Karma / Maya Arnold / Blender / UE5） |
 | **Bent Normal + 多向扭曲（CPU 与 WGSL GPU 对齐）** | `< 0.015` MAE | `height_to_bent_normal`（地平线天空未遮挡方向）+ `multi_dir_warp`（`avg`/`min`/`max`/`chain`）+ 可选 `bent_normal` 通道 |
 | **周期性环面 `flood_fill` 套件（Substance 王牌算子）** | 四边无缝连通分量 | `flood_fill_random`、`flood_fill_gradient`、`flood_fill_bbox`（Union-Find 环面缝合，CPU↔GPU 误差 `0.0000`） |
-| **外部 PNG 输入 + 多引擎通道打包 + HTML5 检视器** | 生产级 I/O | 零新增依赖 8/16-bit PNG 解码器（全 5 种滤波器）；`--pack unreal\|unity\|godot\|all`；零 CDN 离线 `--html` |
-| **过程化节点算子库（CPU↔GPU 数值一致性 `< 0.015` MAE）** | Substance 级 | **39 个 100% 四方连续节点**（含 `height_to_bent_normal`、`multi_dir_warp`、`flood_fill_*`、`image_input`、`edge_detect`、`splatter` 等） |
+| **过程化节点算子库（CPU↔GPU 数值一致性 `< 0.015` MAE）** | Substance 级 | **41 个 100% 四方连续节点**（含 `stochastic_tile`、`delight`、`height_to_bent_normal`、`multi_dir_warp`、`flood_fill_*`、`image_input`、`edge_detect`、`splatter` 等） |
 | **声明式 `.rgm` DSL Token 占用** | `< 1,000` tokens | **11 套旗舰 AAA 预设均在 `202 – 627` tokens** |
-| **跨平台 CI 与自动化测试（零警告）** | 全平台加固 | **66/66 测试全绿**（56 项单元 + 10 项集成；Linux + macOS + Windows CI + 自动化 Release 二进制） |
-| **确定性 PBR 物理与无缝审计** | 自动化 | **11/11 预设全满分 `100/100`**（支持 6~9 通道与非正方形贴图） |
-| **MCP 协议集成** | 精简 5 工具 stdio | `rugor_describe`, `rugor_generate`, `rugor_eval`, `rugor_preview`, `rugor_patch` |
+| **跨平台 CI 与自动化测试（零警告）** | 全平台加固 | **69/69 测试全绿**（58 项单元 + 11 项集成；Linux + macOS + Windows CI + 自动化 Release 二进制） |
+| **确定性 PBR 物理与无缝审计** | 自动化 | **11/11 预设 + 照片转 PBR（`from-image`）全满分 `100/100`** |
+| **MCP 协议集成** | 精简 5 工具 stdio | `rugor_describe`, `rugor_generate`（支持 DSL/预设/`image_path`）, `rugor_eval`, `rugor_preview`, `rugor_patch` |
 
 ---
 
@@ -46,16 +47,19 @@
 ### 1. 编译双档极简二进制
 
 ```bash
-# 完整 GPU 计算版（wgpu Metal/Vulkan/DX12）-> ~2.15 MiB
+# 完整 GPU 计算版（wgpu Metal/Vulkan/DX12，100% 安全 Rust）-> ~2.18 MiB
 cargo build --profile release-lite --features gpu
 
-# 零 GPU 纯 CPU 多核 SIMD 轻量版 -> ~654 KB
+# 零 GPU 纯 CPU 多核 SIMD 轻量版 -> ~670 KB
 cargo build --profile release-lite --no-default-features
 ```
 
-### 2. 生成 4K PBR 贴图、MaterialX（`.mtlx`）、多引擎打包（`--pack`）与离线 HTML5 检视器（`--html`）
+### 2. 生成 4K PBR 贴图、照片转 PBR（`from-image`）、MaterialX（`.mtlx`）与离线 HTML5 检视器（`--html`）
 
 ```bash
+# 将任意非无缝 PNG 照片一键提取为 100% 四方连续 PBR + Bent Normal + .glb + .mtlx + .html！
+./target/release-lite/rugor from-image ./photo_brick.png -r 2048 -o ./out/photo_pbr --tile --mtlx --html --write-rgm ./out/photo.rgm
+
 # 标准 4K 材质 + 32-bit OpenEXR + ASWF MaterialX v1.38 (.mtlx) + 光追预览球
 ./target/release-lite/rugor generate --preset weathered_brick -r 4096 -o ./out/brick --exr --mtlx --preview
 
@@ -149,8 +153,8 @@ material "lacquered_carbon_emissive" {
 ```
 
 同时支持 LSP `Content-Length` 帧封装与 NDJSON JSON-RPC 2.0：
-1. `rugor_describe` — 查询全部 39 个过程化节点算子（含 `height_to_bent_normal`、`multi_dir_warp`、`flood_fill_*` 与 `image_input`）、参数规格、后端状态与 11 套 AAA 预设
-2. `rugor_generate` — 支持正方形与非正方形（`width`/`height` 或 `res: "2048x1024"`）多达 9 通道 PBR 贴图、MaterialX `.mtlx`、引擎打包（`pack`）、EXR/`.glb` 及 `--html` 检视器导出
+1. `rugor_describe` — 查询全部 41 个过程化节点算子（含 `stochastic_tile`、`delight`、`height_to_bent_normal`、`multi_dir_warp`、`flood_fill_*` 与 `image_input`）、参数规格、后端状态与 11 套 AAA 预设
+2. `rugor_generate` — 支持由 `.rgm` DSL、内置预设或原始 PNG 照片（`image_path` 一键 Photo-to-PBR）生成正方形与非正方形多达 9 通道 PBR 贴图、MaterialX `.mtlx`、引擎打包（`pack`）、EXR/`.glb` 及 `--html` 检视器导出
 3. `rugor_eval` — 确定性无缝与 PBR 物理审计，支持 `autofix: true` 自动修复并返回补丁后的 `.rgm` DSL
 4. `rugor_preview` — 渲染 GGX 材质球（含清漆高光与自发光）、2×2 无缝平铺图与 6/8 通道联系表
 5. `rugor_patch` — 语义化局部修改 `<node>.<param>`、`res`、`seed` 或 `output.emissive`/`output.clearcoat`
