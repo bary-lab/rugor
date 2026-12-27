@@ -450,9 +450,13 @@ pub fn is_known_op(op: &str) -> bool {
             | "gradient"
             | "shape"
             | "splatter"
+            | "image_input"
             | "dir_warp"
             | "slope_blur"
             | "edge_detect"
+            | "flood_fill_random"
+            | "flood_fill_gradient"
+            | "flood_fill_bbox"
             | "histogram_scan"
             | "histogram_range"
             | "levels"
@@ -488,9 +492,13 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("gradient", "generator", "mode(linear|radial|axial|saw|checker), scale, angle"),
         ("shape", "generator", "kind(circle|square|polygon|star|capsule|paraboloid|thorn), sides, repeat_x, repeat_y, radius, roundness, falloff, rotation"),
         ("splatter", "generator", "pattern(splat|chip|flake|circle|square|diamond), count, layers, scale, scale_var, rot_var, lum_var, jitter, density, softness, blend_mode(max|add|height), seed"),
+        ("image_input", "generator", "path(\"file.png\"), mode(luma|rgb), colorspace(srgb|linear)"),
         ("dir_warp", "filter", "src, warp_map, intensity, angle"),
         ("slope_blur", "filter", "src, slope, intensity, samples, mode(min|max|blur)"),
         ("edge_detect", "filter", "src, width, strength, roundness, mode(sobel|laplacian|morph)"),
+        ("flood_fill_random", "filter", "src, threshold, min, max, seed (periodic torus island random ID)"),
+        ("flood_fill_gradient", "filter", "src, threshold, angle, angle_var, min, max, seed (per-island random slope)"),
+        ("flood_fill_bbox", "filter", "src, threshold, mode(radial|box|u|v), invert (per-island center/bbox mask)"),
         ("histogram_scan", "filter", "src, position, contrast, invert"),
         ("histogram_range", "filter", "src, range, position"),
         ("levels", "filter", "src, in_low, in_high, gamma, out_low, out_high"),
@@ -524,7 +532,19 @@ fn format_f32(v: f32) -> String {
 fn format_arg_val(v: &ArgVal, out: &mut String) {
     match v {
         ArgVal::Float(f) => out.push_str(&format_f32(*f)),
-        ArgVal::Ident(s) => out.push_str(s),
+        ArgVal::Ident(s) => {
+            let needs_quotes = s.is_empty()
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+            if needs_quotes {
+                out.push('"');
+                out.push_str(s);
+                out.push('"');
+            } else {
+                out.push_str(s);
+            }
+        }
         ArgVal::Color(c) => out.push_str(&linear_rgb_to_hex(*c)),
         ArgVal::Stops(stops) => {
             out.push('[');
@@ -1158,6 +1178,10 @@ mod tests {
         assert!(parse_res_spec("abc").is_err());
         assert!(is_known_op("edge_detect"));
         assert!(is_known_op("splatter"));
-        assert_eq!(all_op_specs().len(), 33);
+        assert!(is_known_op("flood_fill_random"));
+        assert!(is_known_op("flood_fill_gradient"));
+        assert!(is_known_op("flood_fill_bbox"));
+        assert!(is_known_op("image_input"));
+        assert_eq!(all_op_specs().len(), 37);
     }
 }

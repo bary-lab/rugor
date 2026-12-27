@@ -511,7 +511,14 @@ mod tests {
         let glb = encode_glb_material_sphere(&sample_maps(false, NormalFormat::OpenGl, 32, 32), 32);
         let doc = parse_glb_json(&glb);
         assert_eq!(doc.get("asset").unwrap().get("version").unwrap().as_str(), Some("2.0"));
-        assert!(doc.get("asset").unwrap().get("generator").unwrap().as_str().unwrap().contains("1.0.0"));
+        assert!(doc
+            .get("asset")
+            .unwrap()
+            .get("generator")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains(env!("CARGO_PKG_VERSION")));
         assert_eq!(doc.get("images").unwrap().as_array().unwrap().len(), 3);
         assert!(doc.get("extensionsUsed").is_none());
     }

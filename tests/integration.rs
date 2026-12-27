@@ -1,6 +1,6 @@
 use rugor::audit::{audit_pbr_maps, autofix_graph};
 use rugor::dsl::parse_rgm;
-use rugor::export::{export_pbr_maps, ExportOptions};
+use rugor::export::{export_pbr_maps, ExportOptions, PackTarget};
 use rugor::json::{parse_json, JsonValue};
 use rugor::mcp::handle_jsonrpc;
 use rugor::presets::{find_preset, PRESETS};
@@ -10,7 +10,7 @@ use std::fs;
 
 #[test]
 fn test_all_presets_token_budget_roundtrip_and_audit() {
-    assert!(PRESETS.len() >= 10);
+    assert!(PRESETS.len() >= 11);
     for p in PRESETS {
         let g = parse_rgm(p.dsl).unwrap_or_else(|e| panic!("preset '{}' failed parse: {e}", p.id));
         let tok = g.estimated_tokens();
@@ -176,6 +176,7 @@ fn test_cpu_gpu_parity() {
         "brushed_titanium",
         "lacquered_carbon_emissive",
         "chipped_painted_metal",
+        "slate_flagstone_courtyard",
     ] {
         let g = parse_rgm(find_preset(preset_id).unwrap().dsl).unwrap();
         let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).unwrap();
@@ -266,8 +267,10 @@ fn test_export_png_exr_glb_and_preview() {
         png: true,
         exr: true,
         orm: true,
+        pack: PackTarget::Unreal,
         glb: true,
         glb_max_res: 128,
+        html: false,
     };
     let summary = export_pbr_maps(&maps, &tmp_dir, &opts).unwrap();
     assert!(summary.files.len() >= 15);
@@ -490,8 +493,10 @@ fn test_non_square_trim_sheet_and_extended_pbr_pipeline() {
         png: true,
         exr: true,
         orm: true,
+        pack: PackTarget::Unreal,
         glb: true,
         glb_max_res: 256,
+        html: false,
     };
     let summary = export_pbr_maps(&maps, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("lacquered_carbon_emissive_emissive.png").exists());
@@ -506,6 +511,118 @@ fn test_non_square_trim_sheet_and_extended_pbr_pipeline() {
     assert_eq!(u32::from_be_bytes(sheet[20..24].try_into().unwrap()), 128); // 2 * 64
     let ball = render_material_ball_png(&maps, 128);
     assert_eq!(&ball[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_image_input_multi_engine_pack_and_html_inspector() {
+    let tmp_dir = std::env::temp_dir().join("rugor_test_v110_features");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Create a seamless periodic 64x64 synthetic PNG height/color texture
+    let (sw, sh) = (64u32, 64u32);
+    let mut rgb = Vec::with_capacity((sw * sh * 3) as usize);
+    for y in 0..sh {
+        let vy = (y as f32 / sh as f32 * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+        for x in 0..sw {
+            let ux = (x as f32 / sw as f32 * std::f32::consts::TAU).cos() * 0.5 + 0.5;
+            let v = (0.35 + 0.45 * ux * vy).clamp(0.0, 1.0);
+            rgb.push((v * 220.0) as u8);
+            rgb.push((v * 180.0) as u8);
+            rgb.push((v * 150.0) as u8);
+        }
+    }
+    let img_path = tmp_dir.join("seed_pattern.png");
+    fs::write(&img_path, rugor::export::png::encode_rgb8(sw, sh, &rgb)).unwrap();
+    let dsl_path = img_path.to_string_lossy().replace('\\', "/");
+
+    let dsl = format!(
+        r#"material "img_pack_test" {{
+  res: 128
+  normal_format: directx
+  seed: 5
+
+  h = image_input(path="{dsl_path}", mode=luma, colorspace=linear)
+  alb = image_input(path="{dsl_path}", mode=rgb)
+  n = height_to_normal(src=h, strength=3.0, kernel=scharr)
+  ao = height_to_ao(src=h, radius=0.03, directions=8, steps=6)
+  r = levels(src=h, in_low=0.0, in_high=1.0, out_low=0.25, out_high=0.75)
+  m = constant(0.15)
+
+  output {{
+    albedo: alb
+    normal: n
+    roughness: r
+    metallic: m
+    height: h
+    ao: ao
+  }}
+}}
+"#
+    );
+
+    let g = parse_rgm(&dsl).expect("parse image_input graph");
+    // Verify quoted path round-trip through to_dsl()
+    let g_rt = parse_rgm(&g.to_dsl()).expect("roundtrip image_input DSL");
+    let maps_cpu = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu image_input eval");
+    let audit = audit_pbr_maps(&maps_cpu);
+    assert!(audit.passed, "image_input material audit failed: {:?}", audit.issues);
+
+    if rugor::gpu::is_available() {
+        let maps_gpu = evaluate(&g_rt, Some(128), EvalBackend::Gpu).expect("gpu image_input eval");
+        let h_mae = maps_cpu
+            .height
+            .data
+            .iter()
+            .zip(maps_gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / maps_cpu.height.data.len() as f32;
+        assert!(h_mae < 0.005, "image_input CPU/GPU height mismatch: {h_mae:.5}");
+    }
+
+    // Export with PackTarget::All + HTML5 viewer
+    let out_all = tmp_dir.join("out_all");
+    let opts_all = ExportOptions {
+        png: true,
+        exr: false,
+        orm: true,
+        pack: PackTarget::All,
+        glb: true,
+        glb_max_res: 128,
+        html: true,
+    };
+    export_pbr_maps(&maps_cpu, &out_all, &opts_all).unwrap();
+    assert!(out_all.join("img_pack_test_orm.png").exists());
+    let mask_bytes = fs::read(out_all.join("img_pack_test_maskmap.png")).unwrap();
+    let mask_dec = rugor::export::png::decode_png(&mask_bytes).unwrap();
+    assert_eq!(mask_dec.color_type, 6, "Unity MaskMap must be RGBA8");
+    // Verify Unity MaskMap R=Metallic (~0.15) and A=Smoothness (1-Roughness)
+    assert!((mask_dec.rgba[0][0] - 0.15).abs() < 0.02);
+    let expected_smooth = 1.0 - maps_cpu.roughness.data[0];
+    assert!((mask_dec.rgba[0][3] - expected_smooth).abs() < 0.02);
+
+    let html_str = fs::read_to_string(out_all.join("img_pack_test_viewer.html")).unwrap();
+    assert!(html_str.contains("<!DOCTYPE html>"));
+    assert!(html_str.contains("data:image/png;base64,"));
+    assert!(!html_str.contains("https://"));
+
+    // Export with PackTarget::Godot -> ensures OpenGL normal_gl.png even from DirectX source
+    let out_godot = tmp_dir.join("out_godot");
+    let opts_godot = ExportOptions {
+        png: true,
+        exr: false,
+        orm: true,
+        pack: PackTarget::Godot,
+        glb: false,
+        glb_max_res: 128,
+        html: false,
+    };
+    export_pbr_maps(&maps_cpu, &out_godot, &opts_godot).unwrap();
+    assert!(out_godot.join("img_pack_test_orm.png").exists());
+    assert!(out_godot.join("img_pack_test_normal_gl.png").exists());
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }

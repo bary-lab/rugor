@@ -398,6 +398,58 @@ pub const PRESETS: &[PresetInfo] = &[
 }
 "#,
     },
+    PresetInfo {
+        id: "slate_flagstone_courtyard",
+        category: "stone",
+        summary: "Fractured courtyard slate flagstones using periodic torus flood_fill_random, flood_fill_gradient random stone tilts, flood_fill_bbox doming, edge_detect wear, and mossy gravel joints.",
+        dsl: r#"material "slate_flagstone_courtyard" {
+  res: 1024
+  normal_format: opengl
+  seed: 612
+
+  cells = voronoi(scale=5, mode=f2_f1, jitter=0.84)
+  stone_mask = histogram_scan(src=cells, position=0.11, contrast=0.92)
+  ff_id = flood_fill_random(src=stone_mask, threshold=0.5, min=0.22, max=0.98, seed=11)
+  ff_tilt = flood_fill_gradient(src=stone_mask, threshold=0.5, angle=0, angle_var=1.0, min=0.2, max=0.95, seed=29)
+  ff_dome = flood_fill_bbox(src=stone_mask, threshold=0.5, mode=radial)
+  bev = bevel(src=stone_mask, distance=0.032, smoothness=0.006, profile=round)
+  rock_n = fbm(mode=simplex, scale=14, octaves=5, gain=0.56, warp=0.06, seed=7)
+  strata = fbm(mode=ridged, scale=28, octaves=4, gain=0.52, seed=19)
+  chipped = slope_blur(src=bev, slope=rock_n, intensity=0.018, samples=8, mode=min)
+  tilted = blend(a=chipped, b=ff_tilt, mask=stone_mask, mode=mul, opacity=0.42)
+  height_id = blend(a=tilted, b=ff_id, mask=stone_mask, mode=mul, opacity=0.28)
+  domed = blend(a=height_id, b=ff_dome, mask=stone_mask, mode=overlay, opacity=0.22)
+  gravel = levels(src=strata, in_low=0.0, in_high=1.0, out_low=0.04, out_high=0.24)
+  base_h = blend(a=gravel, b=domed, mask=stone_mask, mode=max)
+  height = blend(a=base_h, b=strata, mode=overlay, opacity=0.14)
+  normal = height_to_normal(src=height, strength=4.8, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.036, directions=10, steps=8, strength=1.3)
+  curv = curvature(src=height, radius=0.009, intensity=1.7)
+  rim_wear = edge_detect(src=stone_mask, width=0.01, strength=3.0, roundness=0.55, mode=sobel)
+  moss = weathering(kind=moss, height=height, ao=ao, curv=curv, amount=0.55, seed=41)
+  tone = blend(a=ff_id, b=rock_n, mode=overlay, opacity=0.35)
+  slate_col = color_ramp(src=tone, stops=[0.0:#3d444d, 0.35:#525a64, 0.72:#687078, 1.0:#7e8285])
+  wear_col = color(#93999f)
+  slate_worn = blend(a=slate_col, b=wear_col, mask=rim_wear, mode=mix, opacity=0.38)
+  joint_col = color_ramp(src=rock_n, stops=[0.0:#3b352e, 1.0:#595046])
+  paved = blend(a=joint_col, b=slate_worn, mask=stone_mask, mode=mix)
+  moss_col = color_ramp(src=rock_n, stops=[0.0:#2b4a1e, 0.55:#466d2b, 1.0:#688c3a])
+  albedo = blend(a=paved, b=moss_col, mask=moss, mode=mix, opacity=0.9)
+  r_stone = levels(src=strata, in_low=0.1, in_high=0.9, out_low=0.44, out_high=0.76)
+  roughness = blend(a=r_stone, b=moss, mode=max, opacity=0.45)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#,
+    },
 ];
 
 pub fn find_preset(name: &str) -> Option<&'static PresetInfo> {

@@ -2,7 +2,7 @@
 
 use rugor::audit::{audit_pbr_maps, autofix_graph};
 use rugor::dsl::{all_op_specs, parse_res_spec, parse_rgm, MaterialGraph};
-use rugor::export::{export_pbr_maps, sanitize_name, ExportOptions};
+use rugor::export::{export_pbr_maps, sanitize_name, ExportOptions, PackTarget};
 use rugor::presets::{find_preset, PRESETS};
 use rugor::preview::{render_contact_sheet_png, render_material_ball_png, render_tiled_2x2_png};
 use rugor::{evaluate, evaluate_dims, EvalBackend};
@@ -39,6 +39,8 @@ COMMON OPTIONS:
   --width <px>             Explicit output width (64..8192, for non-square trim sheets)
   --height <px>            Explicit output height (64..8192, for non-square trim sheets)
   --backend <auto|gpu|cpu> Execution backend (default: auto)
+  --pack <engine>          Channel packing preset: unreal (ORM), unity (MaskMap), godot, all
+  --html                   Export zero-CDN single-file interactive HTML5 PBR inspector
   --exr                    Export lossless 32-bit float OpenEXR channels
   --no-glb                 Skip Khronos glTF 2.0 .glb material sphere export
   --autofix                (eval) Automatically repair graph & re-verify 100/100 score
@@ -176,14 +178,20 @@ fn run() -> Result<(), String> {
                 .transpose()?
                 .unwrap_or(EvalBackend::Auto);
             let out_dir = PathBuf::from(flag_val(rest, "-o", "--out").unwrap_or_else(|| "out".to_string()));
+            let pack = flag_val(rest, "", "--pack")
+                .map(|s| PackTarget::from_str_name(&s))
+                .transpose()?
+                .unwrap_or(PackTarget::Unreal);
             let opts = ExportOptions {
                 png: !has_flag(rest, "--no-png"),
                 exr: has_flag(rest, "--exr"),
                 orm: !has_flag(rest, "--no-orm"),
+                pack,
                 glb: !has_flag(rest, "--no-glb"),
                 glb_max_res: flag_val(rest, "", "--glb-res")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(1024),
+                html: has_flag(rest, "--html"),
             };
 
             let maps = evaluate_dims(&graph, dims, backend)?;
@@ -308,6 +316,14 @@ fn run() -> Result<(), String> {
             let sheet_path = out_dir.join(format!("{prefix}_contact.png"));
             fs::write(&sheet_path, render_contact_sheet_png(&maps, (size / 2).max(256)))
                 .map_err(|e| format!("write contact failed: {e}"))?;
+            let html_path = if has_flag(rest, "--html") {
+                let hp = out_dir.join(format!("{prefix}_viewer.html"));
+                fs::write(&hp, rugor::export::html::encode_html_viewer(&maps, size.min(512)))
+                    .map_err(|e| format!("write html viewer failed: {e}"))?;
+                Some(hp)
+            } else {
+                None
+            };
             let render_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
             println!(
@@ -317,6 +333,9 @@ fn run() -> Result<(), String> {
             println!("  -> {}", ball_path.display());
             println!("  -> {}", tile_path.display());
             println!("  -> {}", sheet_path.display());
+            if let Some(hp) = html_path {
+                println!("  -> {}", hp.display());
+            }
             Ok(())
         }
         "patch" => {

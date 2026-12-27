@@ -9,7 +9,7 @@
 
 use crate::audit::{audit_pbr_maps, autofix_graph};
 use crate::dsl::{all_op_specs, parse_res_spec, parse_rgm, MaterialGraph};
-use crate::export::{export_pbr_maps, sanitize_name, ExportOptions};
+use crate::export::{export_pbr_maps, sanitize_name, ExportOptions, PackTarget};
 use crate::json::{parse_json, JsonValue};
 use crate::presets::{find_preset, PRESETS};
 use crate::preview::{render_contact_sheet_png, render_material_ball_png, render_tiled_2x2_png};
@@ -216,8 +216,10 @@ fn tool_schemas() -> JsonValue {
                 ("width", "integer", "Optional explicit width for non-square trim sheets (64..8192)"),
                 ("height", "integer", "Optional explicit height for non-square trim sheets (64..8192)"),
                 ("out_dir", "string", "Output directory for exported maps"),
+                ("pack", "string", "Target engine channel packing: unreal (ORM), unity (MaskMap), godot, all"),
                 ("exr", "boolean", "Also export 32-bit float OpenEXR channels"),
                 ("glb", "boolean", "Also export Khronos glTF 2.0 material sphere .glb"),
+                ("html", "boolean", "Also export zero-CDN interactive HTML5 PBR inspector (*_viewer.html)"),
             ], vec![])),
         ]),
         JsonValue::obj(vec![
@@ -341,12 +343,20 @@ fn dispatch_tool(name: &str, args: &JsonValue) -> Result<JsonValue, String> {
             let mut out_files = Vec::new();
             let mut export_ms = 0.0;
             if let Some(dir) = args.get("out_dir").and_then(|v| v.as_str()) {
+                let pack = args
+                    .get("pack")
+                    .and_then(|v| v.as_str())
+                    .map(PackTarget::from_str_name)
+                    .transpose()?
+                    .unwrap_or(PackTarget::Unreal);
                 let opts = ExportOptions {
                     png: true,
                     exr: args.get("exr").and_then(|v| v.as_bool()).unwrap_or(false),
                     orm: true,
+                    pack,
                     glb: args.get("glb").and_then(|v| v.as_bool()).unwrap_or(true),
                     glb_max_res: 1024,
+                    html: args.get("html").and_then(|v| v.as_bool()).unwrap_or(false),
                 };
                 let summary = export_pbr_maps(&maps, &PathBuf::from(dir), &opts)?;
                 export_ms = summary.export_ms;

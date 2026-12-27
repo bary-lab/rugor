@@ -1,29 +1,31 @@
-# Rugor Architecture (`v1.0.0`)
+# Rugor Architecture (`v1.1.0`)
 
 ## 1. End-to-End Pipeline
 
 ```text
   .rgm DSL (< 650 tokens)  ──►  Lexer / Parser / DAG Topo-Sort  ──►  Semantic Patch / Formatter
   (square or WxH trim sheet)               │
+  (+ external PNG image_input)             │
                      ┌─────────────────────┴─────────────────────┐
                      ▼                                           ▼
         [GPU Backend: wgpu 31]                     [Lite Backend: CPU Multi-Core SIMD]
         Metal / Vulkan / DX12                      std::thread::scope row-banded f32
-        • Unified 33-op WGSL library               • Exact mathematical parity (< 0.015 MAE)
+        • Unified 37-op hybrid DAG                 • Exact mathematical parity (< 0.015 MAE)
         • Liveness-pooled f32 + f16(vec2<u32>)     • O(N) Periodic 2D Felzenszwalb EDT Bevel
-        • Periodic Jump Flooding (JFA) Bevel       • Zero GPU dependency (~589 KB binary)
-        • Lazy staging for emissive / clearcoat    • First-class non-square WxH buffers
+        • Periodic JFA Bevel + Torus Flood-Fill    • Torus Union-Find Flood-Fill Suite
+        • Segmented GPU barrier only on flood_fill • Zero GPU dependency (~638 KB binary)
                      │                                           │
                      └─────────────────────┬─────────────────────┘
                                            ▼
                          6-to-8-Channel PbrMaps (f32, W×H)
           (albedo, normal, roughness, metallic, height, ao, [emissive], [clearcoat])
                                            │
-        ┌──────────────────┬───────────────┼───────────────┬──────────────────┐
-        ▼                  ▼               ▼               ▼                  ▼
-  PNG (8/16-bit)     OpenEXR 2.0     Khronos glTF    GGX Material Ball   Deterministic Audit
-  + ORM Packed       Float32 ZIPS    2.0 `.glb`      + Clearcoat/Glow    `eval --autofix`
-  + Emissive/Coat    (All Channels)  + Clearcoat Ext + 2×2 / 6–8ch Sheet + 5-Tool MCP Stdio
+        ┌──────────────┬───────────────┬───┴───────────┬──────────────────┬────────────────┐
+        ▼              ▼               ▼               ▼                  ▼                ▼
+  PNG (8/16-bit)  OpenEXR 2.0     Khronos glTF    Zero-CDN HTML5     GGX Material     Deterministic
+  + Unreal ORM /  Float32 ZIPS    2.0 `.glb`      WebGL2 PBR         Ball + Clearcoat Audit +
+  Unity MaskMap / (All Channels)  + Clearcoat Ext Inspector (--html) & Emissive Glow  5-Tool MCP
+  Godot GL Normal
 ```
 
 ---
@@ -44,6 +46,8 @@ Every procedural generator and filter in Rugor operates strictly on the flat 2-t
 - **Periodic Filters (`dir_warp`, `slope_blur`, `edge_detect`, `bevel`, `blur`, `height_to_normal`, `height_to_ao`, `curvature`)**:
   - Every neighbor tap and bilinear lookup wraps toroidally `(x.rem_euclid(W), y.rem_euclid(H))`.
   - **Edge Detect (`edge_detect`)**: Multi-mode periodic edge mask extraction (`sobel` gradient magnitude, `laplacian` ridge detector, and `morph` morphological dilation-minus-erosion outline) with roundness shaping.
+  - **Periodic Torus Flood Fill (`flood_fill_random`, `flood_fill_gradient`, `flood_fill_bbox`)**: Union-Find connected-component labeling with explicit periodic stitching across Left↔Right and Top↔Bottom torus boundaries (4- or 8-connected), circular-mean centroid computation ($\bar{u}, \bar{v}$ via $\operatorname{atan2}(\sum \sin, \sum \cos)$), and unwrapped shortest toroidal deltas so islands straddling tile borders receive identical random IDs, continuous tilted planar gradients, and unbroken radial/box masks with zero seam artifacts. Shared `FloodFillField` caching avoids redundant labeling across multiple `flood_fill_*` consumers in both CPU and segmented GPU DAG execution.
+  - **External PNG Input (`image_input`)**: Zero-dependency pure-Rust PNG decoder (`src/export/png.rs`) supporting 8/16-bit Gray/RGB/GrayAlpha/RGBA and all 5 PNG scanline filters (None, Sub, Up, Average, Paeth) with periodic bilinear resampling and direct GPU buffer upload.
   - **Multi-Directional Bevel**: CPU runs exact $O(N)$ tripled-buffer periodic Felzenszwalb-Huttenlocher 1D parabolic EDT along X then Y; GPU runs $O(\log R)$ periodic Jump Flooding Algorithm (JFA) on ping-pong seed buffers.
 
 ---
@@ -81,4 +85,4 @@ Designed for **sub-second 4K (`4096×4096`, 16.78M pixels)** synthesis while kee
 | `wgpu` 31 (`std`, platform backend only, `wgsl`) | Metal (macOS) / Vulkan (Linux) / DX12+Vulkan (Win) Compute | `gpu` only |
 | `pollster` 1.0 | Blocking async GPU adapter/device init | `gpu` only |
 
-No `serde`, `serde_json`, `clap`, `image`, `exr`, `gltf`, `rayon`, or `tokio` — custom zero-dependency JSON (`src/json.rs`), PNG/EXR/glTF `.glb` encoders (`src/export/`), thread-scoped parallelism (`std::thread::scope`), and stdio MCP server (`src/mcp.rs`) keep `rugor-lite` at **589 KB** and full GPU `rugor` at **2.09 MiB**.
+No `serde`, `serde_json`, `clap`, `image`, `exr`, `gltf`, `rayon`, or `tokio` — custom zero-dependency JSON (`src/json.rs`), PNG encoder/decoder, OpenEXR/glTF `.glb`/HTML5 inspector (`src/export/`), thread-scoped parallelism (`std::thread::scope`), and stdio MCP server (`src/mcp.rs`) keep `rugor-lite` at **638 KB** and full GPU `rugor` at **2.13 MiB**.

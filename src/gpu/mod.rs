@@ -246,6 +246,32 @@ mod inner {
         out_c: Option<usize>,
     }
 
+    enum FloodFillOpKind {
+        Random { min_v: f32, max_v: f32, seed: u32 },
+        Gradient { angle_deg: f32, angle_var: f32, min_v: f32, max_v: f32, seed: u32 },
+        Bbox { mode: String, invert: bool },
+    }
+
+    enum GpuStep {
+        Dispatch(Box<DispatchSpec>),
+        UploadScalar { dst_s: usize, data: Vec<f32> },
+        UploadColor { dst_c: usize, data: Vec<[f32; 4]> },
+        FloodFill {
+            src_s: usize,
+            dst_s: usize,
+            threshold: f32,
+            connect_8: bool,
+            kind: FloodFillOpKind,
+        },
+    }
+
+    impl GpuStep {
+        #[inline]
+        fn dispatch(spec: DispatchSpec) -> Self {
+            GpuStep::Dispatch(Box::new(spec))
+        }
+    }
+
     struct PoolTracker {
         scalar_total: usize,
         scalar_free: Vec<usize>,
@@ -357,10 +383,10 @@ mod inner {
             last_use.insert(oid, usize::MAX);
         }
 
-        // Plan all dispatches & buffer pool assignments
+        // Plan all dispatches, host uploads (image_input), and torus flood_fill steps
         let mut pool = PoolTracker::new();
         let mut slots: HashMap<String, NodeSlot> = HashMap::new();
-        let mut dispatches: Vec<DispatchSpec> = Vec::with_capacity(active_indices.len() + 12);
+        let mut steps: Vec<GpuStep> = Vec::with_capacity(active_indices.len() + 12);
 
         for (step, &node_idx) in active_indices.iter().enumerate() {
             let node = &graph.nodes[node_idx];
@@ -372,7 +398,7 @@ mod inner {
                 graph.normal_format,
                 &slots,
                 &mut pool,
-                &mut dispatches,
+                &mut steps,
             )?;
             slots.insert(node.id.clone(), slot);
 
@@ -393,7 +419,7 @@ mod inner {
         let ensure_color = |id: &str,
                             slots: &HashMap<String, NodeSlot>,
                             pool: &mut PoolTracker,
-                            dispatches: &mut Vec<DispatchSpec>|
+                            steps: &mut Vec<GpuStep>|
          -> Result<usize, String> {
             let s = slots.get(id).ok_or_else(|| format!("missing output '{id}'"))?;
             match s.kind {
@@ -404,7 +430,7 @@ mod inner {
                         dims: [w, h, 0, 0],
                         ..Default::default()
                     };
-                    dispatches.push(DispatchSpec {
+                    steps.push(GpuStep::dispatch(DispatchSpec {
                         entry: "op_scalar_to_color",
                         params,
                         in_s0: Some(s.pool_idx),
@@ -414,7 +440,7 @@ mod inner {
                         in_c1: None,
                         out_s: None,
                         out_c: Some(out_c),
-                    });
+                    }));
                     Ok(out_c)
                 }
             }
@@ -423,7 +449,7 @@ mod inner {
         let ensure_scalar = |id: &str,
                              slots: &HashMap<String, NodeSlot>,
                              pool: &mut PoolTracker,
-                             dispatches: &mut Vec<DispatchSpec>|
+                             steps: &mut Vec<GpuStep>|
          -> Result<usize, String> {
             let s = slots.get(id).ok_or_else(|| format!("missing output '{id}'"))?;
             match s.kind {
@@ -434,7 +460,7 @@ mod inner {
                         dims: [w, h, 0, 0],
                         ..Default::default()
                     };
-                    dispatches.push(DispatchSpec {
+                    steps.push(GpuStep::dispatch(DispatchSpec {
                         entry: "op_color_to_scalar",
                         params,
                         in_s0: None,
@@ -444,24 +470,24 @@ mod inner {
                         in_c1: None,
                         out_s: Some(out_s),
                         out_c: None,
-                    });
+                    }));
                     Ok(out_s)
                 }
             }
         };
 
-        let alb_c = ensure_color(&graph.output.albedo, &slots, &mut pool, &mut dispatches)?;
-        let nrm_c = ensure_color(&graph.output.normal, &slots, &mut pool, &mut dispatches)?;
-        let rgh_s = ensure_scalar(&graph.output.roughness, &slots, &mut pool, &mut dispatches)?;
-        let met_s = ensure_scalar(&graph.output.metallic, &slots, &mut pool, &mut dispatches)?;
-        let hgt_s = ensure_scalar(&graph.output.height, &slots, &mut pool, &mut dispatches)?;
-        let ao_s = ensure_scalar(&graph.output.ao, &slots, &mut pool, &mut dispatches)?;
+        let alb_c = ensure_color(&graph.output.albedo, &slots, &mut pool, &mut steps)?;
+        let nrm_c = ensure_color(&graph.output.normal, &slots, &mut pool, &mut steps)?;
+        let rgh_s = ensure_scalar(&graph.output.roughness, &slots, &mut pool, &mut steps)?;
+        let met_s = ensure_scalar(&graph.output.metallic, &slots, &mut pool, &mut steps)?;
+        let hgt_s = ensure_scalar(&graph.output.height, &slots, &mut pool, &mut steps)?;
+        let ao_s = ensure_scalar(&graph.output.ao, &slots, &mut pool, &mut steps)?;
         let emi_c = match graph.output.emissive {
-            Some(ref id) => Some(ensure_color(id, &slots, &mut pool, &mut dispatches)?),
+            Some(ref id) => Some(ensure_color(id, &slots, &mut pool, &mut steps)?),
             None => None,
         };
         let cc_s = match graph.output.clearcoat {
-            Some(ref id) => Some(ensure_scalar(id, &slots, &mut pool, &mut dispatches)?),
+            Some(ref id) => Some(ensure_scalar(id, &slots, &mut pool, &mut steps)?),
             None => None,
         };
 
@@ -472,7 +498,7 @@ mod inner {
                 dims: [w, h, 0, 0],
                 ..Default::default()
             };
-            dispatches.push(DispatchSpec {
+            steps.push(GpuStep::dispatch(DispatchSpec {
                 entry: "op_pack_rmah",
                 params,
                 in_s0: Some(rgh_s),
@@ -482,7 +508,7 @@ mod inner {
                 in_c1: None,
                 out_s: None,
                 out_c: Some(rma_c),
-            });
+            }));
         }
 
         // Reuse or grow persistent GPU buffer pool for current resolution (eliminates Metal alloc/page-fault stalls!)
@@ -530,7 +556,9 @@ mod inner {
             cached.s_bufs.push(ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("pool-s-{i}")),
                 size: s_bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }));
         }
@@ -539,7 +567,9 @@ mod inner {
             cached.c_bufs.push(ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("pool-c-{i}")),
                 size: c_bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }));
         }
@@ -553,11 +583,19 @@ mod inner {
         let st_cc = cached.st_cc.as_ref();
 
         // Pack all dispatch uniforms into ONE contiguous buffer
-        let mut uni_bytes = vec![0u8; (dispatches.len().max(1) as u64 * UNIFORM_STRIDE) as usize];
-        for (i, d) in dispatches.iter().enumerate() {
-            let off = i * UNIFORM_STRIDE as usize;
-            let src = d.params.as_bytes();
-            uni_bytes[off..off + src.len()].copy_from_slice(src);
+        let dispatch_count = steps
+            .iter()
+            .filter(|s| matches!(s, GpuStep::Dispatch(_)))
+            .count();
+        let mut uni_bytes = vec![0u8; (dispatch_count.max(1) as u64 * UNIFORM_STRIDE) as usize];
+        let mut u_cursor = 0usize;
+        for step in &steps {
+            if let GpuStep::Dispatch(d) = step {
+                let off = u_cursor * UNIFORM_STRIDE as usize;
+                let src = d.params.as_bytes();
+                uni_bytes[off..off + src.len()].copy_from_slice(src);
+                u_cursor += 1;
+            }
         }
         let uni_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rugor-uniforms"),
@@ -567,91 +605,213 @@ mod inner {
         });
         ctx.queue.write_buffer(&uni_buf, 0, &uni_bytes);
 
-        // Record entire DAG into ONE CommandEncoder
+        // Execute DAG in minimal command-encoder segments (single encoder when no flood_fill/upload barriers)
         let mut encoder = ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("rugor-dag"),
             });
+        let mut has_pending_dispatches = false;
+        let mut ff_cache: HashMap<(usize, u32, bool), crate::cpu::filters::FloodFillField> =
+            HashMap::new();
+        let mut dispatch_idx = 0u32;
 
         let wg_x = w.div_ceil(16);
         let wg_y = h.div_ceil(16);
 
-        for (i, d) in dispatches.iter().enumerate() {
-            let pipe = ctx.get_pipeline(d.entry);
-            let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &ctx.bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &uni_buf,
-                            offset: 0,
-                            size: std::num::NonZeroU64::new(
-                                std::mem::size_of::<GpuParams>() as u64,
-                            ),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: d
-                            .in_s0
-                            .map(|idx| s_bufs[idx].as_entire_binding())
-                            .unwrap_or_else(|| ctx.dummy_s_ro.as_entire_binding()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: d
-                            .in_s1
-                            .map(|idx| s_bufs[idx].as_entire_binding())
-                            .unwrap_or_else(|| ctx.dummy_s_ro.as_entire_binding()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: d
-                            .in_s2
-                            .map(|idx| s_bufs[idx].as_entire_binding())
-                            .unwrap_or_else(|| ctx.dummy_s_ro.as_entire_binding()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: d
-                            .in_c0
-                            .map(|idx| c_bufs[idx].as_entire_binding())
-                            .unwrap_or_else(|| ctx.dummy_c_ro.as_entire_binding()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: d
-                            .in_c1
-                            .map(|idx| c_bufs[idx].as_entire_binding())
-                            .unwrap_or_else(|| ctx.dummy_c_ro.as_entire_binding()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: d
-                            .out_s
-                            .map(|idx| s_bufs[idx].as_entire_binding())
-                            .unwrap_or_else(|| ctx.dummy_s_rw.as_entire_binding()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: d
-                            .out_c
-                            .map(|idx| c_bufs[idx].as_entire_binding())
-                            .unwrap_or_else(|| ctx.dummy_c_rw.as_entire_binding()),
-                    },
-                ],
-            });
+        for step in &steps {
+            match step {
+                GpuStep::Dispatch(d) => {
+                    if let Some(os) = d.out_s {
+                        ff_cache.retain(|&(src_i, _, _), _| src_i != os);
+                    }
+                    let pipe = ctx.get_pipeline(d.entry);
+                    let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: &ctx.bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &uni_buf,
+                                    offset: 0,
+                                    size: std::num::NonZeroU64::new(
+                                        std::mem::size_of::<GpuParams>() as u64,
+                                    ),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: d
+                                    .in_s0
+                                    .map(|idx| s_bufs[idx].as_entire_binding())
+                                    .unwrap_or_else(|| ctx.dummy_s_ro.as_entire_binding()),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: d
+                                    .in_s1
+                                    .map(|idx| s_bufs[idx].as_entire_binding())
+                                    .unwrap_or_else(|| ctx.dummy_s_ro.as_entire_binding()),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: d
+                                    .in_s2
+                                    .map(|idx| s_bufs[idx].as_entire_binding())
+                                    .unwrap_or_else(|| ctx.dummy_s_ro.as_entire_binding()),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: d
+                                    .in_c0
+                                    .map(|idx| c_bufs[idx].as_entire_binding())
+                                    .unwrap_or_else(|| ctx.dummy_c_ro.as_entire_binding()),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: d
+                                    .in_c1
+                                    .map(|idx| c_bufs[idx].as_entire_binding())
+                                    .unwrap_or_else(|| ctx.dummy_c_ro.as_entire_binding()),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 6,
+                                resource: d
+                                    .out_s
+                                    .map(|idx| s_bufs[idx].as_entire_binding())
+                                    .unwrap_or_else(|| ctx.dummy_s_rw.as_entire_binding()),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 7,
+                                resource: d
+                                    .out_c
+                                    .map(|idx| c_bufs[idx].as_entire_binding())
+                                    .unwrap_or_else(|| ctx.dummy_c_rw.as_entire_binding()),
+                            },
+                        ],
+                    });
 
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(d.entry),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipe);
-            pass.set_bind_group(0, &bg, &[(i as u32) * (UNIFORM_STRIDE as u32)]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some(d.entry),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&pipe);
+                    pass.set_bind_group(0, &bg, &[dispatch_idx * (UNIFORM_STRIDE as u32)]);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    dispatch_idx += 1;
+                    has_pending_dispatches = true;
+                }
+                GpuStep::UploadScalar { dst_s, data } => {
+                    if has_pending_dispatches {
+                        ctx.queue.submit(std::iter::once(encoder.finish()));
+                        encoder = ctx
+                            .device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("rugor-dag-seg"),
+                            });
+                        has_pending_dispatches = false;
+                    }
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4)
+                    };
+                    ctx.queue.write_buffer(&s_bufs[*dst_s], 0, bytes);
+                    ff_cache.retain(|&(src_i, _, _), _| src_i != *dst_s);
+                }
+                GpuStep::UploadColor { dst_c, data } => {
+                    if has_pending_dispatches {
+                        ctx.queue.submit(std::iter::once(encoder.finish()));
+                        encoder = ctx
+                            .device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("rugor-dag-seg"),
+                            });
+                        has_pending_dispatches = false;
+                    }
+                    let packed = pack_f16_rgba(data);
+                    ctx.queue.write_buffer(&c_bufs[*dst_c], 0, &packed);
+                }
+                GpuStep::FloodFill {
+                    src_s,
+                    dst_s,
+                    threshold,
+                    connect_8,
+                    kind,
+                } => {
+                    let key = (*src_s, threshold.to_bits(), *connect_8);
+                    if let std::collections::hash_map::Entry::Vacant(e) = ff_cache.entry(key) {
+                        // Flush pending GPU dispatches + copy src scalar buffer to st_hgt staging buffer
+                        encoder.copy_buffer_to_buffer(&s_bufs[*src_s], 0, st_hgt, 0, s_bytes);
+                        ctx.queue.submit(std::iter::once(encoder.finish()));
+                        encoder = ctx
+                            .device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("rugor-dag-seg"),
+                            });
+                        has_pending_dispatches = false;
+
+                        let sl = st_hgt.slice(..);
+                        sl.map_async(wgpu::MapMode::Read, |_| {});
+                        ctx.device
+                            .poll(wgpu::PollType::wait_indefinitely())
+                            .map_err(|e| format!("gpu flood_fill poll failed: {e}"))?;
+                        let view = sl
+                            .get_mapped_range()
+                            .map_err(|e| format!("gpu flood_fill map failed: {e}"))?;
+                        let n_px = (w as usize) * (h as usize);
+                        let mut host_s = Vec::with_capacity(n_px);
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                view.as_ptr(),
+                                host_s.as_mut_ptr() as *mut u8,
+                                n_px * 4,
+                            );
+                            host_s.set_len(n_px);
+                        }
+                        drop(view);
+                        st_hgt.unmap();
+
+                        let src_buf = ScalarBuf {
+                            width: w,
+                            height: h,
+                            data: host_s,
+                        };
+                        e.insert(crate::cpu::filters::build_flood_fill_field(
+                            &src_buf,
+                            *threshold,
+                            *connect_8,
+                        ));
+                    }
+                    let field = ff_cache.get(&key).unwrap();
+                    let result = match kind {
+                        FloodFillOpKind::Random { min_v, max_v, seed } => {
+                            crate::cpu::filters::flood_fill_random_from_field(
+                                field, *min_v, *max_v, *seed,
+                            )
+                        }
+                        FloodFillOpKind::Gradient {
+                            angle_deg,
+                            angle_var,
+                            min_v,
+                            max_v,
+                            seed,
+                        } => crate::cpu::filters::flood_fill_gradient_from_field(
+                            field, *angle_deg, *angle_var, *min_v, *max_v, *seed,
+                        ),
+                        FloodFillOpKind::Bbox { mode, invert } => {
+                            crate::cpu::filters::flood_fill_bbox_from_field(field, mode, *invert)
+                        }
+                    };
+                    let out_bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            result.data.as_ptr() as *const u8,
+                            result.data.len() * 4,
+                        )
+                    };
+                    ctx.queue.write_buffer(&s_bufs[*dst_s], 0, out_bytes);
+                    ff_cache.retain(|&(src_i, _, _), _| src_i != *dst_s);
+                }
+            }
         }
 
         // Copy final outputs to staging buffers
@@ -832,6 +992,40 @@ mod inner {
     }
 
     #[inline(always)]
+    fn f32_to_f16(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32;
+        let frac = bits & 0x007f_ffff;
+        if exp == 255 {
+            return sign | 0x7c00 | if frac != 0 { 0x0200 } else { 0 };
+        }
+        let h_exp = exp - 127 + 15;
+        if h_exp >= 31 {
+            return sign | 0x7c00;
+        }
+        if h_exp <= 0 {
+            if h_exp < -10 {
+                return sign;
+            }
+            let m = (frac | 0x0080_0000) >> (14 - h_exp);
+            return sign | (m as u16);
+        }
+        sign | ((h_exp as u16) << 10) | ((frac >> 13) as u16)
+    }
+
+    fn pack_f16_rgba(data: &[[f32; 4]]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() * 8);
+        for p in data {
+            out.extend_from_slice(&f32_to_f16(p[0]).to_le_bytes());
+            out.extend_from_slice(&f32_to_f16(p[1]).to_le_bytes());
+            out.extend_from_slice(&f32_to_f16(p[2]).to_le_bytes());
+            out.extend_from_slice(&f32_to_f16(p[3]).to_le_bytes());
+        }
+        out
+    }
+
+    #[inline(always)]
     fn f16_to_f32(bits: u16) -> f32 {
         let sign = ((bits as u32) & 0x8000) << 16;
         let exp = ((bits as u32) >> 10) & 0x1f;
@@ -928,7 +1122,7 @@ mod inner {
         key: &str,
         slots: &HashMap<String, NodeSlot>,
         pool: &mut PoolTracker,
-        dispatches: &mut Vec<DispatchSpec>,
+        dispatches: &mut Vec<GpuStep>,
         w: u32,
         h: u32,
     ) -> Result<(usize, Option<usize>), String> {
@@ -946,7 +1140,7 @@ mod inner {
                     dims: [w, h, 0, 0],
                     ..Default::default()
                 };
-                dispatches.push(DispatchSpec {
+                dispatches.push(GpuStep::dispatch(DispatchSpec {
                     entry: "op_color_to_scalar",
                     params,
                     in_s0: None,
@@ -956,7 +1150,7 @@ mod inner {
                     in_c1: None,
                     out_s: Some(tmp),
                     out_c: None,
-                });
+                }));
                 Ok((tmp, Some(tmp)))
             }
         }
@@ -971,7 +1165,7 @@ mod inner {
         mat_nf: NormalFormat,
         slots: &HashMap<String, NodeSlot>,
         pool: &mut PoolTracker,
-        dispatches: &mut Vec<DispatchSpec>,
+        dispatches: &mut Vec<GpuStep>,
     ) -> Result<NodeSlot, String> {
         let seed = base_seed.wrapping_add(node.get_u32("seed", 0));
         let mut params = GpuParams {
@@ -987,10 +1181,10 @@ mod inner {
             in_s2: Option<usize>,
             in_c0: Option<usize>,
             pool: &mut PoolTracker,
-            dispatches: &mut Vec<DispatchSpec>,
+            dispatches: &mut Vec<GpuStep>,
         ) -> NodeSlot {
             let out_s = pool.alloc_s();
-            dispatches.push(DispatchSpec {
+            dispatches.push(GpuStep::dispatch(DispatchSpec {
                 entry,
                 params,
                 in_s0,
@@ -1000,7 +1194,7 @@ mod inner {
                 in_c1: None,
                 out_s: Some(out_s),
                 out_c: None,
-            });
+            }));
             NodeSlot {
                 kind: SlotKind::Scalar,
                 pool_idx: out_s,
@@ -1017,10 +1211,10 @@ mod inner {
             in_c0: Option<usize>,
             in_c1: Option<usize>,
             pool: &mut PoolTracker,
-            dispatches: &mut Vec<DispatchSpec>,
+            dispatches: &mut Vec<GpuStep>,
         ) -> NodeSlot {
             let out_c = pool.alloc_c();
-            dispatches.push(DispatchSpec {
+            dispatches.push(GpuStep::dispatch(DispatchSpec {
                 entry,
                 params,
                 in_s0,
@@ -1030,7 +1224,7 @@ mod inner {
                 in_c1,
                 out_s: None,
                 out_c: Some(out_c),
-            });
+            }));
             NodeSlot {
                 kind: SlotKind::Color,
                 pool_idx: out_c,
@@ -1240,6 +1434,80 @@ mod inner {
                 if let Some(t) = t0 { pool.free_s(t); }
                 Ok(out)
             }
+            "flood_fill_random" | "flood_fill_gradient" | "flood_fill_bbox" => {
+                let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
+                let dst_s = pool.alloc_s();
+                let threshold = node.get_f32("threshold", 0.5).clamp(0.001, 0.999);
+                let connect_8 = node.get_u32("connect", 4) >= 8;
+                let kind = match node.op.as_str() {
+                    "flood_fill_random" => FloodFillOpKind::Random {
+                        min_v: node.get_f32("min", 0.05),
+                        max_v: node.get_f32("max", 1.0),
+                        seed,
+                    },
+                    "flood_fill_gradient" => FloodFillOpKind::Gradient {
+                        angle_deg: node.get_f32("angle", 0.0),
+                        angle_var: node.get_f32("angle_var", 1.0),
+                        min_v: node.get_f32("min", 0.0),
+                        max_v: node.get_f32("max", 1.0),
+                        seed,
+                    },
+                    _ => {
+                        let inv = node.get_f32("invert", 0.0) > 0.5
+                            || node.get_str("invert", "false").eq_ignore_ascii_case("true");
+                        FloodFillOpKind::Bbox {
+                            mode: node.get_str("mode", "radial").to_string(),
+                            invert: inv,
+                        }
+                    }
+                };
+                dispatches.push(GpuStep::FloodFill {
+                    src_s: s0,
+                    dst_s,
+                    threshold,
+                    connect_8,
+                    kind,
+                });
+                if let Some(t) = t0 { pool.free_s(t); }
+                Ok(NodeSlot {
+                    kind: SlotKind::Scalar,
+                    pool_idx: dst_s,
+                })
+            }
+            "image_input" => {
+                let path = node
+                    .get_ref("path")
+                    .or_else(|| node.get_ref("_0"))
+                    .ok_or_else(|| format!("node '{}' (image_input) requires 'path'", node.id))?;
+                let mode = node.get_str("mode", "luma");
+                let linear = node.get_str("colorspace", "srgb").eq_ignore_ascii_case("linear")
+                    || mode.eq_ignore_ascii_case("luma");
+                let loaded = crate::cpu::filters::load_image_input(path, mode, linear, w, h)?;
+                match loaded {
+                    crate::image::NodeBuf::Scalar(sb) => {
+                        let dst_s = pool.alloc_s();
+                        dispatches.push(GpuStep::UploadScalar {
+                            dst_s,
+                            data: sb.data,
+                        });
+                        Ok(NodeSlot {
+                            kind: SlotKind::Scalar,
+                            pool_idx: dst_s,
+                        })
+                    }
+                    crate::image::NodeBuf::Color(cb) => {
+                        let dst_c = pool.alloc_c();
+                        dispatches.push(GpuStep::UploadColor {
+                            dst_c,
+                            data: cb.data,
+                        });
+                        Ok(NodeSlot {
+                            kind: SlotKind::Color,
+                            pool_idx: dst_c,
+                        })
+                    }
+                }
+            }
             "dir_warp" => {
                 let src_id = node.get_ref("src").ok_or("dir_warp requires src")?;
                 let src = *slots.get(src_id).ok_or("dir_warp missing src")?;
@@ -1342,7 +1610,7 @@ mod inner {
                 // Periodic Jump Flooding Algorithm (JFA) on 2 ping-pong color buffers!
                 let mut c_a = pool.alloc_c();
                 let mut c_b = pool.alloc_c();
-                dispatches.push(DispatchSpec {
+                dispatches.push(GpuStep::dispatch(DispatchSpec {
                     entry: "op_jfa_init",
                     params,
                     in_s0: Some(s0),
@@ -1352,13 +1620,13 @@ mod inner {
                     in_c1: None,
                     out_s: None,
                     out_c: Some(c_a),
-                });
+                }));
                 let max_r = (dist.clamp(0.002, 0.25) * w.max(h) as f32).ceil() as u32;
                 let mut step = max_r.next_power_of_two().min(w.max(h) / 2).max(1);
                 while step >= 1 {
                     let mut sp = params;
                     sp.u_extra[0] = step;
-                    dispatches.push(DispatchSpec {
+                    dispatches.push(GpuStep::dispatch(DispatchSpec {
                         entry: "op_jfa_step",
                         params: sp,
                         in_s0: None,
@@ -1368,7 +1636,7 @@ mod inner {
                         in_c1: None,
                         out_s: None,
                         out_c: Some(c_b),
-                    });
+                    }));
                     std::mem::swap(&mut c_a, &mut c_b);
                     if step == 1 {
                         break;
@@ -1379,7 +1647,7 @@ mod inner {
                 fp.p0[0] = dist;
                 fp.dims[3] = prof;
                 let bev_s = pool.alloc_s();
-                dispatches.push(DispatchSpec {
+                dispatches.push(GpuStep::dispatch(DispatchSpec {
                     entry: "op_jfa_finish",
                     params: fp,
                     in_s0: None,
@@ -1389,7 +1657,7 @@ mod inner {
                     in_c1: None,
                     out_s: Some(bev_s),
                     out_c: None,
-                });
+                }));
                 pool.free_c(c_a);
                 pool.free_c(c_b);
                 if let Some(t) = t0 { pool.free_s(t); }
@@ -1400,7 +1668,7 @@ mod inner {
                     let mut bh = params;
                     bh.p0[0] = smooth * 0.5;
                     bh.dims[3] = 0;
-                    dispatches.push(DispatchSpec {
+                    dispatches.push(GpuStep::dispatch(DispatchSpec {
                         entry: "op_blur_sep",
                         params: bh,
                         in_s0: Some(bev_s),
@@ -1410,10 +1678,10 @@ mod inner {
                         in_c1: None,
                         out_s: Some(mid),
                         out_c: None,
-                    });
+                    }));
                     let mut bv = bh;
                     bv.dims[3] = 1;
-                    dispatches.push(DispatchSpec {
+                    dispatches.push(GpuStep::dispatch(DispatchSpec {
                         entry: "op_blur_sep",
                         params: bv,
                         in_s0: Some(mid),
@@ -1423,7 +1691,7 @@ mod inner {
                         in_c1: None,
                         out_s: Some(final_s),
                         out_c: None,
-                    });
+                    }));
                     pool.free_s(bev_s);
                     pool.free_s(mid);
                     Ok(NodeSlot { kind: SlotKind::Scalar, pool_idx: final_s })
@@ -1438,7 +1706,7 @@ mod inner {
                 let final_s = pool.alloc_s();
                 params.p0[0] = rad;
                 params.dims[3] = 0;
-                dispatches.push(DispatchSpec {
+                dispatches.push(GpuStep::dispatch(DispatchSpec {
                     entry: "op_blur_sep",
                     params,
                     in_s0: Some(s0),
@@ -1448,10 +1716,10 @@ mod inner {
                     in_c1: None,
                     out_s: Some(mid),
                     out_c: None,
-                });
+                }));
                 let mut pv = params;
                 pv.dims[3] = 1;
-                dispatches.push(DispatchSpec {
+                dispatches.push(GpuStep::dispatch(DispatchSpec {
                     entry: "op_blur_sep",
                     params: pv,
                     in_s0: Some(mid),
@@ -1461,7 +1729,7 @@ mod inner {
                     in_c1: None,
                     out_s: Some(final_s),
                     out_c: None,
-                });
+                }));
                 pool.free_s(mid);
                 if let Some(t) = t0 { pool.free_s(t); }
                 Ok(NodeSlot { kind: SlotKind::Scalar, pool_idx: final_s })
@@ -1659,7 +1927,7 @@ mod inner {
                     SlotKind::Color => (src.pool_idx, None),
                     SlotKind::Scalar => {
                         let c = pool.alloc_c();
-                        dispatches.push(DispatchSpec {
+                        dispatches.push(GpuStep::dispatch(DispatchSpec {
                             entry: "op_scalar_to_color",
                             params,
                             in_s0: Some(src.pool_idx),
@@ -1669,7 +1937,7 @@ mod inner {
                             in_c1: None,
                             out_s: None,
                             out_c: Some(c),
-                        });
+                        }));
                         (c, Some(c))
                     }
                 };

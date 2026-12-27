@@ -4,22 +4,24 @@
 >
 > **English** | **[简体中文](./README.zh-CN.md)**
 >
-> Replace multi-gigabyte, subscription-locked Adobe Substance 3D Designer with a **2.09 MiB** (`wgpu` Metal/Vulkan/DX12) / **589 KB** (`lite` CPU SIMD) zero-bloat Rust binary — generating 100% seamless 4K **6-to-8-channel PBR maps** (including `emissive` & `clearcoat`, plus non-square trim sheets like `2048x1024`) in hundreds of milliseconds, backed by a compact declarative `.rgm` DSL, deterministic `eval --autofix` physical auditing, Khronos glTF 2.0 `.glb` export (`emissiveTexture` + `KHR_materials_clearcoat`), built-in Cook-Torrance GGX raytraced material balls, and a Slim 5-tool MCP server.
+> Replace multi-gigabyte, subscription-locked Adobe Substance 3D Designer with a **2.13 MiB** (`wgpu` Metal/Vulkan/DX12) / **638 KB** (`lite` CPU SIMD) zero-bloat Rust binary — generating 100% seamless 4K **6-to-8-channel PBR maps** (including `emissive` & `clearcoat`, periodic torus `flood_fill`, external PNG `image_input`, and non-square trim sheets like `2048x1024`) in hundreds of milliseconds, with multi-engine channel packing (`unreal`/`unity`/`godot`), zero-CDN interactive HTML5 PBR inspection (`--html`), deterministic `eval --autofix`, Khronos glTF 2.0 `.glb`, built-in GGX raytraced material balls, and a Slim 5-tool MCP server.
 
 ---
 
-## Key Highlights & Verified Metrics (`v1.0.0` — Apple M1, 8-Core GPU / 8-Core CPU)
+## Key Highlights & Verified Metrics (`v1.1.0` — Apple M1, 8-Core GPU / 8-Core CPU)
 
-| Capability | Target | **Measured (`rugor v1.0.0`)** |
+| Capability | Target | **Measured (`rugor v1.1.0`)** |
 |---|---|---|
-| **`lite` Binary (`release-lite`, zero GPU, multi-core CPU SIMD)** | `<= 700 KB` | **`589 KB`** (`603,152 bytes`) |
-| **Full GPU Binary (`release-lite`, `wgpu 31` Metal/Vulkan/DX12)** | `<= 2.3 MiB` | **`2.09 MiB`** (`2,188,560 bytes`) |
+| **`lite` Binary (`release-lite`, zero GPU, multi-core CPU SIMD)** | `<= 700 KB` | **`638 KB`** (`653,040 bytes`) |
+| **Full GPU Binary (`release-lite`, `wgpu 31` Metal/Vulkan/DX12)** | `<= 2.35 MiB` | **`2.13 MiB`** (`2,238,384 bytes`) |
 | **4K (`4096×4096`) Multi-Channel PBR GPU Compute (warm)** | Sub-second class | **`187 – 531 ms` GPU** (`513 ms` for 8-ch `lacquered_carbon_emissive`) |
+| **Periodic Torus `flood_fill` Suite** | Substance #1 weapon | `flood_fill_random`, `flood_fill_gradient`, `flood_fill_bbox` (4-edge wrap Union-Find, `0.0000` CPU↔GPU drift) |
+| **External PNG `image_input` + Multi-Engine `--pack`** | Production I/O | Zero-dep 8/16-bit PNG decoder (all 5 filters); `--pack unreal\|unity\|godot\|all`; zero-CDN `--html` WebGL2 inspector |
 | **Non-Square Trim Sheet (`2048×1024` 8-Channel PBR)** | End-to-end | **`117.44 ms` GPU** (`100/100 PASS`, PNG/EXR/`.glb`) |
-| **Substance-Grade Procedural Ops (CPU↔GPU `< 0.015` MAE)** | 30+ periodic ops | **33 ops** (incl. `edge_detect`, `splatter`, `slope_blur`, JFA `bevel`, HBAO, `weathering`) |
-| **Declarative `.rgm` DSL Token Footprint** | `< 1,000` tokens | **`202 – 607` tokens** across all 10 AAA presets |
-| **Automated Test Coverage (`RUSTFLAGS="-D warnings"`)** | Hardened `v1.0.0` | **56/56 PASS** (48 unit tests + 8 integration tests, 0 Clippy warnings on both tiers) |
-| **Seamlessness & PBR Physical Audit** | Automated | **`100/100`** on all 10 presets (core 6-ch + extended `emissive` & `clearcoat`) |
+| **Substance-Grade Procedural Ops (CPU↔GPU `< 0.015` MAE)** | 35+ periodic ops | **37 ops** (incl. `flood_fill_*`, `image_input`, `edge_detect`, `splatter`, `slope_blur`, JFA `bevel`, HBAO) |
+| **Declarative `.rgm` DSL Token Footprint** | `< 1,000` tokens | **`202 – 627` tokens** across all 11 AAA presets |
+| **Automated Test Coverage (`RUSTFLAGS="-D warnings"`)** | Cross-platform CI | **62/62 PASS** (53 unit + 9 integration tests; Linux + macOS + Windows CI + automated release binaries) |
+| **Seamlessness & PBR Physical Audit** | Automated | **`100/100`** on all 11 presets (core 6-ch + extended `emissive` & `clearcoat`) |
 | **Khronos glTF 2.0 `.glb` Compatibility** | Standard + Extensions | `baseColor`, OpenGL `+Y` `normal`, `ORM`, `emissiveTexture`, `KHR_materials_clearcoat` |
 | **MCP Integration** | Slim 5-tool stdio | `rugor_describe`, `rugor_generate`, `rugor_eval`, `rugor_preview`, `rugor_patch` |
 
@@ -27,15 +29,15 @@
 
 ## Visual Showcase (Rendered Directly by Rugor's Built-In GGX Raytracer)
 
-| Lacquered Emissive Carbon (`clearcoat` + `emissive`) | Chipped Painted Metal (`edge_detect` + `splatter`) | Weathered Mossy Brick |
+| Slate Flagstone Courtyard (`flood_fill` Suite) | Lacquered Emissive Carbon (`clearcoat` + `emissive`) | Chipped Painted Metal (`edge_detect` + `splatter`) |
 | :---: | :---: | :---: |
-| ![lacquered_carbon_emissive](./examples/showcase/lacquered_carbon_emissive_ball.png) | ![chipped_painted_metal](./examples/showcase/chipped_painted_metal_ball.png) | ![weathered_brick](./examples/showcase/weathered_brick_ball.png) |
-| **Rusty Bolted Steel** | **Aerospace 2×2 Carbon Fiber** | **Mossy Wet Cobblestone** |
-| ![rusty_steel](./examples/showcase/rusty_steel_ball.png) | ![carbon_fiber](./examples/showcase/carbon_fiber_ball.png) | ![mossy_cobblestone](./examples/showcase/mossy_cobblestone_ball.png) |
-| **Herringbone Oak Parquet** | **Beveled Gold & Slate Hex** | **CNC Brushed Titanium** |
-| ![herringbone_parquet](./examples/showcase/herringbone_parquet_ball.png) | ![hex_gold_tiles](./examples/showcase/hex_gold_tiles_ball.png) | ![brushed_titanium](./examples/showcase/brushed_titanium_ball.png) |
-| **Spalled Cracked Concrete** | **8-Channel Contact Sheet (Incl. Emissive & Clearcoat)** | **2×2 Seamless Hex Proof** |
-| ![cracked_concrete](./examples/showcase/cracked_concrete_ball.png) | ![lacquered_contact](./examples/showcase/lacquered_carbon_emissive_contact.png) | ![hex_tiled](./examples/showcase/hex_gold_tiles_tiled2x2.png) |
+| ![slate_flagstone_courtyard](./examples/showcase/slate_flagstone_courtyard_ball.png) | ![lacquered_carbon_emissive](./examples/showcase/lacquered_carbon_emissive_ball.png) | ![chipped_painted_metal](./examples/showcase/chipped_painted_metal_ball.png) |
+| **Weathered Mossy Brick** | **Rusty Bolted Steel** | **Aerospace 2×2 Carbon Fiber** |
+| ![weathered_brick](./examples/showcase/weathered_brick_ball.png) | ![rusty_steel](./examples/showcase/rusty_steel_ball.png) | ![carbon_fiber](./examples/showcase/carbon_fiber_ball.png) |
+| **Mossy Wet Cobblestone** | **Herringbone Oak Parquet** | **Beveled Gold & Slate Hex** |
+| ![mossy_cobblestone](./examples/showcase/mossy_cobblestone_ball.png) | ![herringbone_parquet](./examples/showcase/herringbone_parquet_ball.png) | ![hex_gold_tiles](./examples/showcase/hex_gold_tiles_ball.png) |
+| **CNC Brushed Titanium** | **Spalled Cracked Concrete** | **2×2 Torus `flood_fill` Seam Proof** |
+| ![brushed_titanium](./examples/showcase/brushed_titanium_ball.png) | ![cracked_concrete](./examples/showcase/cracked_concrete_ball.png) | ![flagstone_tiled](./examples/showcase/slate_flagstone_courtyard_tiled2x2.png) |
 
 ---
 
@@ -44,31 +46,38 @@
 ### 1. Build Both Compact Tiers
 
 ```bash
-# Full GPU Compute edition (wgpu Metal/Vulkan/DX12) -> ~2.09 MiB
+# Full GPU Compute edition (wgpu Metal/Vulkan/DX12) -> ~2.13 MiB
 cargo build --profile release-lite --features gpu
 
-# Zero-GPU pure-CPU multi-core SIMD lite edition -> ~589 KB
+# Zero-GPU pure-CPU multi-core SIMD lite edition -> ~638 KB
 cargo build --profile release-lite --no-default-features
 ```
 
-### 2. Generate 4K PBR Maps or Non-Square Trim Sheets (+ ORM, OpenEXR, glTF `.glb`)
+### 2. Generate 4K PBR Maps, Trim Sheets, Engine Packs (`--pack`) & Interactive HTML5 Inspector (`--html`)
 
 ```bash
 # 4K square 6-channel PBR + lossless float32 OpenEXR + raytraced sphere preview
 ./target/release-lite/rugor generate --preset weathered_brick -r 4096 -o ./out/brick --exr --preview
 
+# Periodic torus flood_fill flagstones + Unity HDRP MaskMap + Unreal ORM + offline HTML5 PBR viewer
+./target/release-lite/rugor generate --preset slate_flagstone_courtyard -r 2048 --pack all --html -o ./out/flagstone
+
 # 8-channel extended PBR (emissive + clearcoat) at non-square 2048x1024 trim-sheet resolution
-./target/release-lite/rugor generate --preset lacquered_carbon_emissive -r 2048x1024 -o ./out/carbon_trim --exr
-# Or with explicit --width / --height flags:
-./target/release-lite/rugor generate --preset chipped_painted_metal --width 2048 --height 1024 -o ./out/metal_trim
+./target/release-lite/rugor generate --preset lacquered_carbon_emissive -r 2048x1024 --pack godot -o ./out/carbon_trim --exr
 ```
 
 Outputs:
-- `*_albedo.png` (sRGB), `*_normal.png` (OpenGL `+Y` or DirectX `-Y`), `*_roughness.png`, `*_metallic.png`, `*_height.png` (**16-bit**), `*_ao.png`, `*_orm.png` (R=AO, G=Roughness, B=Metallic)
+- `*_albedo.png` (sRGB), `*_normal.png` (OpenGL `+Y` or DirectX `-Y`), `*_roughness.png`, `*_metallic.png`, `*_height.png` (**16-bit**), `*_ao.png`
+- Multi-engine channel packing (`--pack`):
+  - `unreal` (default): `*_orm.png` (R=AO, G=Roughness, B=Metallic)
+  - `unity`: `*_maskmap.png` (HDRP/URP RGBA8: R=Metallic, G=AO, B=Detail/Height, A=Smoothness `1 - Roughness`)
+  - `godot`: `*_orm.png` + guaranteed OpenGL `+Y` `*_normal_gl.png`
+  - `all`: both `*_orm.png` and `*_maskmap.png`
 - Optional extended channels (auto-exported when declared in `output { ... }`): `*_emissive.png` (sRGB), `*_clearcoat.png` (8-bit grayscale)
 - `*_*.exr` (OpenEXR 2.0 float32 ZIPS scanline across all active channels when `--exr` is set)
 - `*_sphere.glb` (Khronos glTF 2.0 UV-mapped shader ball with analytic `TANGENT`, embedded PBR maps, `emissiveTexture`, and `KHR_materials_clearcoat`)
-- `*_manifest.json` (dimensions, extended channel flags, backend, timings, exported file manifest)
+- `*_viewer.html` (zero-CDN single-file interactive WebGL2 GGX PBR material inspector when `--html` is set — 3D sphere/plane toggle, channel switcher, 1×1/2×2 tiling, real-time relighting)
+- `*_manifest.json` (dimensions, pack target, extended channel flags, backend, timings, exported file manifest)
 
 ### 3. Render Raytraced Studio Material Ball + 2×2 Seam Sheet + 6/8-Channel Contact Sheet
 
@@ -139,8 +148,8 @@ material "lacquered_carbon_emissive" {
 ```
 
 Supports both LSP `Content-Length` framing and NDJSON JSON-RPC 2.0 over stdio:
-1. `rugor_describe` — Inspect all 33 procedural node ops, parameters, backend status, and 10 built-in presets
-2. `rugor_generate` — Synthesize 6-to-8-channel PBR maps & `.glb` / EXR at square or non-square `width`/`height` (`64..8192`)
+1. `rugor_describe` — Inspect all 37 procedural node ops (incl. `flood_fill_*` & `image_input`), parameters, backend status, and 11 built-in presets
+2. `rugor_generate` — Synthesize 6-to-8-channel PBR maps, engine packs (`unreal`/`unity`/`godot`/`all`), `.glb`, EXR, and `--html` viewer at square or non-square `width`/`height` (`64..8192`)
 3. `rugor_eval` — Audit seamlessness & PBR physics, with `autofix: true` DSL repair
 4. `rugor_preview` — Render raytraced studio material ball (with clearcoat & emissive), 2×2 tiled sheet, and 6/8-channel contact sheet
 5. `rugor_patch` — Semantically patch `<node>.<param>`, `res`, `width`/`height`, `seed`, or `output.*` without regenerating the full graph

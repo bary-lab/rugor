@@ -32,13 +32,22 @@ pub fn evaluate_cpu_dims(
     let live = graph.live_nodes();
 
     let mut bufs: HashMap<String, NodeBuf> = HashMap::with_capacity(order.len());
+    let mut ff_cache: HashMap<(String, u32, bool), filters::FloodFillField> = HashMap::new();
 
     for idx in order {
         let node = &graph.nodes[idx];
         if !live.contains(&node.id) {
             continue;
         }
-        let val = eval_node(node, w, h, graph.seed, graph.normal_format, &bufs)?;
+        let val = eval_node(
+            node,
+            w,
+            h,
+            graph.seed,
+            graph.normal_format,
+            &bufs,
+            &mut ff_cache,
+        )?;
         bufs.insert(node.id.clone(), val);
     }
 
@@ -106,6 +115,7 @@ fn eval_node(
     base_seed: u32,
     mat_normal_fmt: NormalFormat,
     bufs: &HashMap<String, NodeBuf>,
+    ff_cache: &mut HashMap<(String, u32, bool), filters::FloodFillField>,
 ) -> Result<NodeBuf, String> {
     let seed = base_seed.wrapping_add(node.get_u32("seed", 0));
 
@@ -252,6 +262,52 @@ fn eval_node(
             Ok(NodeBuf::Scalar(filters::edge_detect(
                 &src, width_f, strength, roundness, mode,
             )))
+        }
+        "flood_fill_random" | "flood_fill_gradient" | "flood_fill_bbox" => {
+            let src_id = node
+                .get_ref("src")
+                .ok_or_else(|| format!("node '{}' ({}) requires input 'src'", node.id, node.op))?
+                .to_string();
+            let threshold = node.get_f32("threshold", 0.5).clamp(0.001, 0.999);
+            let connect_8 = node.get_u32("connect", 4) >= 8;
+            let cache_key = (src_id.clone(), threshold.to_bits(), connect_8);
+            if let std::collections::hash_map::Entry::Vacant(e) = ff_cache.entry(cache_key.clone()) {
+                let src = req_scalar(node, "src", bufs)?;
+                e.insert(filters::build_flood_fill_field(&src, threshold, connect_8));
+            }
+            let field = ff_cache.get(&cache_key).unwrap();
+            let out = match node.op.as_str() {
+                "flood_fill_random" => filters::flood_fill_random_from_field(
+                    field,
+                    node.get_f32("min", 0.05),
+                    node.get_f32("max", 1.0),
+                    seed,
+                ),
+                "flood_fill_gradient" => filters::flood_fill_gradient_from_field(
+                    field,
+                    node.get_f32("angle", 0.0),
+                    node.get_f32("angle_var", 1.0),
+                    node.get_f32("min", 0.0),
+                    node.get_f32("max", 1.0),
+                    seed,
+                ),
+                _ => {
+                    let inv = node.get_f32("invert", 0.0) > 0.5
+                        || node.get_str("invert", "false").eq_ignore_ascii_case("true");
+                    filters::flood_fill_bbox_from_field(field, node.get_str("mode", "radial"), inv)
+                }
+            };
+            Ok(NodeBuf::Scalar(out))
+        }
+        "image_input" => {
+            let path = node
+                .get_ref("path")
+                .or_else(|| node.get_ref("_0"))
+                .ok_or_else(|| format!("node '{}' (image_input) requires 'path'", node.id))?;
+            let mode = node.get_str("mode", "luma");
+            let linear = node.get_str("colorspace", "srgb").eq_ignore_ascii_case("linear")
+                || mode.eq_ignore_ascii_case("luma");
+            filters::load_image_input(path, mode, linear, w, h)
         }
         "dir_warp" => {
             let src = req_node(node, "src", bufs)?;

@@ -1,22 +1,62 @@
-//! Unified industrial 6-channel PBR exporter (8/16-bit PNG, OpenEXR float32, ORM, Khronos glTF 2.0 `.glb`, manifest.json).
+//! Unified industrial 6-to-8-channel PBR exporter:
+//! - 8/16-bit PNG, OpenEXR float32, multi-engine packed textures (`unreal` ORM / `unity` HDRP MaskMap / `godot` ORM+OpenGL normal)
+//! - Khronos glTF 2.0 `.glb`, zero-CDN interactive HTML5 PBR inspector (`*_viewer.html`), and `manifest.json`.
 
 pub mod exr;
 pub mod glb;
+pub mod html;
 pub mod png;
 
-use crate::image::{f32_to_u16, f32_to_u8, linear_to_srgb, PbrMaps};
+use crate::image::{f32_to_u16, f32_to_u8, linear_to_srgb, NormalFormat, PbrMaps};
 use crate::json::JsonValue;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackTarget {
+    /// Unreal Engine / glTF ORM (RGB: R=AO, G=Roughness, B=Metallic)
+    Unreal,
+    /// Unity HDRP/URP MaskMap (RGBA: R=Metallic, G=AO, B=Detail/Height, A=Smoothness = 1-Roughness)
+    Unity,
+    /// Godot 4 (ORM + guaranteed OpenGL +Y normal map)
+    Godot,
+    /// Export both ORM and Unity MaskMap
+    All,
+}
+
+impl PackTarget {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PackTarget::Unreal => "unreal",
+            PackTarget::Unity => "unity",
+            PackTarget::Godot => "godot",
+            PackTarget::All => "all",
+        }
+    }
+
+    pub fn from_str_name(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "unreal" | "ue" | "ue5" | "orm" => Ok(PackTarget::Unreal),
+            "unity" | "hdrp" | "urp" | "maskmap" => Ok(PackTarget::Unity),
+            "godot" | "godot4" => Ok(PackTarget::Godot),
+            "all" | "both" => Ok(PackTarget::All),
+            other => Err(format!(
+                "unknown --pack target '{other}' (expected unreal|unity|godot|all)"
+            )),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ExportOptions {
     pub png: bool,
     pub exr: bool,
     pub orm: bool,
+    pub pack: PackTarget,
     pub glb: bool,
     pub glb_max_res: u32,
+    pub html: bool,
 }
 
 impl Default for ExportOptions {
@@ -25,8 +65,10 @@ impl Default for ExportOptions {
             png: true,
             exr: false,
             orm: true,
+            pack: PackTarget::Unreal,
             glb: true,
             glb_max_res: 1024,
+            html: false,
         }
     }
 }
@@ -54,8 +96,12 @@ pub fn export_pbr_maps(
     let mut files: Vec<PathBuf> = Vec::new();
 
     if opts.png {
+        let want_orm = opts.orm && matches!(opts.pack, PackTarget::Unreal | PackTarget::Godot | PackTarget::All);
+        let want_unity_mask = opts.orm && matches!(opts.pack, PackTarget::Unity | PackTarget::All);
+        let want_godot_gl_nrm = opts.pack == PackTarget::Godot;
+
         // Encode PNG channels in parallel using std::thread::scope!
-        let (alb_b, nrm_b, rgh_b, met_b, hgt_b, ao_b, orm_b, emi_b, cc_b) =
+        let (alb_b, nrm_b, rgh_b, met_b, hgt_b, ao_b, orm_b, mask_b, nrm_gl_b, emi_b, cc_b) =
             std::thread::scope(|s| {
                 let t_alb = s.spawn(|| {
                     let mut rgb = Vec::with_capacity(n * 3);
@@ -93,7 +139,7 @@ pub fn export_pbr_maps(
                     png::encode_gray8(w, h, &gray)
                 });
                 let t_orm = s.spawn(|| {
-                    if !opts.orm {
+                    if !want_orm {
                         return Vec::new();
                     }
                     let mut rgb = Vec::with_capacity(n * 3);
@@ -101,6 +147,34 @@ pub fn export_pbr_maps(
                         rgb.push(f32_to_u8(maps.ao.data[i]));
                         rgb.push(f32_to_u8(maps.roughness.data[i]));
                         rgb.push(f32_to_u8(maps.metallic.data[i]));
+                    }
+                    png::encode_rgb8(w, h, &rgb)
+                });
+                let t_mask = s.spawn(|| {
+                    if !want_unity_mask {
+                        return Vec::new();
+                    }
+                    // Unity HDRP/URP MaskMap: R=Metallic, G=AO, B=Detail/Height, A=Smoothness (1-Roughness)
+                    let mut rgba = Vec::with_capacity(n * 4);
+                    for i in 0..n {
+                        rgba.push(f32_to_u8(maps.metallic.data[i]));
+                        rgba.push(f32_to_u8(maps.ao.data[i]));
+                        rgba.push(f32_to_u8(maps.height.data[i]));
+                        rgba.push(f32_to_u8(1.0 - maps.roughness.data[i]));
+                    }
+                    png::encode_rgba8(w, h, &rgba)
+                });
+                let t_nrm_gl = s.spawn(|| {
+                    if !want_godot_gl_nrm {
+                        return Vec::new();
+                    }
+                    let flip = maps.normal_format == NormalFormat::DirectX;
+                    let mut rgb = Vec::with_capacity(n * 3);
+                    for p in &maps.normal.data {
+                        let g = if flip { 1.0 - p[1] } else { p[1] };
+                        rgb.push(f32_to_u8(p[0]));
+                        rgb.push(f32_to_u8(g));
+                        rgb.push(f32_to_u8(p[2]));
                     }
                     png::encode_rgb8(w, h, &rgb)
                 });
@@ -130,6 +204,8 @@ pub fn export_pbr_maps(
                     t_hgt.join().unwrap(),
                     t_ao.join().unwrap(),
                     t_orm.join().unwrap(),
+                    t_mask.join().unwrap(),
+                    t_nrm_gl.join().unwrap(),
                     t_emi.join().unwrap(),
                     t_cc.join().unwrap(),
                 )
@@ -148,8 +224,14 @@ pub fn export_pbr_maps(
         write_file("metallic.png", &met_b)?;
         write_file("height.png", &hgt_b)?;
         write_file("ao.png", &ao_b)?;
-        if opts.orm {
+        if want_orm {
             write_file("orm.png", &orm_b)?;
+        }
+        if want_unity_mask {
+            write_file("maskmap.png", &mask_b)?;
+        }
+        if want_godot_gl_nrm {
+            write_file("normal_gl.png", &nrm_gl_b)?;
         }
         if let Some(ref em_bytes) = emi_b {
             write_file("emissive.png", em_bytes)?;
@@ -219,12 +301,21 @@ pub fn export_pbr_maps(
         files.push(p);
     }
 
+    if opts.html {
+        let html_str = html::encode_html_viewer(maps, opts.glb_max_res.min(512));
+        let p = out_dir.join(format!("{prefix}_viewer.html"));
+        fs::write(&p, html_str.as_bytes())
+            .map_err(|e| format!("write {} failed: {e}", p.display()))?;
+        files.push(p);
+    }
+
     // Write manifest.json
     let manifest = JsonValue::obj(vec![
         ("material", JsonValue::s(maps.name.clone())),
         ("width", JsonValue::u(w as usize)),
         ("height", JsonValue::u(h as usize)),
         ("normal_format", JsonValue::s(maps.normal_format.as_str())),
+        ("pack_target", JsonValue::s(opts.pack.as_str())),
         ("has_emissive", JsonValue::b(maps.emissive.is_some())),
         ("has_clearcoat", JsonValue::b(maps.clearcoat.is_some())),
         ("backend", JsonValue::s(maps.backend.clone())),

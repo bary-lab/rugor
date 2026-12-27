@@ -1204,6 +1204,486 @@ pub fn seam_fix(src: &NodeBuf, width_frac: f32) -> NodeBuf {
     }
 }
 
+// ---------- Periodic Torus Flood Fill Suite (Union-Find Wrapping All 4 Edges) ----------
+
+#[derive(Debug, Clone)]
+pub struct FloodFillField {
+    pub width: u32,
+    pub height: u32,
+    /// Per-pixel island index (`u32::MAX` for background pixels below threshold).
+    pub labels: Vec<u32>,
+    /// Per-island circular centroid (u_bar, v_bar) in [0, 1)^2 and wrap-invariant hash seed.
+    pub islands: Vec<IslandMeta>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct IslandMeta {
+    pub u_bar: f32,
+    pub v_bar: f32,
+    pub du_min: f32,
+    pub du_max: f32,
+    pub dv_min: f32,
+    pub dv_max: f32,
+    pub max_r: f32,
+    pub inv_hash: u32,
+}
+
+#[inline]
+fn uf_find(parent: &mut [u32], mut x: u32) -> u32 {
+    while parent[x as usize] != x {
+        let p = parent[x as usize];
+        parent[x as usize] = parent[p as usize];
+        x = p;
+    }
+    x
+}
+
+#[inline]
+fn uf_union(parent: &mut [u32], a: u32, b: u32) {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if ra != rb {
+        if ra < rb {
+            parent[rb as usize] = ra;
+        } else {
+            parent[ra as usize] = rb;
+        }
+    }
+}
+
+/// Compute exact 4-way (or 8-way) torus-wrapping connected-component islands on [0, 1)^2.
+/// Islands crossing x=0/x=W-1 or y=0/y=H-1 are stitched into a single component with unwrapped
+/// circular-mean centroids so random IDs, tilted gradients, and bounding boxes have ZERO seams!
+pub fn build_flood_fill_field(src: &ScalarBuf, threshold: f32, connect_8: bool) -> FloodFillField {
+    let w = src.width as usize;
+    let h = src.height as usize;
+    let n = w * h;
+    let thr = threshold.clamp(0.001, 0.999);
+
+    let mut fg = vec![false; n];
+    let mut parent = vec![0u32; n];
+    for i in 0..n {
+        if src.data[i] >= thr {
+            fg[i] = true;
+            parent[i] = i as u32;
+        } else {
+            parent[i] = u32::MAX;
+        }
+    }
+
+    // Pass 1: Interior union scan
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let idx = row + x;
+            if !fg[idx] {
+                continue;
+            }
+            if x > 0 && fg[idx - 1] {
+                uf_union(&mut parent, idx as u32, (idx - 1) as u32);
+            }
+            if y > 0 && fg[idx - w] {
+                uf_union(&mut parent, idx as u32, (idx - w) as u32);
+            }
+            if connect_8 && y > 0 {
+                if x > 0 && fg[idx - w - 1] {
+                    uf_union(&mut parent, idx as u32, (idx - w - 1) as u32);
+                }
+                if x + 1 < w && fg[idx - w + 1] {
+                    uf_union(&mut parent, idx as u32, (idx - w + 1) as u32);
+                }
+            }
+        }
+    }
+
+    // Pass 2: Periodic torus wrap stitching across Left<->Right and Top<->Bottom edges
+    if w > 1 {
+        for y in 0..h {
+            let l = y * w;
+            let r = y * w + (w - 1);
+            if fg[l] && fg[r] {
+                uf_union(&mut parent, l as u32, r as u32);
+            }
+            if connect_8 && h > 1 {
+                let y_up = (y + h - 1) % h;
+                let y_dn = (y + 1) % h;
+                if fg[l] && fg[y_up * w + (w - 1)] {
+                    uf_union(&mut parent, l as u32, (y_up * w + (w - 1)) as u32);
+                }
+                if fg[l] && fg[y_dn * w + (w - 1)] {
+                    uf_union(&mut parent, l as u32, (y_dn * w + (w - 1)) as u32);
+                }
+            }
+        }
+    }
+    if h > 1 {
+        let bot_row = (h - 1) * w;
+        for x in 0..w {
+            let t = x;
+            let b = bot_row + x;
+            if fg[t] && fg[b] {
+                uf_union(&mut parent, t as u32, b as u32);
+            }
+            if connect_8 && w > 1 {
+                let xl = (x + w - 1) % w;
+                let xr = (x + 1) % w;
+                if fg[t] && fg[bot_row + xl] {
+                    uf_union(&mut parent, t as u32, (bot_row + xl) as u32);
+                }
+                if fg[t] && fg[bot_row + xr] {
+                    uf_union(&mut parent, t as u32, (bot_row + xr) as u32);
+                }
+            }
+        }
+    }
+
+    // Pass 3: Compact root IDs to dense island indices 0..num_islands and compute circular centroids
+    let mut root_to_id: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut labels = vec![u32::MAX; n];
+    let mut cos_u: Vec<f64> = Vec::new();
+    let mut sin_u: Vec<f64> = Vec::new();
+    let mut cos_v: Vec<f64> = Vec::new();
+    let mut sin_v: Vec<f64> = Vec::new();
+
+    // Precompute trig tables per column/row for blazing speed even at 4K!
+    let inv_w = 1.0 / w.max(1) as f64;
+    let inv_h = 1.0 / h.max(1) as f64;
+    let tau64 = std::f64::consts::TAU;
+    let cu_tab: Vec<f64> = (0..w).map(|x| (((x as f64 + 0.5) * inv_w) * tau64).cos()).collect();
+    let su_tab: Vec<f64> = (0..w).map(|x| (((x as f64 + 0.5) * inv_w) * tau64).sin()).collect();
+    let cv_tab: Vec<f64> = (0..h).map(|y| (((y as f64 + 0.5) * inv_h) * tau64).cos()).collect();
+    let sv_tab: Vec<f64> = (0..h).map(|y| (((y as f64 + 0.5) * inv_h) * tau64).sin()).collect();
+
+    for y in 0..h {
+        let cv = cv_tab[y];
+        let sv = sv_tab[y];
+        let row = y * w;
+        for x in 0..w {
+            let idx = row + x;
+            if !fg[idx] {
+                continue;
+            }
+            let root = uf_find(&mut parent, idx as u32);
+            let id = *root_to_id.entry(root).or_insert_with(|| {
+                let next = cos_u.len() as u32;
+                cos_u.push(0.0);
+                sin_u.push(0.0);
+                cos_v.push(0.0);
+                sin_v.push(0.0);
+                next
+            });
+            labels[idx] = id;
+            let iu = id as usize;
+            cos_u[iu] += cu_tab[x];
+            sin_u[iu] += su_tab[x];
+            cos_v[iu] += cv;
+            sin_v[iu] += sv;
+        }
+    }
+
+    let num_islands = cos_u.len();
+    let mut islands = Vec::with_capacity(num_islands);
+    for k in 0..num_islands {
+        let u_bar = (sin_u[k].atan2(cos_u[k]) / tau64).rem_euclid(1.0) as f32;
+        let v_bar = (sin_v[k].atan2(cos_v[k]) / tau64).rem_euclid(1.0) as f32;
+        // Resolution- and wrap-invariant deterministic hash from quantized circular centroid
+        let qx = (u_bar * 4096.0).round() as i32;
+        let qy = (v_bar * 4096.0).round() as i32;
+        let inv_hash = crate::cpu::noise::hash2(qx, qy, 0x9e37_79b9);
+        islands.push(IslandMeta {
+            u_bar,
+            v_bar,
+            du_min: f32::INFINITY,
+            du_max: f32::NEG_INFINITY,
+            dv_min: f32::INFINITY,
+            dv_max: f32::NEG_INFINITY,
+            max_r: 1e-5,
+            inv_hash,
+        });
+    }
+
+    // Pass 4: Compute exact toroidal bounding boxes and max radius per island
+    let inv_wf = 1.0 / w.max(1) as f32;
+    let inv_hf = 1.0 / h.max(1) as f32;
+    for y in 0..h {
+        let v = (y as f32 + 0.5) * inv_hf;
+        let row = y * w;
+        for x in 0..w {
+            let id = labels[row + x];
+            if id == u32::MAX {
+                continue;
+            }
+            let u = (x as f32 + 0.5) * inv_wf;
+            let meta = &mut islands[id as usize];
+            let du = (u - meta.u_bar + 0.5).rem_euclid(1.0) - 0.5;
+            let dv = (v - meta.v_bar + 0.5).rem_euclid(1.0) - 0.5;
+            if du < meta.du_min { meta.du_min = du; }
+            if du > meta.du_max { meta.du_max = du; }
+            if dv < meta.dv_min { meta.dv_min = dv; }
+            if dv > meta.dv_max { meta.dv_max = dv; }
+            let r = (du * du + dv * dv).sqrt();
+            if r > meta.max_r {
+                meta.max_r = r;
+            }
+        }
+    }
+
+    FloodFillField {
+        width: src.width,
+        height: src.height,
+        labels,
+        islands,
+    }
+}
+
+/// `flood_fill_random`: assigns a unique deterministic grayscale value in `[min_v, max_v]` per wrapped island.
+pub fn flood_fill_random_from_field(
+    field: &FloodFillField,
+    min_v: f32,
+    max_v: f32,
+    seed: u32,
+) -> ScalarBuf {
+    let lo = min_v.clamp(0.0, 1.0);
+    let hi = max_v.clamp(0.0, 1.0);
+    let vals: Vec<f32> = field
+        .islands
+        .iter()
+        .map(|isl| {
+            let h = crate::cpu::noise::hash_u32(isl.inv_hash ^ seed.wrapping_mul(0x85eb_ca6b));
+            lo + (hi - lo) * crate::cpu::noise::hash_f32(h)
+        })
+        .collect();
+    let data = field
+        .labels
+        .iter()
+        .map(|&id| if id == u32::MAX { 0.0 } else { vals[id as usize] })
+        .collect();
+    ScalarBuf {
+        width: field.width,
+        height: field.height,
+        data,
+    }
+}
+
+pub fn flood_fill_random(
+    src: &ScalarBuf,
+    threshold: f32,
+    min_v: f32,
+    max_v: f32,
+    seed: u32,
+) -> ScalarBuf {
+    let field = build_flood_fill_field(src, threshold, false);
+    flood_fill_random_from_field(&field, min_v, max_v, seed)
+}
+
+/// `flood_fill_gradient`: assigns a random-angle linear slope gradient normalized across each wrapped island.
+pub fn flood_fill_gradient_from_field(
+    field: &FloodFillField,
+    angle_deg: f32,
+    angle_var: f32,
+    min_v: f32,
+    max_v: f32,
+    seed: u32,
+) -> ScalarBuf {
+    let w = field.width as usize;
+    let h = field.height as usize;
+    let inv_w = 1.0 / w.max(1) as f32;
+    let inv_h = 1.0 / h.max(1) as f32;
+    let base_rad = angle_deg.to_radians();
+    let avar = angle_var.clamp(0.0, 1.0);
+    let lo = min_v.clamp(0.0, 1.0);
+    let hi = max_v.clamp(0.0, 1.0);
+
+    let dirs: Vec<(f32, f32)> = field
+        .islands
+        .iter()
+        .map(|isl| {
+            let h0 = crate::cpu::noise::hash_u32(isl.inv_hash ^ seed.wrapping_mul(0xc2b2_ae35));
+            let ang = base_rad + (crate::cpu::noise::hash_f32(h0) - 0.5) * TAU * avar;
+            (ang.cos(), ang.sin())
+        })
+        .collect();
+
+    let n_isl = field.islands.len();
+    let mut p_min = vec![f32::INFINITY; n_isl];
+    let mut p_max = vec![f32::NEG_INFINITY; n_isl];
+
+    for y in 0..h {
+        let v = (y as f32 + 0.5) * inv_h;
+        let row = y * w;
+        for x in 0..w {
+            let id = field.labels[row + x];
+            if id == u32::MAX {
+                continue;
+            }
+            let iu = id as usize;
+            let u = (x as f32 + 0.5) * inv_w;
+            let meta = field.islands[iu];
+            let du = (u - meta.u_bar + 0.5).rem_euclid(1.0) - 0.5;
+            let dv = (v - meta.v_bar + 0.5).rem_euclid(1.0) - 0.5;
+            let (dx, dy) = dirs[iu];
+            let proj = du * dx + dv * dy;
+            if proj < p_min[iu] { p_min[iu] = proj; }
+            if proj > p_max[iu] { p_max[iu] = proj; }
+        }
+    }
+
+    let mut data = vec![0.0f32; w * h];
+    for y in 0..h {
+        let v = (y as f32 + 0.5) * inv_h;
+        let row = y * w;
+        for x in 0..w {
+            let id = field.labels[row + x];
+            if id == u32::MAX {
+                continue;
+            }
+            let iu = id as usize;
+            let u = (x as f32 + 0.5) * inv_w;
+            let meta = field.islands[iu];
+            let du = (u - meta.u_bar + 0.5).rem_euclid(1.0) - 0.5;
+            let dv = (v - meta.v_bar + 0.5).rem_euclid(1.0) - 0.5;
+            let (dx, dy) = dirs[iu];
+            let proj = du * dx + dv * dy;
+            let span = (p_max[iu] - p_min[iu]).max(1e-6);
+            let t = ((proj - p_min[iu]) / span).clamp(0.0, 1.0);
+            data[row + x] = (lo + (hi - lo) * t).clamp(0.0, 1.0);
+        }
+    }
+
+    ScalarBuf {
+        width: field.width,
+        height: field.height,
+        data,
+    }
+}
+
+pub fn flood_fill_gradient(
+    src: &ScalarBuf,
+    threshold: f32,
+    angle_deg: f32,
+    angle_var: f32,
+    min_v: f32,
+    max_v: f32,
+    seed: u32,
+) -> ScalarBuf {
+    let field = build_flood_fill_field(src, threshold, false);
+    flood_fill_gradient_from_field(&field, angle_deg, angle_var, min_v, max_v, seed)
+}
+
+/// `flood_fill_bbox`: per-island normalized radial center-distance or bounding-box coordinate (`radial|box|u|v`).
+pub fn flood_fill_bbox_from_field(
+    field: &FloodFillField,
+    mode: &str,
+    invert_val: bool,
+) -> ScalarBuf {
+    let w = field.width as usize;
+    let h = field.height as usize;
+    let inv_w = 1.0 / w.max(1) as f32;
+    let inv_h = 1.0 / h.max(1) as f32;
+    let m: u8 = match mode.to_ascii_lowercase().as_str() {
+        "box" | "rect" | "edge" => 1,
+        "u" | "x" => 2,
+        "v" | "y" => 3,
+        _ => 0, // radial center-distance (1.0 at center, 0.0 at perimeter)
+    };
+
+    let mut data = vec![0.0f32; w * h];
+    for y in 0..h {
+        let v = (y as f32 + 0.5) * inv_h;
+        let row = y * w;
+        for x in 0..w {
+            let id = field.labels[row + x];
+            if id == u32::MAX {
+                continue;
+            }
+            let u = (x as f32 + 0.5) * inv_w;
+            let meta = field.islands[id as usize];
+            let du = (u - meta.u_bar + 0.5).rem_euclid(1.0) - 0.5;
+            let dv = (v - meta.v_bar + 0.5).rem_euclid(1.0) - 0.5;
+            let nx = ((du - meta.du_min) / (meta.du_max - meta.du_min).max(1e-6)).clamp(0.0, 1.0);
+            let ny = ((dv - meta.dv_min) / (meta.dv_max - meta.dv_min).max(1e-6)).clamp(0.0, 1.0);
+            let mut out = match m {
+                1 => (nx.min(1.0 - nx).min(ny).min(1.0 - ny) * 2.0).clamp(0.0, 1.0),
+                2 => nx,
+                3 => ny,
+                _ => (1.0 - (du * du + dv * dv).sqrt() / meta.max_r.max(1e-6)).clamp(0.0, 1.0),
+            };
+            if invert_val {
+                out = 1.0 - out;
+            }
+            data[row + x] = out;
+        }
+    }
+    ScalarBuf {
+        width: field.width,
+        height: field.height,
+        data,
+    }
+}
+
+pub fn flood_fill_bbox(src: &ScalarBuf, threshold: f32, mode: &str, invert_val: bool) -> ScalarBuf {
+    let field = build_flood_fill_field(src, threshold, false);
+    flood_fill_bbox_from_field(&field, mode, invert_val)
+}
+
+/// Load an external PNG image/heightmap and bilinearly resample it to `(width, height)`.
+/// `mode`: `"rgb"`/`"color"` returns `NodeBuf::Color`; `"luma"` (default) returns `NodeBuf::Scalar`.
+/// `linear`: if true, skips sRGB->linear decoding (for heightmaps/masks).
+pub fn load_image_input(
+    path: &str,
+    mode: &str,
+    linear: bool,
+    width: u32,
+    height: u32,
+) -> Result<NodeBuf, String> {
+    let raw_bytes =
+        std::fs::read(path).map_err(|e| format!("image_input failed to read '{path}': {e}"))?;
+    let dec = crate::export::png::decode_png(&raw_bytes)
+        .map_err(|e| format!("image_input failed to decode PNG '{path}': {e}"))?;
+
+    let is_rgb = matches!(mode.to_ascii_lowercase().as_str(), "rgb" | "color" | "rgba");
+    let src_col = ColorBuf {
+        width: dec.width,
+        height: dec.height,
+        data: dec
+            .rgba
+            .into_iter()
+            .map(|p| {
+                if linear {
+                    p
+                } else {
+                    [
+                        crate::image::srgb_to_linear(p[0]),
+                        crate::image::srgb_to_linear(p[1]),
+                        crate::image::srgb_to_linear(p[2]),
+                        p[3],
+                    ]
+                }
+            })
+            .collect(),
+    };
+
+    let inv_w = 1.0 / width.max(1) as f32;
+    let inv_h = 1.0 / height.max(1) as f32;
+
+    if is_rgb {
+        let out = parallel_rows_color(width, height, |x, y| {
+            let u = (x as f32 + 0.5) * inv_w;
+            let v = (y as f32 + 0.5) * inv_h;
+            src_col.sample_bilinear(u, v)
+        });
+        Ok(NodeBuf::Color(out))
+    } else {
+        let src_s = src_col.to_scalar_luma();
+        let out = parallel_rows_scalar(width, height, |x, y| {
+            let u = (x as f32 + 0.5) * inv_w;
+            let v = (y as f32 + 0.5) * inv_h;
+            src_s.sample_bilinear(u, v)
+        });
+        Ok(NodeBuf::Scalar(out))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1349,5 +1829,68 @@ mod tests {
         let nz = fixed_nrm.data[0][2] * 2.0 - 1.0;
         assert!(((nx * nx + ny * ny + nz * nz).sqrt() - 1.0).abs() < 1e-4);
         assert!(nz > 0.18, "normalized positive Z expected > 0.18, got {nz}");
+    }
+
+    #[test]
+    fn test_torus_flood_fill_wraps_all_4_corners_into_single_seamless_island() {
+        // Place ONE island split across all 4 corners (top-left, top-right, bottom-left, bottom-right)
+        // plus ONE interior island in the center -> must detect EXACTLY 2 periodic islands!
+        let (w, h) = (32u32, 32u32);
+        let mut mask = ScalarBuf::new(w, h, 0.0);
+        for y in 0..h {
+            for x in 0..w {
+                let corner = (x < 5 || x >= w - 5) && (y < 5 || y >= h - 5);
+                let center = (12..20).contains(&x) && (12..20).contains(&y);
+                if corner || center {
+                    mask.data[(y * w + x) as usize] = 1.0;
+                }
+            }
+        }
+        let field = build_flood_fill_field(&mask, 0.5, false);
+        assert_eq!(field.islands.len(), 2, "4 wrapped corners must merge into 1 torus island + 1 center = 2");
+
+        // All 4 corner pixels must receive the exact same random grayscale ID!
+        let rand = flood_fill_random_from_field(&field, 0.2, 0.9, 42);
+        let tl = rand.get_wrap(0, 0);
+        let tr = rand.get_wrap(w as i32 - 1, 0);
+        let bl = rand.get_wrap(0, h as i32 - 1);
+        let br = rand.get_wrap(w as i32 - 1, h as i32 - 1);
+        assert!((0.2..=0.9).contains(&tl));
+        assert_eq!(tl, tr);
+        assert_eq!(tl, bl);
+        assert_eq!(tl, br);
+        assert_eq!(rand.get_wrap(8, 8), 0.0); // background stays 0
+
+        // Gradient across the wrapped corner island must vary smoothly without jump across x=0/x=W-1!
+        let grad = flood_fill_gradient_from_field(&field, 0.0, 1.0, 0.1, 0.9, 7);
+        let seam_diff = (grad.get_wrap(0, 0) - grad.get_wrap(w as i32 - 1, 0)).abs();
+        assert!(seam_diff < 0.18, "wrapped island gradient jumped across x seam: {seam_diff}");
+        assert!(grad.data.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+
+        // Radial bbox on center island must peak near center (16, 16) and drop at perimeter (12, 12)
+        let bbox = flood_fill_bbox_from_field(&field, "radial", false);
+        assert!(bbox.get_wrap(16, 16) > 0.8);
+        assert!(bbox.get_wrap(12, 12) < 0.3);
+        let box_m = flood_fill_bbox_from_field(&field, "box", false);
+        assert!(box_m.get_wrap(16, 16) > 0.8);
+    }
+
+    #[test]
+    fn test_image_input_loads_and_resamples_png() {
+        let tmp = std::env::temp_dir().join("rugor_unit_img_in.png");
+        let pixels = vec![200u8, 100, 50, 200, 100, 50, 200, 100, 50, 200, 100, 50];
+        let png = crate::export::png::encode_rgb8(2, 2, &pixels);
+        std::fs::write(&tmp, png).unwrap();
+        let path_str = tmp.to_string_lossy().to_string();
+
+        let col = load_image_input(&path_str, "rgb", false, 16, 8).unwrap().as_color();
+        assert_eq!((col.width, col.height), (16, 8));
+        assert!(col.data[0][0] > col.data[0][1] && col.data[0][1] > col.data[0][2]);
+
+        let lum = load_image_input(&path_str, "luma", true, 8, 8).unwrap().as_scalar();
+        assert_eq!((lum.width, lum.height), (8, 8));
+        assert!(lum.data[0] > 0.35 && lum.data[0] < 0.65);
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }
