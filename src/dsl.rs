@@ -8,11 +8,45 @@ use std::fmt::Write as _;
 #[derive(Debug, Clone)]
 pub struct MaterialGraph {
     pub name: String,
-    pub res: u32,
+    pub width: u32,
+    pub height: u32,
     pub normal_format: NormalFormat,
     pub seed: u32,
     pub nodes: Vec<NodeDef>,
     pub output: PbrOutputRefs,
+}
+
+impl MaterialGraph {
+    pub fn resolution(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+}
+
+/// Parse either a square resolution `"1024"` or a non-square trim-sheet resolution `"2048x1024"`.
+pub fn parse_res_spec(raw: &str) -> Result<(u32, u32), String> {
+    let s = raw.trim();
+    if let Some((w_s, h_s)) = s.split_once('x').or_else(|| s.split_once('X')) {
+        let w: u32 = w_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid width in resolution '{raw}'"))?;
+        let h: u32 = h_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid height in resolution '{raw}'"))?;
+        if !(64..=8192).contains(&w) || !(64..=8192).contains(&h) {
+            return Err("resolution width and height must be between 64 and 8192".to_string());
+        }
+        Ok((w, h))
+    } else {
+        let r: u32 = s
+            .parse()
+            .map_err(|_| format!("invalid resolution '{raw}'"))?;
+        if !(64..=8192).contains(&r) {
+            return Err("res must be between 64 and 8192".to_string());
+        }
+        Ok((r, r))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +73,8 @@ pub struct PbrOutputRefs {
     pub metallic: String,
     pub height: String,
     pub ao: String,
+    pub emissive: Option<String>,
+    pub clearcoat: Option<String>,
 }
 
 impl NodeDef {
@@ -154,6 +190,16 @@ impl MaterialGraph {
                 return Err(format!("output.{ch} references unknown node '{r}'"));
             }
         }
+        if let Some(ref em) = self.output.emissive
+            && !id_to_idx.contains_key(em.as_str())
+        {
+            return Err(format!("output.emissive references unknown node '{em}'"));
+        }
+        if let Some(ref cc) = self.output.clearcoat
+            && !id_to_idx.contains_key(cc.as_str())
+        {
+            return Err(format!("output.clearcoat references unknown node '{cc}'"));
+        }
 
         // DFS topological sort with cycle detection
         let n = self.nodes.len();
@@ -213,7 +259,11 @@ impl MaterialGraph {
     pub fn to_dsl(&self) -> String {
         let mut out = String::with_capacity(1024);
         let _ = writeln!(out, "material \"{}\" {{", self.name);
-        let _ = writeln!(out, "  res: {}", self.res);
+        if self.width == self.height {
+            let _ = writeln!(out, "  res: {}", self.width);
+        } else {
+            let _ = writeln!(out, "  res: {}x{}", self.width, self.height);
+        }
         let _ = writeln!(out, "  normal_format: {}", self.normal_format.as_str());
         let _ = writeln!(out, "  seed: {}", self.seed);
         out.push('\n');
@@ -240,12 +290,18 @@ impl MaterialGraph {
         let _ = writeln!(out, "    metallic: {}", self.output.metallic);
         let _ = writeln!(out, "    height: {}", self.output.height);
         let _ = writeln!(out, "    ao: {}", self.output.ao);
+        if let Some(ref em) = self.output.emissive {
+            let _ = writeln!(out, "    emissive: {em}");
+        }
+        if let Some(ref cc) = self.output.clearcoat {
+            let _ = writeln!(out, "    clearcoat: {cc}");
+        }
         out.push_str("  }\n");
         out.push_str("}\n");
         out
     }
 
-    /// Apply a semantic key=value patch like `bricks.damage=0.35`, `res=2048`, `seed=99`,
+    /// Apply a semantic key=value patch like `bricks.damage=0.35`, `res=2048x1024`, `seed=99`,
     /// or `brick_col.stops=[0.0:#554433,1.0:#aa5533]`.
     pub fn apply_patch(&mut self, key: &str, raw_val: &str) -> Result<String, String> {
         let k = key.trim();
@@ -257,14 +313,30 @@ impl MaterialGraph {
                 return Ok(format!("set material.name = \"{clean}\""));
             }
             "res" => {
-                let r: u32 = v
-                    .parse()
-                    .map_err(|_| format!("invalid resolution '{v}'"))?;
-                if !(64..=8192).contains(&r) {
-                    return Err("res must be between 64 and 8192".to_string());
+                let (w, h) = parse_res_spec(v)?;
+                self.width = w;
+                self.height = h;
+                return Ok(if w == h {
+                    format!("set material.res = {w}")
+                } else {
+                    format!("set material.res = {w}x{h}")
+                });
+            }
+            "width" => {
+                let w: u32 = v.parse().map_err(|_| format!("invalid width '{v}'"))?;
+                if !(64..=8192).contains(&w) {
+                    return Err("width must be between 64 and 8192".to_string());
                 }
-                self.res = r;
-                return Ok(format!("set material.res = {r}"));
+                self.width = w;
+                return Ok(format!("set material.width = {w}"));
+            }
+            "height" => {
+                let h: u32 = v.parse().map_err(|_| format!("invalid height '{v}'"))?;
+                if !(64..=8192).contains(&h) {
+                    return Err("height must be between 64 and 8192".to_string());
+                }
+                self.height = h;
+                return Ok(format!("set material.height = {h}"));
             }
             "seed" => {
                 let s: u32 = v.parse().map_err(|_| format!("invalid seed '{v}'"))?;
@@ -288,6 +360,20 @@ impl MaterialGraph {
                 "metallic" => self.output.metallic = v.to_string(),
                 "height" => self.output.height = v.to_string(),
                 "ao" => self.output.ao = v.to_string(),
+                "emissive" | "emission" => {
+                    self.output.emissive = if v.eq_ignore_ascii_case("none") {
+                        None
+                    } else {
+                        Some(v.to_string())
+                    };
+                }
+                "clearcoat" | "coat" => {
+                    self.output.clearcoat = if v.eq_ignore_ascii_case("none") {
+                        None
+                    } else {
+                        Some(v.to_string())
+                    };
+                }
                 _ => return Err(format!("unknown output channel '{ch}'")),
             }
             self.topo_order()?;
@@ -305,11 +391,11 @@ impl MaterialGraph {
         }
 
         Err(format!(
-            "patch key '{k}' must be top-level (res/seed/normal_format), output.<ch>, or <node>.<param>"
+            "patch key '{k}' must be top-level (res/width/height/seed/normal_format), output.<ch>, or <node>.<param>"
         ))
     }
 
-    /// Return names of nodes actually reachable from the 6 PBR outputs.
+    /// Return names of nodes actually reachable from the active PBR outputs.
     pub fn live_nodes(&self) -> HashSet<String> {
         let mut live = HashSet::new();
         let mut stack = vec![
@@ -320,6 +406,12 @@ impl MaterialGraph {
             self.output.height.clone(),
             self.output.ao.clone(),
         ];
+        if let Some(ref em) = self.output.emissive {
+            stack.push(em.clone());
+        }
+        if let Some(ref cc) = self.output.clearcoat {
+            stack.push(cc.clone());
+        }
         while let Some(id) = stack.pop() {
             if live.insert(id.clone())
                 && let Some(node) = self.node(&id)
@@ -357,8 +449,10 @@ pub fn is_known_op(op: &str) -> bool {
             | "aniso_scratch"
             | "gradient"
             | "shape"
+            | "splatter"
             | "dir_warp"
             | "slope_blur"
+            | "edge_detect"
             | "histogram_scan"
             | "histogram_range"
             | "levels"
@@ -393,8 +487,10 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("aniso_scratch", "generator", "mode(linear|concentric|crosshatch), scale, angle, density, length, depth, roughness_var, seed"),
         ("gradient", "generator", "mode(linear|radial|axial|saw|checker), scale, angle"),
         ("shape", "generator", "kind(circle|square|polygon|star|capsule|paraboloid|thorn), sides, repeat_x, repeat_y, radius, roundness, falloff, rotation"),
+        ("splatter", "generator", "pattern(splat|chip|flake|circle|square|diamond), count, layers, scale, scale_var, rot_var, lum_var, jitter, density, softness, blend_mode(max|add|height), seed"),
         ("dir_warp", "filter", "src, warp_map, intensity, angle"),
         ("slope_blur", "filter", "src, slope, intensity, samples, mode(min|max|blur)"),
+        ("edge_detect", "filter", "src, width, strength, roundness, mode(sobel|laplacian|morph)"),
         ("histogram_scan", "filter", "src, position, contrast, invert"),
         ("histogram_range", "filter", "src, range, position"),
         ("levels", "filter", "src, in_low, in_high, gamma, out_low, out_high"),
@@ -634,15 +730,18 @@ impl DslParser {
         };
         self.expect(Tok::LBrace)?;
 
-        let mut res: u32 = 1024;
+        let mut width: u32 = 1024;
+        let mut height: u32 = 1024;
         let mut normal_format = NormalFormat::OpenGl;
         let mut seed: u32 = 42;
         let mut nodes: Vec<NodeDef> = Vec::new();
         let mut output: Option<PbrOutputRefs> = None;
+        let mut closed = false;
 
         while let Some(tok) = self.peek() {
             if tok == &Tok::RBrace {
                 self.next();
+                closed = true;
                 break;
             }
             let key = match self.next() {
@@ -658,8 +757,31 @@ impl DslParser {
                     self.next();
                     match key.as_str() {
                         "res" => match self.next() {
-                            Some(Tok::Num(n)) => res = n.round().clamp(64.0, 8192.0) as u32,
+                            Some(Tok::Num(n)) => {
+                                let w = n.round().clamp(64.0, 8192.0) as u32;
+                                // Support `res: 2048x1024` (tokenized as Num(2048), Ident("x1024"))
+                                if let Some(Tok::Ident(xh)) = self.peek()
+                                    && let Some(h_str) =
+                                        xh.strip_prefix('x').or_else(|| xh.strip_prefix('X'))
+                                    && let Ok(h_val) = h_str.parse::<u32>()
+                                {
+                                    self.next();
+                                    width = w;
+                                    height = h_val.clamp(64, 8192);
+                                } else {
+                                    width = w;
+                                    height = w;
+                                }
+                            }
                             other => return Err(format!("expected res number, found {:?}", other)),
+                        },
+                        "width" => match self.next() {
+                            Some(Tok::Num(n)) => width = n.round().clamp(64.0, 8192.0) as u32,
+                            other => return Err(format!("expected width number, found {:?}", other)),
+                        },
+                        "height" => match self.next() {
+                            Some(Tok::Num(n)) => height = n.round().clamp(64.0, 8192.0) as u32,
+                            other => return Err(format!("expected height number, found {:?}", other)),
                         },
                         "seed" => match self.next() {
                             Some(Tok::Num(n)) => seed = n.max(0.0).round() as u32,
@@ -697,11 +819,15 @@ impl DslParser {
                 }
             }
         }
+        if !closed {
+            return Err("unterminated material block (missing '}')".to_string());
+        }
 
         let output = output.ok_or("missing `output { ... }` block in material")?;
         let graph = MaterialGraph {
             name,
-            res,
+            width,
+            height,
             normal_format,
             seed,
             nodes,
@@ -719,10 +845,14 @@ impl DslParser {
         let mut metallic = None;
         let mut height = None;
         let mut ao = None;
+        let mut emissive = None;
+        let mut clearcoat = None;
+        let mut closed = false;
 
         while let Some(tok) = self.peek() {
             if tok == &Tok::RBrace {
                 self.next();
+                closed = true;
                 break;
             }
             let ch = match self.next() {
@@ -744,8 +874,13 @@ impl DslParser {
                 "metallic" => metallic = Some(node_ref),
                 "height" | "displacement" => height = Some(node_ref),
                 "ao" | "occlusion" => ao = Some(node_ref),
+                "emissive" | "emission" => emissive = Some(node_ref),
+                "clearcoat" | "coat" => clearcoat = Some(node_ref),
                 other => return Err(format!("unknown output channel '{other}'")),
             }
+        }
+        if !closed {
+            return Err("unterminated output block (missing '}')".to_string());
         }
 
         Ok(PbrOutputRefs {
@@ -755,6 +890,8 @@ impl DslParser {
             metallic: metallic.ok_or("output missing 'metallic'")?,
             height: height.ok_or("output missing 'height'")?,
             ao: ao.ok_or("output missing 'ao'")?,
+            emissive,
+            clearcoat,
         })
     }
 
@@ -854,4 +991,173 @@ pub fn parse_standalone_arg_val(raw: &str) -> Result<ArgVal, String> {
     let toks = tokenize(raw)?;
     let mut p = DslParser { toks, pos: 0 };
     p.parse_arg_val()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINIMAL_VALID: &str = r#"material "unit_mat" {
+  res: 256
+  normal_format: opengl
+  seed: 7
+  h = fbm(mode=simplex, scale=4, octaves=3)
+  n = height_to_normal(src=h, strength=2.0)
+  ao = height_to_ao(src=h, radius=0.02, directions=6, steps=4)
+  alb = color(#808080)
+  r = constant(0.5)
+  m = constant(0.0)
+  output {
+    albedo: alb
+    normal: n
+    roughness: r
+    metallic: m
+    height: h
+    ao: ao
+  }
+}"#;
+
+    #[test]
+    fn test_dsl_parse_and_shorthand_roundtrip() {
+        let g = parse_rgm(MINIMAL_VALID).unwrap();
+        assert_eq!(g.name, "unit_mat");
+        assert_eq!(g.width, 256);
+        assert_eq!(g.height, 256);
+        assert_eq!(g.seed, 7);
+        assert!(g.output.emissive.is_none());
+        assert!(g.output.clearcoat.is_none());
+        let dsl = g.to_dsl();
+        assert!(dsl.contains("  res: 256\n"));
+        let g2 = parse_rgm(&dsl).unwrap();
+        assert_eq!(g.nodes.len(), g2.nodes.len());
+    }
+
+    #[test]
+    fn test_dsl_non_square_res_and_width_height_headers() {
+        let trim_dsl = MINIMAL_VALID.replace("res: 256", "res: 2048x1024");
+        let g = parse_rgm(&trim_dsl).unwrap();
+        assert_eq!(g.resolution(), (2048, 1024));
+        let serialized = g.to_dsl();
+        assert!(serialized.contains("  res: 2048x1024\n"));
+        let g2 = parse_rgm(&serialized).unwrap();
+        assert_eq!(g2.resolution(), (2048, 1024));
+
+        let wh_dsl = MINIMAL_VALID.replace("res: 256", "width: 512\n  height: 256");
+        let g3 = parse_rgm(&wh_dsl).unwrap();
+        assert_eq!(g3.resolution(), (512, 256));
+    }
+
+    #[test]
+    fn test_dsl_extended_emissive_clearcoat_and_live_nodes() {
+        let ext_dsl = r#"material "ext_mat" {
+  res: 128
+  h = fbm(scale=4, octaves=2)
+  n = height_to_normal(src=h)
+  ao = height_to_ao(src=h)
+  alb = color(#667788)
+  r = constant(0.4)
+  m = constant(0.0)
+  em = color(#00ccff)
+  cc = constant(0.9)
+  dead = perlin(scale=2)
+  output {
+    albedo: alb
+    normal: n
+    roughness: r
+    metallic: m
+    height: h
+    ao: ao
+    emissive: em
+    clearcoat: cc
+  }
+}"#;
+        let g = parse_rgm(ext_dsl).unwrap();
+        assert_eq!(g.output.emissive.as_deref(), Some("em"));
+        assert_eq!(g.output.clearcoat.as_deref(), Some("cc"));
+        let live = g.live_nodes();
+        assert!(live.contains("em"));
+        assert!(live.contains("cc"));
+        assert!(!live.contains("dead"));
+        let rt = parse_rgm(&g.to_dsl()).unwrap();
+        assert_eq!(rt.output.emissive.as_deref(), Some("em"));
+        assert_eq!(rt.output.clearcoat.as_deref(), Some("cc"));
+    }
+
+    #[test]
+    fn test_dsl_rejects_cycles_and_self_loops() {
+        let cyclic = r#"material "cyc" {
+  a = blend(a=b, b=c, mode=mix)
+  b = invert(src=a)
+  c = constant(0.5)
+  n = height_to_normal(src=c)
+  alb = color(#808080)
+  output { albedo: alb normal: n roughness: c metallic: c height: a ao: c }
+}"#;
+        let err = parse_rgm(cyclic).unwrap_err();
+        assert!(err.contains("cycle"), "expected cycle error, got: {err}");
+
+        let self_loop = r#"material "self" {
+  a = invert(src=a)
+  c = constant(0.5)
+  n = height_to_normal(src=c)
+  alb = color(#808080)
+  output { albedo: alb normal: n roughness: c metallic: c height: a ao: c }
+}"#;
+        let err2 = parse_rgm(self_loop).unwrap_err();
+        assert!(err2.contains("cycle"), "expected self-loop cycle error, got: {err2}");
+    }
+
+    #[test]
+    fn test_dsl_rejects_unknown_op_duplicate_id_and_missing_ref() {
+        let bad_op = MINIMAL_VALID.replace("fbm(", "nonexistent_op(");
+        assert!(parse_rgm(&bad_op).unwrap_err().contains("unknown node op"));
+
+        let dup_id = MINIMAL_VALID.replace("m = constant(0.0)", "r = constant(0.0)");
+        assert!(parse_rgm(&dup_id).unwrap_err().contains("duplicate node id"));
+
+        let missing_ref = MINIMAL_VALID.replace("albedo: alb", "albedo: ghost");
+        assert!(parse_rgm(&missing_ref).unwrap_err().contains("unknown node 'ghost'"));
+    }
+
+    #[test]
+    fn test_dsl_rejects_malformed_syntax() {
+        assert!(parse_rgm("not_material \"x\" {}").is_err());
+        assert!(parse_rgm("material \"unterminated\" { res: 128").is_err());
+        assert!(parse_rgm("material \"no_out\" { h = constant(0.5) }").is_err());
+        assert!(parse_rgm("material \"bad_str { res: 128 }").is_err());
+        assert!(parse_rgm("material \"bad_hdr\" { bogus: 123 }").is_err());
+        assert!(parse_rgm("material \"bad_char\" { @ }").is_err());
+    }
+
+    #[test]
+    fn test_dsl_semantic_patch_and_error_bounds() {
+        let mut g = parse_rgm(MINIMAL_VALID).unwrap();
+        g.apply_patch("res", "512x256").unwrap();
+        assert_eq!(g.resolution(), (512, 256));
+        g.apply_patch("width", "1024").unwrap();
+        assert_eq!(g.resolution(), (1024, 256));
+        g.apply_patch("h.scale", "12").unwrap();
+        assert!((g.node("h").unwrap().get_f32("scale", 0.0) - 12.0).abs() < 1e-5);
+        g.apply_patch("output.clearcoat", "r").unwrap();
+        assert_eq!(g.output.clearcoat.as_deref(), Some("r"));
+        g.apply_patch("output.clearcoat", "none").unwrap();
+        assert!(g.output.clearcoat.is_none());
+
+        assert!(g.apply_patch("res", "16").is_err());
+        assert!(g.apply_patch("res", "99999").is_err());
+        assert!(g.apply_patch("missing.scale", "4").is_err());
+        assert!(g.apply_patch("output.bogus", "r").is_err());
+    }
+
+    #[test]
+    fn test_dsl_parse_res_spec_and_op_registry() {
+        assert_eq!(parse_res_spec("1024").unwrap(), (1024, 1024));
+        assert_eq!(parse_res_spec("2048x1024").unwrap(), (2048, 1024));
+        assert_eq!(parse_res_spec("512X256").unwrap(), (512, 256));
+        assert!(parse_res_spec("32").is_err());
+        assert!(parse_res_spec("abc").is_err());
+        assert!(is_known_op("edge_detect"));
+        assert!(is_known_op("splatter"));
+        assert_eq!(all_op_specs().len(), 33);
+    }
 }

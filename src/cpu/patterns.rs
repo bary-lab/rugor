@@ -618,3 +618,354 @@ pub fn eval_shape(
     let fo = falloff.clamp(0.005, 0.45);
     1.0 - smoothstep(-fo * 0.25, fo, sd)
 }
+
+// ---------- Substance Splatter (Periodic Multi-Instance Tile/Decal Splatter) ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplatterPattern {
+    Splat,
+    Chip,
+    Flake,
+    Circle,
+    Square,
+    Diamond,
+}
+
+impl SplatterPattern {
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "chip" | "chips" | "spall" => SplatterPattern::Chip,
+            "flake" | "flakes" | "splinter" => SplatterPattern::Flake,
+            "circle" | "dot" | "drop" => SplatterPattern::Circle,
+            "square" | "box" | "tile" => SplatterPattern::Square,
+            "diamond" | "shard" => SplatterPattern::Diamond,
+            _ => SplatterPattern::Splat,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplatterBlend {
+    Max,
+    Add,
+    Height,
+}
+
+impl SplatterBlend {
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "add" => SplatterBlend::Add,
+            "height" | "depth" | "overlap" => SplatterBlend::Height,
+            _ => SplatterBlend::Max,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SplatterParams {
+    pub pattern: SplatterPattern,
+    pub count: u32,
+    pub layers: u32,
+    pub scale: f32,
+    pub scale_var: f32,
+    pub rot_var: f32,
+    pub lum_var: f32,
+    pub jitter: f32,
+    pub density: f32,
+    pub softness: f32,
+    pub blend_mode: SplatterBlend,
+    pub seed: u32,
+}
+
+/// 100% periodic multi-layer procedural splatter / flake / chip generator on the flat 2-torus.
+#[inline]
+pub fn eval_splatter(u: f32, v: f32, p: &SplatterParams) -> f32 {
+    let n = p.count.clamp(2, 32) as i32;
+    let num_layers = p.layers.clamp(1, 4);
+    let base_scale = p.scale.clamp(0.05, 1.1);
+    let sc_var = p.scale_var.clamp(0.0, 0.9);
+    let rot_var = p.rot_var.clamp(0.0, 1.0);
+    let lum_var = p.lum_var.clamp(0.0, 0.9);
+    let jit = p.jitter.clamp(0.0, 1.0) * 0.9;
+    let dens = p.density.clamp(0.05, 1.0);
+    let soft = p.softness.clamp(0.01, 0.8);
+
+    let mut acc = 0.0f32;
+    let mut best_depth = -1.0f32;
+    let mut best_val = 0.0f32;
+
+    for lay in 0..num_layers {
+        let lay_seed = p.seed.wrapping_add(lay.wrapping_mul(7919));
+        let off_u = hash_f32(hash_u32(lay_seed ^ 0x243f_6a88));
+        let off_v = hash_f32(hash_u32(lay_seed ^ 0x85a3_08d3));
+        let gu = (u.rem_euclid(1.0) + off_u).rem_euclid(1.0) * n as f32;
+        let gv = (v.rem_euclid(1.0) + off_v).rem_euclid(1.0) * n as f32;
+        let cx = gu.floor() as i32;
+        let cy = gv.floor() as i32;
+        let fx = gu - cx as f32;
+        let fy = gv - cy as f32;
+
+        for oy in -1..=1 {
+            for ox in -1..=1 {
+                let nx = (cx + ox).rem_euclid(n);
+                let ny = (cy + oy).rem_euclid(n);
+                let h0 = hash2(nx, ny, lay_seed);
+                if hash_f32(h0) > dens {
+                    continue;
+                }
+                let h1 = hash_u32(h0.wrapping_add(0x9e37_79b9));
+                let h2 = hash_u32(h1.wrapping_add(0x85eb_ca6b));
+                let h3 = hash_u32(h2.wrapping_add(0xc2b2_ae35));
+                let h4 = hash_u32(h3.wrapping_add(0x27d4_eb2f));
+
+                let jx = 0.5 + (hash_f32(h1) - 0.5) * jit;
+                let jy = 0.5 + (hash_f32(h2) - 0.5) * jit;
+                let dx = fx - (ox as f32 + jx);
+                let dy = fy - (oy as f32 + jy);
+                let sc = (base_scale * (1.0 - sc_var * hash_f32(h3))).max(0.02);
+                let bound = sc * 1.65;
+                if dx * dx + dy * dy > bound * bound {
+                    continue;
+                }
+
+                let ang = hash_f32(h4) * TAU * rot_var;
+                let (sa, ca) = ang.sin_cos();
+                let inv_sc = 1.0 / sc;
+                let lx = (dx * ca + dy * sa) * inv_sc;
+                let ly = (-dx * sa + dy * ca) * inv_sc;
+
+                let sd = match p.pattern {
+                    SplatterPattern::Circle => (lx * lx + ly * ly).sqrt() - 1.0,
+                    SplatterPattern::Square => lx.abs().max(ly.abs()) - 0.85,
+                    SplatterPattern::Diamond => (lx.abs() + ly.abs()) - 1.0,
+                    SplatterPattern::Flake => {
+                        let ex = lx * 0.55;
+                        let ey = ly * 1.85;
+                        (ex * ex + ey * ey).sqrt() - 0.95
+                    }
+                    SplatterPattern::Chip => {
+                        let ex = lx * (0.75 + 0.55 * hash_f32(h1));
+                        let ey = ly * (0.75 + 0.55 * hash_f32(h2));
+                        let sides = (4 + (h3 % 3)) as f32;
+                        let an = PI / sides;
+                        let a = ey.atan2(ex);
+                        let sector = ((a + PI) / (2.0 * an)).floor();
+                        let da = a - (sector * 2.0 * an - PI + an);
+                        (ex * ex + ey * ey).sqrt() * da.cos() - 0.78 * an.cos()
+                    }
+                    SplatterPattern::Splat => {
+                        let a = ly.atan2(lx);
+                        let ph1 = hash_f32(h1) * TAU;
+                        let ph2 = hash_f32(h2) * TAU;
+                        let ph3 = hash_f32(h4) * TAU;
+                        let r_mod = 0.76
+                            + 0.22 * (a * 3.0 + ph1).cos()
+                            + 0.16 * (a * 5.0 + ph2).sin()
+                            + 0.10 * (a * 7.0 + ph3).cos();
+                        (lx * lx + ly * ly).sqrt() - r_mod
+                    }
+                };
+
+                let m = 1.0 - smoothstep(-soft, soft, sd);
+                if m <= 1e-4 {
+                    continue;
+                }
+                let lum = 1.0 - lum_var * hash_f32(hash_u32(h4 ^ 0x517c_c1b7));
+                let val = (m * lum).clamp(0.0, 1.0);
+
+                match p.blend_mode {
+                    SplatterBlend::Max => {
+                        if val > acc {
+                            acc = val;
+                        }
+                    }
+                    SplatterBlend::Add => {
+                        acc = (acc + val).min(1.0);
+                    }
+                    SplatterBlend::Height => {
+                        let depth = hash_f32(hash_u32(h0 ^ 0x1b87_3593)) + lay as f32 * 0.25;
+                        if depth > best_depth && m > 0.08 {
+                            best_depth = depth;
+                            best_val = val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    match p.blend_mode {
+        SplatterBlend::Height => best_val,
+        _ => acc,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tile_gen_all_patterns_and_outputs_periodic() {
+        for pat in [
+            TilePattern::Brick,
+            TilePattern::Herringbone,
+            TilePattern::Hex,
+            TilePattern::Scales,
+            TilePattern::Grid,
+        ] {
+            for out in [TileOutput::Height, TileOutput::Id, TileOutput::Mask] {
+                let p = TileParams {
+                    pattern: pat,
+                    tiles_x: 6,
+                    tiles_y: 8,
+                    mortar: 0.05,
+                    bevel: 0.06,
+                    offset: 0.5,
+                    rand_height: 0.25,
+                    rand_rot: 0.05,
+                    rand_scale: 0.05,
+                    damage: 0.15,
+                    out,
+                    seed: 42,
+                };
+                for i in 0..16 {
+                    let t = (i as f32 + 0.5) / 16.0;
+                    let a = eval_tile_gen(0.0, t, &p);
+                    let b = eval_tile_gen(1.0, t, &p);
+                    let c = eval_tile_gen(t, 0.0, &p);
+                    let d = eval_tile_gen(t, 1.0, &p);
+                    assert!(a.is_finite() && (0.0..=1.0).contains(&a));
+                    assert!((a - b).abs() < 1e-4, "tile {pat:?}/{out:?} u seam: {a} vs {b}");
+                    assert!((c - d).abs() < 1e-4, "tile {pat:?}/{out:?} v seam: {c} vs {d}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_weave_all_patterns_periodic_and_bounded() {
+        for pat in [
+            WeavePattern::Plain,
+            WeavePattern::Twill,
+            WeavePattern::Satin,
+            WeavePattern::Basket,
+        ] {
+            for i in 0..16 {
+                let t = (i as f32 + 0.5) / 16.0;
+                let a = eval_weave(0.0, t, pat, 12, 12, 0.85, 0.7, 0.2, 0.04);
+                let b = eval_weave(1.0, t, pat, 12, 12, 0.85, 0.7, 0.2, 0.04);
+                assert!(a.is_finite() && (0.0..=1.0).contains(&a));
+                assert!((a - b).abs() < 1e-5, "weave {pat:?} non-periodic");
+            }
+        }
+    }
+
+    #[test]
+    fn test_aniso_scratch_all_modes_periodic() {
+        for mode in [ScratchMode::Linear, ScratchMode::Concentric, ScratchMode::Crosshatch] {
+            for i in 0..16 {
+                let t = (i as f32 + 0.5) / 16.0;
+                let a = eval_aniso_scratch(0.0, t, mode, 18.0, 45.0, 0.6, 0.7, 0.4, 7);
+                let b = eval_aniso_scratch(1.0, t, mode, 18.0, 45.0, 0.6, 0.7, 0.4, 7);
+                assert!(a.is_finite() && (0.0..=1.0).contains(&a));
+                assert!((a - b).abs() < 1e-5, "aniso {mode:?} non-periodic");
+            }
+        }
+    }
+
+    #[test]
+    fn test_gradient_and_shape_all_variants_finite() {
+        for mode in ["linear", "radial", "axial", "saw", "checker"] {
+            let a = eval_gradient(0.0, 0.3, mode, 2.0);
+            let b = eval_gradient(1.0, 0.3, mode, 2.0);
+            assert!(a.is_finite() && (0.0..=1.0).contains(&a));
+            assert!((a - b).abs() < 1e-5, "gradient {mode} non-periodic");
+        }
+        for kind in ["circle", "square", "polygon", "star", "capsule", "paraboloid", "thorn"] {
+            let center = eval_shape(0.125, 0.125, kind, 5, 4, 4, 0.35, 0.05, 0.04, 15.0);
+            let corner = eval_shape(0.0, 0.0, kind, 5, 4, 4, 0.35, 0.05, 0.04, 15.0);
+            assert!(center.is_finite() && (0.0..=1.0).contains(&center));
+            assert!(corner.is_finite() && (0.0..=1.0).contains(&corner));
+            assert!(center > corner, "shape {kind} should be higher at cell center");
+        }
+    }
+
+    #[test]
+    fn test_splatter_all_patterns_and_blend_modes_periodic() {
+        for pat in [
+            SplatterPattern::Splat,
+            SplatterPattern::Chip,
+            SplatterPattern::Flake,
+            SplatterPattern::Circle,
+            SplatterPattern::Square,
+            SplatterPattern::Diamond,
+        ] {
+            for blend_mode in [SplatterBlend::Max, SplatterBlend::Add, SplatterBlend::Height] {
+                let p = SplatterParams {
+                    pattern: pat,
+                    count: 6,
+                    layers: 2,
+                    scale: 0.45,
+                    scale_var: 0.4,
+                    rot_var: 1.0,
+                    lum_var: 0.3,
+                    jitter: 0.85,
+                    density: 0.9,
+                    softness: 0.12,
+                    blend_mode,
+                    seed: 55,
+                };
+                let mut any_nonzero = false;
+                for i in 0..20 {
+                    let t = (i as f32 + 0.5) / 20.0;
+                    let u0 = eval_splatter(0.0, t, &p);
+                    let u1 = eval_splatter(1.0, t, &p);
+                    let v0 = eval_splatter(t, 0.0, &p);
+                    let v1 = eval_splatter(t, 1.0, &p);
+                    assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+                    assert!((u0 - u1).abs() < 1e-5, "splatter {pat:?}/{blend_mode:?} u seam");
+                    assert!((v0 - v1).abs() < 1e-5, "splatter {pat:?}/{blend_mode:?} v seam");
+                    if u0 > 0.1 || v0 > 0.1 {
+                        any_nonzero = true;
+                    }
+                }
+                assert!(any_nonzero, "splatter {pat:?}/{blend_mode:?} produced all zeros");
+            }
+        }
+    }
+
+    #[test]
+    fn test_splatter_determinism_and_density_monotonicity() {
+        let mk = |density: f32| SplatterParams {
+            pattern: SplatterPattern::Circle,
+            count: 8,
+            layers: 2,
+            scale: 0.4,
+            scale_var: 0.2,
+            rot_var: 0.5,
+            lum_var: 0.1,
+            jitter: 0.8,
+            density,
+            softness: 0.08,
+            blend_mode: SplatterBlend::Max,
+            seed: 123,
+        };
+        let low = mk(0.15);
+        let high = mk(0.95);
+        let mut sum_low = 0.0f32;
+        let mut sum_high = 0.0f32;
+        for y in 0..32 {
+            for x in 0..32 {
+                let u = (x as f32 + 0.5) / 32.0;
+                let v = (y as f32 + 0.5) / 32.0;
+                let a = eval_splatter(u, v, &low);
+                assert_eq!(a, eval_splatter(u, v, &low));
+                sum_low += a;
+                sum_high += eval_splatter(u, v, &high);
+            }
+        }
+        assert!(sum_high > sum_low * 2.0, "higher density must increase coverage");
+    }
+}

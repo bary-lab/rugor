@@ -200,8 +200,8 @@ pub fn simplex_4d(x: f32, y: f32, z: f32, w: f32, seed: u32) -> f32 {
 #[inline]
 pub fn torus_simplex_2d(u: f32, v: f32, scale: f32, seed: u32) -> f32 {
     let r = scale.max(0.25) / TAU;
-    let au = u * TAU;
-    let av = v * TAU;
+    let au = u.rem_euclid(1.0) * TAU;
+    let av = v.rem_euclid(1.0) * TAU;
     simplex_4d(au.cos() * r, au.sin() * r, av.cos() * r, av.sin() * r, seed)
 }
 
@@ -430,5 +430,94 @@ where
         width,
         height,
         data,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_perlin_periodic_bounds_and_determinism() {
+        for i in 0..32 {
+            let t = i as f32 / 32.0;
+            let a = perlin_periodic_2d(0.0, t, 6, 6, 42);
+            let b = perlin_periodic_2d(1.0, t, 6, 6, 42);
+            assert!((a - b).abs() < 1e-6, "perlin not periodic in u: {a} vs {b}");
+            let c = perlin_periodic_2d(t, 0.0, 6, 6, 42);
+            let d = perlin_periodic_2d(t, 1.0, 6, 6, 42);
+            assert!((c - d).abs() < 1e-6, "perlin not periodic in v: {c} vs {d}");
+            assert!(a.is_finite() && (0.0..=1.0).contains(&a));
+        }
+        assert_eq!(
+            perlin_periodic_2d(0.37, 0.71, 5, 7, 99),
+            perlin_periodic_2d(0.37, 0.71, 5, 7, 99)
+        );
+    }
+
+    #[test]
+    fn test_torus_simplex_exact_c_inf_periodicity() {
+        // Any non-integer continuous scale must still be exactly periodic on [0, 1)^2!
+        for scale in [1.5f32, 3.7, 11.3] {
+            for i in 0..24 {
+                let t = i as f32 / 24.0;
+                let u0 = torus_simplex_2d(0.0, t, scale, 13);
+                let u1 = torus_simplex_2d(1.0, t, scale, 13);
+                let v0 = torus_simplex_2d(t, 0.0, scale, 13);
+                let v1 = torus_simplex_2d(t, 1.0, scale, 13);
+                assert!((u0 - u1).abs() < 1e-5, "u seam mismatch at scale={scale}");
+                assert!((v0 - v1).abs() < 1e-5, "v seam mismatch at scale={scale}");
+                assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+            }
+        }
+    }
+
+    #[test]
+    fn test_fbm_all_modes_finite_periodic_and_warped() {
+        for mode in [FbmMode::Perlin, FbmMode::Simplex, FbmMode::Ridged, FbmMode::Billow] {
+            let mut min_v = 1.0f32;
+            let mut max_v = 0.0f32;
+            for i in 0..16 {
+                let u = i as f32 / 16.0;
+                let v = (i * 5 % 16) as f32 / 16.0;
+                let a = eval_fbm(u, v, mode, 5.0, 4, 2.0, 0.5, 0.06, 7);
+                let b = eval_fbm(u + 1.0, v + 1.0, mode, 5.0, 4, 2.0, 0.5, 0.06, 7);
+                assert!(a.is_finite() && (0.0..=1.0).contains(&a));
+                assert!((a - b).abs() < 1e-4, "fbm {mode:?} failed periodic wrap");
+                min_v = min_v.min(a);
+                max_v = max_v.max(a);
+            }
+            assert!(max_v > min_v, "fbm {mode:?} produced constant output");
+        }
+    }
+
+    #[test]
+    fn test_voronoi_all_modes_and_metrics_periodic() {
+        for mode in [
+            VoronoiMode::F1,
+            VoronoiMode::F2,
+            VoronoiMode::F2MinusF1,
+            VoronoiMode::CellId,
+            VoronoiMode::SmoothF1,
+        ] {
+            for metric in [DistMetric::Euclidean, DistMetric::Manhattan, DistMetric::Chebyshev] {
+                for i in 0..12 {
+                    let t = i as f32 / 12.0;
+                    let a = eval_voronoi(0.0, t, 5, 7, 0.85, mode, metric, 21);
+                    let b = eval_voronoi(1.0, t, 5, 7, 0.85, mode, metric, 21);
+                    assert!(a.is_finite() && (0.0..=1.0).contains(&a));
+                    assert!((a - b).abs() < 1e-5, "voronoi {mode:?}/{metric:?} non-periodic");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_run_parallel_scalar_non_square_dims() {
+        let buf = run_parallel_scalar(64, 32, |_, _, u, v| (u + v) * 0.5);
+        assert_eq!(buf.width, 64);
+        assert_eq!(buf.height, 32);
+        assert_eq!(buf.data.len(), 64 * 32);
+        assert!(buf.data.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
     }
 }

@@ -307,6 +307,97 @@ pub const PRESETS: &[PresetInfo] = &[
 }
 "#,
     },
+    PresetInfo {
+        id: "lacquered_carbon_emissive",
+        category: "composite",
+        summary: "Automotive clearcoat-lacquered 2x2 twill carbon fiber with recessed glowing cyan micro-circuit veins (showcases clearcoat + emissive + weave).",
+        dsl: r#"material "lacquered_carbon_emissive" {
+  res: 1024
+  normal_format: opengl
+  seed: 901
+
+  weave_h = weave(pattern=twill, threads_x=28, threads_y=28, width=0.9, arch=0.72, twist=0.22, gap=0.03)
+  cells = tile_gen(pattern=hex, tiles_x=4, tiles_y=6, mortar=0.045, bevel=0.04, rand_height=0.0)
+  grooves = histogram_scan(src=cells, position=0.24, contrast=0.88, invert=1)
+  pulse = fbm(mode=simplex, scale=5, octaves=3, gain=0.5, seed=17)
+  em_mask = blend(a=grooves, b=pulse, mode=mul, opacity=0.95)
+  em_core = levels(src=em_mask, in_low=0.18, in_high=0.72, out_low=0.0, out_high=1.0)
+  height = blend(a=weave_h, b=grooves, mode=sub, opacity=0.52)
+  normal = height_to_normal(src=height, strength=3.6, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.02, directions=8, steps=6, strength=1.1)
+  carbon_col = color_ramp(src=weave_h, stops=[0.0:#2c2f35, 0.4:#3b3f47, 0.78:#4e545f, 1.0:#626a77])
+  channel_col = color(#283742)
+  albedo = blend(a=carbon_col, b=channel_col, mask=grooves, mode=mix)
+  rough_c = levels(src=weave_h, in_low=0.1, in_high=0.95, out_low=0.34, out_high=0.18)
+  rough_g = constant(0.22)
+  roughness = blend(a=rough_c, b=rough_g, mask=grooves, mode=mix)
+  metallic = levels(src=weave_h, in_low=0.3, in_high=0.95, out_low=0.08, out_high=0.24)
+  emissive = color_ramp(src=em_core, stops=[0.0:#000000, 0.25:#043852, 0.65:#00b8e6, 1.0:#8cf6ff])
+  cc_body = constant(0.95)
+  cc_groove = constant(0.15)
+  clearcoat = blend(a=cc_body, b=cc_groove, mask=grooves, mode=mix)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+    emissive: emissive
+    clearcoat: clearcoat
+  }
+}
+"#,
+    },
+    PresetInfo {
+        id: "chipped_painted_metal",
+        category: "metal",
+        summary: "Weathered enamel-painted industrial steel panels with edge_detect chipped rims, splatter paint flaking, grime specks, and exposed brushed steel.",
+        dsl: r#"material "chipped_painted_metal" {
+  res: 1024
+  normal_format: opengl
+  seed: 418
+
+  panels = tile_gen(pattern=grid, tiles_x=2, tiles_y=2, mortar=0.016, bevel=0.032, rand_height=0.05)
+  rivets = shape(kind=circle, repeat_x=8, repeat_y=8, radius=0.068, falloff=0.025)
+  base_h = blend(a=panels, b=rivets, mode=max, opacity=0.88)
+  edges = edge_detect(src=base_h, width=0.01, strength=3.8, roundness=0.42, mode=morph)
+  grit = fbm(mode=simplex, scale=14, octaves=5, gain=0.58, warp=0.08, seed=11)
+  edge_w = dir_warp(src=edges, warp_map=grit, intensity=0.022, angle=30)
+  chips_a = splatter(pattern=chip, count=14, layers=3, scale=0.38, scale_var=0.55, rot_var=1.0, lum_var=0.3, density=0.62, softness=0.08, blend_mode=max, seed=5)
+  chips_w = dir_warp(src=chips_a, warp_map=grit, intensity=0.018, angle=120)
+  edge_chips = blend(a=edge_w, b=grit, mode=mul, opacity=1.0)
+  chip_raw = blend(a=edge_chips, b=chips_w, mode=max, opacity=0.45)
+  exposed_metal = histogram_scan(src=chip_raw, position=0.38, contrast=0.96)
+  specks = splatter(pattern=flake, count=22, layers=2, scale=0.26, scale_var=0.55, rot_var=1.0, lum_var=0.45, density=0.45, softness=0.18, blend_mode=max, seed=77)
+  brush = aniso_scratch(mode=linear, scale=32, angle=0, density=0.65, length=0.75, depth=0.32)
+  paint_step = invert(src=exposed_metal)
+  h_paint = blend(a=base_h, b=paint_step, mode=add, opacity=0.12)
+  h_tex = blend(a=h_paint, b=grit, mode=overlay, opacity=0.14)
+  height = blend(a=h_tex, b=brush, mode=overlay, opacity=0.08)
+  normal = height_to_normal(src=height, strength=4.2, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.024, directions=10, steps=8, strength=1.2)
+  paint_var = blend(a=grit, b=specks, mode=max, opacity=0.35)
+  paint_base = color_ramp(src=paint_var, stops=[0.0:#2f473f, 0.45:#3f5c52, 0.8:#4e695c, 1.0:#5c5240])
+  steel_col = color_ramp(src=brush, stops=[0.0:#bbc2c9, 0.5:#cfd5dc, 1.0:#e4e9ef])
+  albedo = blend(a=paint_base, b=steel_col, mask=exposed_metal, mode=mix)
+  r_paint = levels(src=paint_var, in_low=0.0, in_high=1.0, out_low=0.42, out_high=0.78)
+  r_metal = levels(src=brush, in_low=0.1, in_high=0.9, out_low=0.18, out_high=0.36)
+  roughness = blend(a=r_paint, b=r_metal, mask=exposed_metal, mode=mix)
+  metallic = levels(src=exposed_metal, in_low=0.0, in_high=1.0, out_low=0.0, out_high=0.96)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#,
+    },
 ];
 
 pub fn find_preset(name: &str) -> Option<&'static PresetInfo> {

@@ -33,22 +33,33 @@ impl EvalBackend {
 }
 
 /// Evaluate a procedural `MaterialGraph` on the selected backend (GPU compute with clean CPU SIMD fallback).
+/// When `res_override` is `Some(r)`, evaluates at square `r x r`; when `None`, uses `(graph.width, graph.height)`.
 pub fn evaluate(
     graph: &MaterialGraph,
     res_override: Option<u32>,
     backend: EvalBackend,
 ) -> Result<PbrMaps, String> {
+    let dims = res_override.map(|r| (r, r));
+    evaluate_dims(graph, dims, backend)
+}
+
+/// Evaluate a procedural `MaterialGraph` with optional explicit non-square `(width, height)` override.
+pub fn evaluate_dims(
+    graph: &MaterialGraph,
+    dims_override: Option<(u32, u32)>,
+    backend: EvalBackend,
+) -> Result<PbrMaps, String> {
     match backend {
-        EvalBackend::Cpu => cpu::evaluate_cpu(graph, res_override),
-        EvalBackend::Gpu => gpu::evaluate_gpu(graph, res_override),
+        EvalBackend::Cpu => cpu::evaluate_cpu_dims(graph, dims_override),
+        EvalBackend::Gpu => gpu::evaluate_gpu_dims(graph, dims_override),
         EvalBackend::Auto => {
             if gpu::is_available() {
-                match gpu::evaluate_gpu(graph, res_override) {
+                match gpu::evaluate_gpu_dims(graph, dims_override) {
                     Ok(maps) => Ok(maps),
-                    Err(_) => cpu::evaluate_cpu(graph, res_override),
+                    Err(_) => cpu::evaluate_cpu_dims(graph, dims_override),
                 }
             } else {
-                cpu::evaluate_cpu(graph, res_override)
+                cpu::evaluate_cpu_dims(graph, dims_override)
             }
         }
     }

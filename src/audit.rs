@@ -27,6 +27,8 @@ pub struct AuditIssue {
 pub struct AuditReport {
     pub material: String,
     pub resolution: u32,
+    pub width: u32,
+    pub height: u32,
     pub passed: bool,
     pub score: u32,
     pub seam_mse_max: f64,
@@ -47,6 +49,8 @@ impl AuditReport {
         JsonValue::obj(vec![
             ("material", JsonValue::s(self.material.clone())),
             ("resolution", JsonValue::u(self.resolution as usize)),
+            ("width", JsonValue::u(self.width as usize)),
+            ("height", JsonValue::u(self.height as usize)),
             ("passed", JsonValue::b(self.passed)),
             ("score", JsonValue::u(self.score as usize)),
             (
@@ -240,8 +244,8 @@ pub fn audit_pbr_maps(maps: &PbrMaps) -> AuditReport {
     let mut issues: Vec<AuditIssue> = Vec::new();
     let n = maps.albedo.data.len().max(1) as f64;
 
-    // 1. Seamlessness boundary MSE audit across ALL 6 channels
-    let channel_seams = [
+    // 1. Seamlessness boundary MSE audit across ALL active channels (6 core + optional emissive/clearcoat)
+    let mut channel_seams: Vec<(&str, (f64, f64))> = vec![
         ("albedo", color_seam_metrics(&maps.albedo)),
         ("normal", color_seam_metrics(&maps.normal)),
         ("roughness", scalar_seam_metrics(&maps.roughness)),
@@ -249,6 +253,12 @@ pub fn audit_pbr_maps(maps: &PbrMaps) -> AuditReport {
         ("height", scalar_seam_metrics(&maps.height)),
         ("ao", scalar_seam_metrics(&maps.ao)),
     ];
+    if let Some(ref em) = maps.emissive {
+        channel_seams.push(("emissive", color_seam_metrics(em)));
+    }
+    if let Some(ref cc) = maps.clearcoat {
+        channel_seams.push(("clearcoat", scalar_seam_metrics(cc)));
+    }
     let mut seam_mse_max = 0.0f64;
     let mut seam_ratio_max = 1.0f64;
     for (ch, (mse, ratio)) in channel_seams {
@@ -427,7 +437,9 @@ pub fn audit_pbr_maps(maps: &PbrMaps) -> AuditReport {
 
     AuditReport {
         material: maps.name.clone(),
-        resolution: maps.width,
+        resolution: maps.width.max(maps.height_px),
+        width: maps.width,
+        height: maps.height_px,
         passed,
         score,
         seam_mse_max,
@@ -478,6 +490,14 @@ pub fn autofix_graph(
             "metallic" => fixed.output.metallic.clone(),
             "height" => fixed.output.height.clone(),
             "ao" => fixed.output.ao.clone(),
+            "emissive" => match fixed.output.emissive.clone() {
+                Some(r) => r,
+                None => continue,
+            },
+            "clearcoat" => match fixed.output.clearcoat.clone() {
+                Some(r) => r,
+                None => continue,
+            },
             _ => continue,
         };
         fixed.nodes.push(NodeDef {
@@ -495,6 +515,8 @@ pub fn autofix_graph(
             "metallic" => fixed.output.metallic = fix_id.clone(),
             "height" => fixed.output.height = fix_id.clone(),
             "ao" => fixed.output.ao = fix_id.clone(),
+            "emissive" => fixed.output.emissive = Some(fix_id.clone()),
+            "clearcoat" => fixed.output.clearcoat = Some(fix_id.clone()),
             _ => {}
         }
         patches.push(format!(
@@ -598,5 +620,96 @@ fn unique_id(graph: &MaterialGraph, base: &str) -> String {
             return cand;
         }
         k += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::NormalFormat;
+
+    fn clean_maps(w: u32, h: u32) -> PbrMaps {
+        PbrMaps {
+            name: "clean_unit".to_string(),
+            width: w,
+            height_px: h,
+            normal_format: NormalFormat::OpenGl,
+            albedo: ColorBuf::new(w, h, [0.35, 0.35, 0.35, 1.0]),
+            normal: ColorBuf::new(w, h, [0.5, 0.5, 1.0, 1.0]),
+            roughness: ScalarBuf::new(w, h, 0.5),
+            metallic: ScalarBuf::new(w, h, 0.0),
+            height: ScalarBuf::new(w, h, 0.5),
+            ao: ScalarBuf::new(w, h, 0.9),
+            emissive: None,
+            clearcoat: None,
+            backend: "cpu-simd".to_string(),
+            compute_ms: 1.0,
+            kernel_ms: 1.0,
+        }
+    }
+
+    #[test]
+    fn test_audit_passes_clean_square_and_non_square_maps() {
+        let m = clean_maps(64, 32);
+        let r = audit_pbr_maps(&m);
+        assert!(r.passed && r.score == 100);
+        assert_eq!(r.width, 64);
+        assert_eq!(r.height, 32);
+        let j = r.to_json();
+        assert_eq!(j.get("width").unwrap().as_u64(), Some(64));
+        assert_eq!(j.get("height").unwrap().as_u64(), Some(32));
+    }
+
+    #[test]
+    fn test_audit_detects_albedo_roughness_ao_and_normal_violations() {
+        let mut m = clean_maps(32, 32);
+        m.albedo = ColorBuf::new(32, 32, [0.95, 0.95, 0.95, 1.0]); // over bright dielectric
+        m.roughness = ScalarBuf::new(32, 32, 0.01); // below GGX floor
+        m.ao = ScalarBuf::new(32, 32, 0.01); // crushed AO
+        m.normal = ColorBuf::new(32, 32, [0.5, 0.5, 0.2, 1.0]); // inverted Z & non-unit
+        let r = audit_pbr_maps(&m);
+        assert!(!r.passed);
+        let codes: Vec<&str> = r.issues.iter().map(|i| i.code.as_str()).collect();
+        assert!(codes.contains(&"ALBEDO_DIELECTRIC_TOO_BRIGHT"));
+        assert!(codes.contains(&"ROUGHNESS_BELOW_GGX_FLOOR"));
+        assert!(codes.contains(&"AO_CRUSHED_ZERO"));
+        assert!(codes.contains(&"NORMAL_INVERTED_Z"));
+    }
+
+    #[test]
+    fn test_audit_detects_metal_low_f0() {
+        let mut m = clean_maps(32, 32);
+        m.metallic = ScalarBuf::new(32, 32, 1.0);
+        m.albedo = ColorBuf::new(32, 32, [0.15, 0.15, 0.15, 1.0]);
+        let r = audit_pbr_maps(&m);
+        assert!(!r.passed);
+        assert!(r.issues.iter().any(|i| i.code == "ALBEDO_METAL_LOW_F0"));
+    }
+
+    #[test]
+    fn test_audit_detects_emissive_and_clearcoat_seam_discontinuity() {
+        let mut m = clean_maps(32, 32);
+        let mut em = ColorBuf::new(32, 32, [0.0, 0.0, 0.0, 1.0]);
+        let mut cc = ScalarBuf::new(32, 32, 0.0);
+        for y in 0..32 {
+            for x in 0..32 {
+                let ramp = x as f32 / 31.0;
+                em.data[y * 32 + x] = [0.0, ramp, ramp, 1.0];
+                cc.data[y * 32 + x] = ramp;
+            }
+        }
+        m.emissive = Some(em);
+        m.clearcoat = Some(cc);
+        let r = audit_pbr_maps(&m);
+        assert!(r.issues.iter().any(|i| i.code == "SEAM_DISCONTINUITY" && i.channel == "emissive"));
+        assert!(r.issues.iter().any(|i| i.code == "SEAM_DISCONTINUITY" && i.channel == "clearcoat"));
+    }
+
+    #[test]
+    fn test_unique_id_avoids_collisions() {
+        let g = crate::dsl::parse_rgm(crate::presets::PRESETS[0].dsl).unwrap();
+        let id = unique_id(&g, "height");
+        assert_eq!(id, "height_2");
+        assert_eq!(unique_id(&g, "brand_new_node"), "brand_new_node");
     }
 }

@@ -55,65 +55,85 @@ pub fn export_pbr_maps(
 
     if opts.png {
         // Encode PNG channels in parallel using std::thread::scope!
-        let (alb_b, nrm_b, rgh_b, met_b, hgt_b, ao_b, orm_b) = std::thread::scope(|s| {
-            let t_alb = s.spawn(|| {
-                let mut rgb = Vec::with_capacity(n * 3);
-                for p in &maps.albedo.data {
-                    rgb.push(f32_to_u8(linear_to_srgb(p[0])));
-                    rgb.push(f32_to_u8(linear_to_srgb(p[1])));
-                    rgb.push(f32_to_u8(linear_to_srgb(p[2])));
-                }
-                png::encode_rgb8(w, h, &rgb)
-            });
-            let t_nrm = s.spawn(|| {
-                let mut rgb = Vec::with_capacity(n * 3);
-                for p in &maps.normal.data {
-                    rgb.push(f32_to_u8(p[0]));
-                    rgb.push(f32_to_u8(p[1]));
-                    rgb.push(f32_to_u8(p[2]));
-                }
-                png::encode_rgb8(w, h, &rgb)
-            });
-            let t_rgh = s.spawn(|| {
-                let gray: Vec<u8> = maps.roughness.data.iter().map(|&v| f32_to_u8(v)).collect();
-                png::encode_gray8(w, h, &gray)
-            });
-            let t_met = s.spawn(|| {
-                let gray: Vec<u8> = maps.metallic.data.iter().map(|&v| f32_to_u8(v)).collect();
-                png::encode_gray8(w, h, &gray)
-            });
-            let t_hgt = s.spawn(|| {
-                // 16-bit PNG height map for zero stair-stepping displacement!
-                let g16: Vec<u16> = maps.height.data.iter().map(|&v| f32_to_u16(v)).collect();
-                png::encode_gray16(w, h, &g16)
-            });
-            let t_ao = s.spawn(|| {
-                let gray: Vec<u8> = maps.ao.data.iter().map(|&v| f32_to_u8(v)).collect();
-                png::encode_gray8(w, h, &gray)
-            });
-            let t_orm = s.spawn(|| {
-                if !opts.orm {
-                    return Vec::new();
-                }
-                let mut rgb = Vec::with_capacity(n * 3);
-                for i in 0..n {
-                    rgb.push(f32_to_u8(maps.ao.data[i]));
-                    rgb.push(f32_to_u8(maps.roughness.data[i]));
-                    rgb.push(f32_to_u8(maps.metallic.data[i]));
-                }
-                png::encode_rgb8(w, h, &rgb)
-            });
+        let (alb_b, nrm_b, rgh_b, met_b, hgt_b, ao_b, orm_b, emi_b, cc_b) =
+            std::thread::scope(|s| {
+                let t_alb = s.spawn(|| {
+                    let mut rgb = Vec::with_capacity(n * 3);
+                    for p in &maps.albedo.data {
+                        rgb.push(f32_to_u8(linear_to_srgb(p[0])));
+                        rgb.push(f32_to_u8(linear_to_srgb(p[1])));
+                        rgb.push(f32_to_u8(linear_to_srgb(p[2])));
+                    }
+                    png::encode_rgb8(w, h, &rgb)
+                });
+                let t_nrm = s.spawn(|| {
+                    let mut rgb = Vec::with_capacity(n * 3);
+                    for p in &maps.normal.data {
+                        rgb.push(f32_to_u8(p[0]));
+                        rgb.push(f32_to_u8(p[1]));
+                        rgb.push(f32_to_u8(p[2]));
+                    }
+                    png::encode_rgb8(w, h, &rgb)
+                });
+                let t_rgh = s.spawn(|| {
+                    let gray: Vec<u8> = maps.roughness.data.iter().map(|&v| f32_to_u8(v)).collect();
+                    png::encode_gray8(w, h, &gray)
+                });
+                let t_met = s.spawn(|| {
+                    let gray: Vec<u8> = maps.metallic.data.iter().map(|&v| f32_to_u8(v)).collect();
+                    png::encode_gray8(w, h, &gray)
+                });
+                let t_hgt = s.spawn(|| {
+                    // 16-bit PNG height map for zero stair-stepping displacement!
+                    let g16: Vec<u16> = maps.height.data.iter().map(|&v| f32_to_u16(v)).collect();
+                    png::encode_gray16(w, h, &g16)
+                });
+                let t_ao = s.spawn(|| {
+                    let gray: Vec<u8> = maps.ao.data.iter().map(|&v| f32_to_u8(v)).collect();
+                    png::encode_gray8(w, h, &gray)
+                });
+                let t_orm = s.spawn(|| {
+                    if !opts.orm {
+                        return Vec::new();
+                    }
+                    let mut rgb = Vec::with_capacity(n * 3);
+                    for i in 0..n {
+                        rgb.push(f32_to_u8(maps.ao.data[i]));
+                        rgb.push(f32_to_u8(maps.roughness.data[i]));
+                        rgb.push(f32_to_u8(maps.metallic.data[i]));
+                    }
+                    png::encode_rgb8(w, h, &rgb)
+                });
+                let t_emi = s.spawn(|| {
+                    maps.emissive.as_ref().map(|em| {
+                        let mut rgb = Vec::with_capacity(n * 3);
+                        for p in &em.data {
+                            rgb.push(f32_to_u8(linear_to_srgb(p[0])));
+                            rgb.push(f32_to_u8(linear_to_srgb(p[1])));
+                            rgb.push(f32_to_u8(linear_to_srgb(p[2])));
+                        }
+                        png::encode_rgb8(w, h, &rgb)
+                    })
+                });
+                let t_cc = s.spawn(|| {
+                    maps.clearcoat.as_ref().map(|cc| {
+                        let gray: Vec<u8> = cc.data.iter().map(|&v| f32_to_u8(v)).collect();
+                        png::encode_gray8(w, h, &gray)
+                    })
+                });
 
-            (
-                t_alb.join().unwrap(),
-                t_nrm.join().unwrap(),
-                t_rgh.join().unwrap(),
-                t_met.join().unwrap(),
-                t_hgt.join().unwrap(),
-                t_ao.join().unwrap(),
-                t_orm.join().unwrap(),
-            )
-        });
+                (
+                    t_alb.join().unwrap(),
+                    t_nrm.join().unwrap(),
+                    t_rgh.join().unwrap(),
+                    t_met.join().unwrap(),
+                    t_hgt.join().unwrap(),
+                    t_ao.join().unwrap(),
+                    t_orm.join().unwrap(),
+                    t_emi.join().unwrap(),
+                    t_cc.join().unwrap(),
+                )
+            });
 
         let mut write_file = |suffix: &str, bytes: &[u8]| -> Result<(), String> {
             let p = out_dir.join(format!("{prefix}_{suffix}"));
@@ -131,16 +151,32 @@ pub fn export_pbr_maps(
         if opts.orm {
             write_file("orm.png", &orm_b)?;
         }
+        if let Some(ref em_bytes) = emi_b {
+            write_file("emissive.png", em_bytes)?;
+        }
+        if let Some(ref cc_bytes) = cc_b {
+            write_file("clearcoat.png", cc_bytes)?;
+        }
     }
 
     if opts.exr {
-        let (alb_e, nrm_e, hgt_e, rgh_e, met_e, ao_e) = std::thread::scope(|s| {
+        let (alb_e, nrm_e, hgt_e, rgh_e, met_e, ao_e, emi_e, cc_e) = std::thread::scope(|s| {
             let t1 = s.spawn(|| exr::encode_exr_rgb_f32(w, h, &maps.albedo.data));
             let t2 = s.spawn(|| exr::encode_exr_rgb_f32(w, h, &maps.normal.data));
             let t3 = s.spawn(|| exr::encode_exr_scalar_f32(w, h, &maps.height.data));
             let t4 = s.spawn(|| exr::encode_exr_scalar_f32(w, h, &maps.roughness.data));
             let t5 = s.spawn(|| exr::encode_exr_scalar_f32(w, h, &maps.metallic.data));
             let t6 = s.spawn(|| exr::encode_exr_scalar_f32(w, h, &maps.ao.data));
+            let t7 = s.spawn(|| {
+                maps.emissive
+                    .as_ref()
+                    .map(|em| exr::encode_exr_rgb_f32(w, h, &em.data))
+            });
+            let t8 = s.spawn(|| {
+                maps.clearcoat
+                    .as_ref()
+                    .map(|cc| exr::encode_exr_scalar_f32(w, h, &cc.data))
+            });
             (
                 t1.join().unwrap(),
                 t2.join().unwrap(),
@@ -148,6 +184,8 @@ pub fn export_pbr_maps(
                 t4.join().unwrap(),
                 t5.join().unwrap(),
                 t6.join().unwrap(),
+                t7.join().unwrap(),
+                t8.join().unwrap(),
             )
         });
         for (suffix, bytes) in [
@@ -159,6 +197,16 @@ pub fn export_pbr_maps(
             ("ao.exr", ao_e),
         ] {
             let p = out_dir.join(format!("{prefix}_{suffix}"));
+            fs::write(&p, &bytes).map_err(|e| format!("write {} failed: {e}", p.display()))?;
+            files.push(p);
+        }
+        if let Some(bytes) = emi_e {
+            let p = out_dir.join(format!("{prefix}_emissive.exr"));
+            fs::write(&p, &bytes).map_err(|e| format!("write {} failed: {e}", p.display()))?;
+            files.push(p);
+        }
+        if let Some(bytes) = cc_e {
+            let p = out_dir.join(format!("{prefix}_clearcoat.exr"));
             fs::write(&p, &bytes).map_err(|e| format!("write {} failed: {e}", p.display()))?;
             files.push(p);
         }
@@ -177,6 +225,8 @@ pub fn export_pbr_maps(
         ("width", JsonValue::u(w as usize)),
         ("height", JsonValue::u(h as usize)),
         ("normal_format", JsonValue::s(maps.normal_format.as_str())),
+        ("has_emissive", JsonValue::b(maps.emissive.is_some())),
+        ("has_clearcoat", JsonValue::b(maps.clearcoat.is_some())),
         ("backend", JsonValue::s(maps.backend.clone())),
         ("compute_ms", JsonValue::n((maps.compute_ms * 100.0).round() / 100.0)),
         (

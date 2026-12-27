@@ -1,0 +1,159 @@
+# Rugor
+
+> **AI 原生纯 Rust GPU 过程化 4K PBR 材质节点引擎**
+>
+> **[English](./README.md)** | **简体中文**
+
+用 **2.09 MiB**（`wgpu` Metal/Vulkan/DX12 计算管线）/ **589 KB**（`lite` 零 GPU 多核 CPU SIMD）零膨胀纯 Rust 二进制，替代动辄数 GB、订阅制锁定的 Adobe Substance 3D Designer——亚秒级生成 100% 四方连续的 4K **8 通道 PBR 贴图**（支持 `emissive` 自发光与 `clearcoat` 清漆通道、非正方形 Trim Sheet 分辨率如 `2048x1024`），内置 `< 650` Token 声明式 `.rgm` DSL、确定性 PBR 物理与无缝审计（`eval --autofix`）、Khronos glTF 2.0 `.glb`（支持 `emissiveTexture` 与 `KHR_materials_clearcoat`）、Cook-Torrance GGX 材质球光线追踪器，以及精简 5 工具 MCP 服务器。
+
+---
+
+## 核心亮点与实测指标（Apple M1，8 核 GPU / 8 核 CPU）
+
+| 能力维度 | 目标预算 | **实测结果（`rugor v1.0.0`）** |
+|---|---|---|
+| **`lite` 二进制（`release-lite`，零 GPU，多核 CPU SIMD）** | `<= 700 KB` | **`589 KB`**（`603,152 bytes`） |
+| **完整 GPU 二进制（`release-lite`，`wgpu 31` Metal/Vulkan/DX12）** | `<= 2.3 MiB` | **`2.09 MiB`**（`2,188,560 bytes`） |
+| **4K（`4096×4096`）多通道 PBR GPU 合成（预热）** | 百毫秒级 | **`187 – 531 ms` 核心预设 GPU 内核**（8 通道 `lacquered_carbon_emissive` `513 ms`） |
+| **非正方形 Trim Sheet（`2048×1024` 8 通道 PBR）** | 全管线支持 | **`117.44 ms` GPU 合成**（`100/100 PASS`，支持 PNG/EXR/`.glb`） |
+| **过程化节点算子库（CPU↔GPU 数值一致性 `< 0.015` MAE）** | Substance 级 | **33 个 100% 四方连续节点**（含 `edge_detect`、`splatter`、`slope_blur`、JFA `bevel` 等） |
+| **声明式 `.rgm` DSL Token 占用** | `< 1,000` tokens | **10 套旗舰 AAA 预设均在 `202 – 607` tokens** |
+| **自动化测试覆盖（零警告）** | 全面加固 | **56 项测试全绿**（48 项单元测试 + 8 项端到端集成测试，双架构 0 Clippy 警告） |
+| **确定性 PBR 物理与无缝审计** | 自动化 | **10/10 预设全满分 `100/100`**（支持 6~8 通道与非正方形贴图） |
+| **MCP 协议集成** | 精简 5 工具 stdio | `rugor_describe`, `rugor_generate`, `rugor_eval`, `rugor_preview`, `rugor_patch` |
+
+---
+
+## 视觉展示（由 Rugor 内置 Cook-Torrance GGX 光追器直接渲染）
+
+| 清漆发光碳纤维（Clearcoat + Emissive） | 剥落油漆工业钢板（`edge_detect` + `splatter`） | 风化青苔红砖墙 |
+| :---: | :---: | :---: |
+| ![lacquered_carbon_emissive](./examples/showcase/lacquered_carbon_emissive_ball.png) | ![chipped_painted_metal](./examples/showcase/chipped_painted_metal_ball.png) | ![weathered_brick](./examples/showcase/weathered_brick_ball.png) |
+| **锈蚀铆钉钢板** | **航天级 2×2 斜纹碳纤维** | **潮湿青苔鹅卵石** |
+| ![rusty_steel](./examples/showcase/rusty_steel_ball.png) | ![carbon_fiber](./examples/showcase/carbon_fiber_ball.png) | ![mossy_cobblestone](./examples/showcase/mossy_cobblestone_ball.png) |
+| **人字拼橡木地板** | **倒角拉丝金六角砖** | **CNC 精密拉丝钛金属** |
+| ![herringbone_parquet](./examples/showcase/herringbone_parquet_ball.png) | ![hex_gold_tiles](./examples/showcase/hex_gold_tiles_ball.png) | ![brushed_titanium](./examples/showcase/brushed_titanium_ball.png) |
+| **剥落裂纹混凝土** | **8 通道扩展联系表（含自发光与清漆）** | **2×2 四方无缝平铺验证** |
+| ![cracked_concrete](./examples/showcase/cracked_concrete_ball.png) | ![lacquered_contact](./examples/showcase/lacquered_carbon_emissive_contact.png) | ![hex_tiled](./examples/showcase/hex_gold_tiles_tiled2x2.png) |
+
+---
+
+## 快速开始
+
+### 1. 编译双档极简二进制
+
+```bash
+# 完整 GPU 计算版（wgpu Metal/Vulkan/DX12）-> ~2.09 MiB
+cargo build --profile release-lite --features gpu
+
+# 零 GPU 纯 CPU 多核 SIMD 轻量版 -> ~589 KB
+cargo build --profile release-lite --no-default-features
+```
+
+### 2. 生成 4K PBR 贴图 / 非正方形 Trim Sheet + OpenEXR + glTF 2.0 `.glb`
+
+```bash
+# 标准 4K 正方形材质（含 32-bit OpenEXR 与内置光追预览球）
+./target/release-lite/rugor generate --preset weathered_brick -r 4096 -o ./out/brick --exr --preview
+
+# 8 通道扩展材质（含 Emissive 自发光 + Clearcoat 清漆）与 2048x1024 非正方形 Trim Sheet
+./target/release-lite/rugor generate --preset lacquered_carbon_emissive -r 2048x1024 -o ./out/carbon_trim --exr
+# 或使用显式 --width / --height 参数：
+./target/release-lite/rugor generate --preset chipped_painted_metal --width 2048 --height 1024 -o ./out/metal_trim
+```
+
+输出产物：
+- 核心 6 通道 PNG：`*_albedo.png`（sRGB）、`*_normal.png`（OpenGL `+Y` 或 DirectX `-Y`）、`*_roughness.png`、`*_metallic.png`、`*_height.png`（**16-bit 零阶梯高度图**）、`*_ao.png`、`*_orm.png`（R=AO, G=Roughness, B=Metallic）
+- 扩展 PBR 通道（当 `.rgm` 的 `output` 块声明时自动导出）：`*_emissive.png`（sRGB）、`*_clearcoat.png`（8-bit 灰度）
+- 无损 HDR OpenEXR（`--exr`）：所有启用通道对应的 32-bit float OpenEXR 2.0（ZIPS 压缩）
+- Khronos glTF 2.0 `.glb`（`*_sphere.glb`）：含解析 `TANGENT`、嵌入式 PBR 贴图，自动支持 `emissiveTexture` 与 `KHR_materials_clearcoat` 扩展
+- `*_manifest.json`：分辨率、执行后端、耗时及完整文件清单
+
+### 3. 渲染内置 Cook-Torrance GGX 工作室材质球与通道联系表
+
+```bash
+./target/release-lite/rugor preview --preset lacquered_carbon_emissive -r 1024 --size 512 -o ./out/preview
+```
+
+内置微光追器支持 **12 步线性细化视差遮蔽（POM）**、**三点柔光箱 HDRI IBL**、**电介质 Clearcoat 清漆独立高光瓣（IOR 1.5）**、**HDR 自发光辉光**以及 ACES Filmic 色调映射。
+
+### 4. 确定性 PBR 物理与无缝审计（`eval --autofix`）
+
+```bash
+./target/release-lite/rugor eval -i examples/broken_demo.rgm --autofix --write-fixed ./out/fixed.rgm
+```
+
+单次确定性检查并自动修复图谱（`15/100 [FAIL] -> 100/100 [PASS]`）：
+- **全通道四方无缝审计**：覆盖 6~8 个通道的边界回绕 MSE 与内部步长异常比（`SEAM_DISCONTINUITY` → `seam_fix`）
+- **切线空间法线合法性**：单位长度误差与 `+Z` 半球检查（`NORMAL_NON_UNIT` / `NORMAL_INVERTED_Z` → `normal_normalize`）
+- **物理反照率校准**：电介质线性亮度 `[0.018..0.88]` 与金属导体 F0 `>= 0.42`（`ALBEDO_*` → `pbr_clamp`）
+- **GGX 粗糙度与 AO 下限保护**：防止微表面镜面火点（`ROUGHNESS_BELOW_GGX_FLOOR` / `AO_CRUSHED_ZERO` → `math(clamp)`）
+
+### 5. 紧凑 `.rgm` 声明式材质 DSL（支持非正方形、扩展通道与 33 个节点）
+
+```rgm
+material "lacquered_carbon_emissive" {
+  res: 2048x1024
+  normal_format: opengl
+  seed: 901
+
+  weave_h = weave(pattern=twill, threads_x=28, threads_y=28, width=0.9, arch=0.72, twist=0.22, gap=0.03)
+  cells = tile_gen(pattern=hex, tiles_x=4, tiles_y=6, mortar=0.045, bevel=0.04, rand_height=0.0)
+  grooves = histogram_scan(src=cells, position=0.24, contrast=0.88, invert=1)
+  pulse = fbm(mode=simplex, scale=5, octaves=3, gain=0.5, seed=17)
+  em_mask = blend(a=grooves, b=pulse, mode=mul, opacity=0.95)
+  em_core = levels(src=em_mask, in_low=0.18, in_high=0.72, out_low=0.0, out_high=1.0)
+  height = blend(a=weave_h, b=grooves, mode=sub, opacity=0.52)
+  normal = height_to_normal(src=height, strength=3.6, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.02, directions=8, steps=6, strength=1.1)
+  carbon_col = color_ramp(src=weave_h, stops=[0:#2c2f35, 0.4:#3b3f47, 0.78:#4e545f, 1:#626a77])
+  channel_col = color(#283742)
+  albedo = blend(a=carbon_col, b=channel_col, mask=grooves, mode=mix)
+  rough_c = levels(src=weave_h, in_low=0.1, in_high=0.95, out_low=0.34, out_high=0.18)
+  rough_g = constant(0.22)
+  roughness = blend(a=rough_c, b=rough_g, mask=grooves, mode=mix)
+  metallic = levels(src=weave_h, in_low=0.3, in_high=0.95, out_low=0.08, out_high=0.24)
+  emissive = color_ramp(src=em_core, stops=[0:#000000, 0.25:#043852, 0.65:#00b8e6, 1:#8cf6ff])
+  cc_body = constant(0.95)
+  cc_groove = constant(0.15)
+  clearcoat = blend(a=cc_body, b=cc_groove, mask=grooves, mode=mix)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+    emissive: emissive
+    clearcoat: clearcoat
+  }
+}
+```
+
+### 6. 精简 5 工具 MCP Stdio 服务器（适配 Claude、Cursor、Windsurf、Antigravity）
+
+```bash
+./target/release-lite/rugor mcp
+```
+
+同时支持 LSP `Content-Length` 帧封装与 NDJSON JSON-RPC 2.0：
+1. `rugor_describe` — 查询全部 33 个过程化节点算子、参数规格、后端状态与 10 套 AAA 预设
+2. `rugor_generate` — 支持正方形与非正方形（`width`/`height` 或 `res: "2048x1024"`）6~8 通道 PBR 贴图及 EXR/`.glb` 导出
+3. `rugor_eval` — 确定性无缝与 PBR 物理审计，支持 `autofix: true` 自动修复并返回补丁后的 `.rgm` DSL
+4. `rugor_preview` — 渲染 GGX 材质球（含清漆高光与自发光）、2×2 无缝平铺图与 6/8 通道联系表
+5. `rugor_patch` — 语义化局部修改 `<node>.<param>`、`res`、`seed` 或 `output.emissive`/`output.clearcoat`
+
+---
+
+## 进阶文档
+
+- [英文主文档 (`README.md`)](./README.md)
+- [竞品分析 (`COMPETITOR_ANALYSIS.md`)](./COMPETITOR_ANALYSIS.md)
+- [系统架构 (`ARCHITECTURE.md`)](./ARCHITECTURE.md)
+- [基准测试报告 (`BENCHMARKS.md`)](./BENCHMARKS.md)
+- [自主工程迭代日志 (`ITERATION_LOG.md`)](./ITERATION_LOG.md)
+
+## 开源协议
+
+采用 MIT 或 Apache-2.0 双重许可。

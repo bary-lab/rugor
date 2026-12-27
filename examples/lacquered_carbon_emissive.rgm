@@ -1,0 +1,37 @@
+material "lacquered_carbon_emissive" {
+  res: 1024
+  normal_format: opengl
+  seed: 901
+
+  weave_h = weave(pattern=twill, threads_x=28, threads_y=28, width=0.9, arch=0.72, twist=0.22, gap=0.03)
+  cells = tile_gen(pattern=hex, tiles_x=4, tiles_y=6, mortar=0.045, bevel=0.04, rand_height=0.0)
+  grooves = histogram_scan(src=cells, position=0.24, contrast=0.88, invert=1)
+  pulse = fbm(mode=simplex, scale=5, octaves=3, gain=0.5, seed=17)
+  em_mask = blend(a=grooves, b=pulse, mode=mul, opacity=0.95)
+  em_core = levels(src=em_mask, in_low=0.18, in_high=0.72, out_low=0.0, out_high=1.0)
+  height = blend(a=weave_h, b=grooves, mode=sub, opacity=0.52)
+  normal = height_to_normal(src=height, strength=3.6, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.02, directions=8, steps=6, strength=1.1)
+  carbon_col = color_ramp(src=weave_h, stops=[0.0:#2c2f35, 0.4:#3b3f47, 0.78:#4e545f, 1.0:#626a77])
+  channel_col = color(#283742)
+  albedo = blend(a=carbon_col, b=channel_col, mask=grooves, mode=mix)
+  rough_c = levels(src=weave_h, in_low=0.1, in_high=0.95, out_low=0.34, out_high=0.18)
+  rough_g = constant(0.22)
+  roughness = blend(a=rough_c, b=rough_g, mask=grooves, mode=mix)
+  metallic = levels(src=weave_h, in_low=0.3, in_high=0.95, out_low=0.08, out_high=0.24)
+  emissive = color_ramp(src=em_core, stops=[0.0:#000000, 0.25:#043852, 0.65:#00b8e6, 1.0:#8cf6ff])
+  cc_body = constant(0.95)
+  cc_groove = constant(0.15)
+  clearcoat = blend(a=cc_body, b=cc_groove, mask=grooves, mode=mix)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+    emissive: emissive
+    clearcoat: clearcoat
+  }
+}

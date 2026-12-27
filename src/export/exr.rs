@@ -140,3 +140,41 @@ fn encode_exr_channels(width: u32, height: u32, channels: &[(&str, &[f32])]) -> 
 
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_exr_scalar_header_magic_and_scanline_offsets_non_square() {
+        let (w, h) = (32u32, 16u32);
+        let data: Vec<f32> = (0..(w * h) as usize).map(|i| i as f32 / (w * h) as f32).collect();
+        let exr = encode_exr_scalar_f32(w, h, &data);
+        assert_eq!(u32::from_le_bytes(exr[0..4].try_into().unwrap()), 20000630);
+        assert_eq!(u32::from_le_bytes(exr[4..8].try_into().unwrap()), 2);
+        // Header must contain channel "Y", compression, and dataWindow
+        assert!(exr.windows(8).any(|win| win == b"channels"));
+        assert!(exr.windows(10).any(|win| win == b"dataWindow"));
+        // Verify dataWindow box2i encodes (0, 0, w-1, h-1)
+        let mut expected_box = [0u8; 16];
+        expected_box[8..12].copy_from_slice(&((w - 1) as i32).to_le_bytes());
+        expected_box[12..16].copy_from_slice(&((h - 1) as i32).to_le_bytes());
+        assert!(exr.windows(16).any(|win| win == expected_box));
+    }
+
+    #[test]
+    fn test_exr_rgb_channels_alphabetical_bgr_order() {
+        let rgba = vec![[0.8f32, 0.4, 0.2, 1.0]; 16 * 8];
+        let exr = encode_exr_rgb_f32(16, 8, &rgba);
+        assert_eq!(u32::from_le_bytes(exr[0..4].try_into().unwrap()), 20000630);
+        // Find chlist payload after "channels\0chlist\0" + 4-byte len
+        let needle = b"channels\0chlist\0";
+        let pos = exr.windows(needle.len()).position(|w| w == needle).unwrap();
+        let payload_start = pos + needle.len() + 4;
+        // Each channel entry is name\0 (2 bytes) + 16 bytes metadata = 18 bytes
+        assert_eq!(exr[payload_start], b'B');
+        assert_eq!(exr[payload_start + 18], b'G');
+        assert_eq!(exr[payload_start + 36], b'R');
+        assert_eq!(exr[payload_start + 54], 0);
+    }
+}

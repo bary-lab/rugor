@@ -442,3 +442,69 @@ impl<'a> Parser<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_json_roundtrip_primitives_and_nested() {
+        let v = JsonValue::obj(vec![
+            ("null", JsonValue::Null),
+            ("bool_t", JsonValue::b(true)),
+            ("bool_f", JsonValue::b(false)),
+            ("int", JsonValue::i(-42)),
+            ("float", JsonValue::n(3.25)),
+            ("str", JsonValue::s("hello \"world\"\nline2\\tab\t")),
+            ("arr", JsonValue::arr(vec![JsonValue::i(1), JsonValue::i(2), JsonValue::i(3)])),
+        ]);
+        let compact = v.to_json_string();
+        let pretty = v.to_json_pretty();
+        assert_eq!(parse_json(&compact).unwrap(), v);
+        assert_eq!(parse_json(&pretty).unwrap(), v);
+    }
+
+    #[test]
+    fn test_json_unicode_and_scientific_numbers() {
+        let parsed = parse_json(r#"{"e":1.5e-2,"neg":-2.5e3,"u":"\u0041\u4e2d","emoji":"\ud83d\ude80"}"#).unwrap();
+        assert!((parsed.get("e").unwrap().as_f64().unwrap() - 0.015).abs() < 1e-9);
+        assert!((parsed.get("neg").unwrap().as_f64().unwrap() + 2500.0).abs() < 1e-9);
+        assert_eq!(parsed.get("u").unwrap().as_str(), Some("A中"));
+        assert_eq!(parsed.get("emoji").unwrap().as_str(), Some("🚀"));
+    }
+
+    #[test]
+    fn test_json_rejects_malformed_inputs() {
+        for bad in [
+            "",
+            "{",
+            "[1, 2",
+            "{\"a\": 1} trailing",
+            "\"unterminated",
+            "tru",
+            "{\"a\": \\x}",
+            "{\"k\" 1}",
+        ] {
+            assert!(parse_json(bad).is_err(), "expected error for bad JSON: {bad}");
+        }
+    }
+
+    #[test]
+    fn test_json_non_finite_number_serializes_as_null() {
+        let v = JsonValue::obj(vec![("nan", JsonValue::n(f64::NAN)), ("inf", JsonValue::n(f64::INFINITY))]);
+        let s = v.to_json_string();
+        assert_eq!(s, r#"{"nan":null,"inf":null}"#);
+    }
+
+    #[test]
+    fn test_json_accessors_type_safety() {
+        let v = parse_json(r#"{"s":"x","n":7,"neg":-3,"b":true,"a":[1]}"#).unwrap();
+        assert_eq!(v.get("s").unwrap().as_str(), Some("x"));
+        assert_eq!(v.get("n").unwrap().as_u64(), Some(7));
+        assert_eq!(v.get("neg").unwrap().as_u64(), None);
+        assert_eq!(v.get("neg").unwrap().as_i64(), Some(-3));
+        assert_eq!(v.get("b").unwrap().as_bool(), Some(true));
+        assert_eq!(v.get("a").unwrap().as_array().unwrap().len(), 1);
+        assert!(v.get("missing").is_none());
+    }
+}

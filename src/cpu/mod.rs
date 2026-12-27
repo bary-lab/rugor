@@ -9,8 +9,9 @@ use crate::cpu::noise::{
     FbmMode, VoronoiMode,
 };
 use crate::cpu::patterns::{
-    eval_aniso_scratch, eval_gradient, eval_shape, eval_tile_gen, eval_weave, ScratchMode,
-    TileOutput, TileParams, TilePattern, WeavePattern,
+    eval_aniso_scratch, eval_gradient, eval_shape, eval_splatter, eval_tile_gen, eval_weave,
+    ScratchMode, SplatterBlend, SplatterParams, SplatterPattern, TileOutput, TileParams,
+    TilePattern, WeavePattern,
 };
 use crate::dsl::{ArgVal, MaterialGraph, NodeDef};
 use crate::image::{ColorBuf, NodeBuf, NormalFormat, PbrMaps, ScalarBuf};
@@ -18,11 +19,16 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 pub fn evaluate_cpu(graph: &MaterialGraph, res_override: Option<u32>) -> Result<PbrMaps, String> {
+    evaluate_cpu_dims(graph, res_override.map(|r| (r, r)))
+}
+
+pub fn evaluate_cpu_dims(
+    graph: &MaterialGraph,
+    dims_override: Option<(u32, u32)>,
+) -> Result<PbrMaps, String> {
     let t0 = Instant::now();
     let order = graph.topo_order()?;
-    let res = res_override.unwrap_or(graph.res);
-    let w = res;
-    let h = res;
+    let (w, h) = dims_override.unwrap_or((graph.width, graph.height));
     let live = graph.live_nodes();
 
     let mut bufs: HashMap<String, NodeBuf> = HashMap::with_capacity(order.len());
@@ -47,6 +53,14 @@ pub fn evaluate_cpu(graph: &MaterialGraph, res_override: Option<u32>) -> Result<
     let metallic = get(&graph.output.metallic)?.as_scalar();
     let height = get(&graph.output.height)?.as_scalar();
     let ao = get(&graph.output.ao)?.as_scalar();
+    let emissive = match graph.output.emissive {
+        Some(ref id) => Some(get(id)?.as_color()),
+        None => None,
+    };
+    let clearcoat = match graph.output.clearcoat {
+        Some(ref id) => Some(get(id)?.as_scalar()),
+        None => None,
+    };
 
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     Ok(PbrMaps {
@@ -60,6 +74,8 @@ pub fn evaluate_cpu(graph: &MaterialGraph, res_override: Option<u32>) -> Result<
         metallic,
         height,
         ao,
+        emissive,
+        clearcoat,
         backend: "cpu-simd".to_string(),
         compute_ms: ms,
         kernel_ms: ms,
@@ -207,6 +223,35 @@ fn eval_node(
             Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
                 eval_shape(u, v, &kind, sides, rx, ry, radius, roundness, falloff, rot)
             })))
+        }
+        "splatter" => {
+            let params = SplatterParams {
+                pattern: SplatterPattern::from_str(node.get_str("pattern", "splat")),
+                count: node.get_u32("count", node.get_u32("grid", 6)),
+                layers: node.get_u32("layers", 2),
+                scale: node.get_f32("scale", 0.42),
+                scale_var: node.get_f32("scale_var", 0.45),
+                rot_var: node.get_f32("rot_var", 1.0),
+                lum_var: node.get_f32("lum_var", 0.35),
+                jitter: node.get_f32("jitter", 0.85),
+                density: node.get_f32("density", 0.85),
+                softness: node.get_f32("softness", 0.15),
+                blend_mode: SplatterBlend::from_str(node.get_str("blend_mode", "max")),
+                seed,
+            };
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_splatter(u, v, &params)
+            })))
+        }
+        "edge_detect" => {
+            let src = req_scalar(node, "src", bufs)?;
+            let width_f = node.get_f32("width", 0.008);
+            let strength = node.get_f32("strength", 2.5);
+            let roundness = node.get_f32("roundness", 0.5);
+            let mode = node.get_str("mode", "sobel");
+            Ok(NodeBuf::Scalar(filters::edge_detect(
+                &src, width_f, strength, roundness, mode,
+            )))
         }
         "dir_warp" => {
             let src = req_node(node, "src", bufs)?;

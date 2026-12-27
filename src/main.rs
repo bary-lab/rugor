@@ -1,11 +1,11 @@
 //! Rugor CLI — Zero-dependency command-line interface & MCP server for procedural 4K PBR synthesis.
 
 use rugor::audit::{audit_pbr_maps, autofix_graph};
-use rugor::dsl::{all_op_specs, parse_rgm, MaterialGraph};
+use rugor::dsl::{all_op_specs, parse_res_spec, parse_rgm, MaterialGraph};
 use rugor::export::{export_pbr_maps, sanitize_name, ExportOptions};
 use rugor::presets::{find_preset, PRESETS};
 use rugor::preview::{render_contact_sheet_png, render_material_ball_png, render_tiled_2x2_png};
-use rugor::{evaluate, EvalBackend};
+use rugor::{evaluate, evaluate_dims, EvalBackend};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -21,9 +21,9 @@ USAGE:
   rugor <COMMAND> [OPTIONS]
 
 COMMANDS:
-  generate  Evaluate .rgm or --preset and export 6-channel PBR maps (PNG/EXR/ORM/.glb)
+  generate  Evaluate .rgm or --preset and export 6-to-8-ch PBR maps (PNG/EXR/ORM/.glb)
   eval      Run deterministic PBR physics & seamless-MSE audit (with optional --autofix)
-  preview   Render Cook-Torrance GGX raytraced studio material ball + 2x2 tiled & 6-ch sheets
+  preview   Render Cook-Torrance GGX raytraced studio material ball + 2x2 tiled & contact sheets
   patch     Semantically patch parameters (<node>.<param>=<val>) in a .rgm graph
   bench     Benchmark 1K/2K/4K PBR synthesis speed across GPU & CPU SIMD backends
   presets   List built-in AAA procedural PBR presets (use --dump <id> to print .rgm DSL)
@@ -33,9 +33,11 @@ COMMANDS:
 
 COMMON OPTIONS:
   -i, --input <file.rgm>   Input .rgm material graph
-  --preset <id>            Use built-in preset (e.g. weathered_brick, rusty_steel, carbon_fiber)
+  --preset <id>            Use built-in preset (e.g. weathered_brick, lacquered_carbon_emissive)
   -o, --out <dir>          Output directory (default: ./out)
-  -r, --res <px>           Override square texture resolution (64..8192, e.g. 1024, 2048, 4096)
+  -r, --res <px|WxH>       Override resolution (e.g. 1024, 4096, or trim-sheet 2048x1024)
+  --width <px>             Explicit output width (64..8192, for non-square trim sheets)
+  --height <px>            Explicit output height (64..8192, for non-square trim sheets)
   --backend <auto|gpu|cpu> Execution backend (default: auto)
   --exr                    Export lossless 32-bit float OpenEXR channels
   --no-glb                 Skip Khronos glTF 2.0 .glb material sphere export
@@ -100,6 +102,28 @@ fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
+fn parse_dims_flags(args: &[String], graph: &MaterialGraph) -> Result<Option<(u32, u32)>, String> {
+    let res_dims = flag_val(args, "-r", "--res")
+        .map(|s| parse_res_spec(&s))
+        .transpose()?;
+    let w_flag = flag_val(args, "", "--width")
+        .map(|s| s.parse::<u32>().map_err(|_| format!("invalid --width '{s}'")))
+        .transpose()?;
+    let h_flag = flag_val(args, "", "--height")
+        .map(|s| s.parse::<u32>().map_err(|_| format!("invalid --height '{s}'")))
+        .transpose()?;
+    if res_dims.is_none() && w_flag.is_none() && h_flag.is_none() {
+        return Ok(None);
+    }
+    let (base_w, base_h) = res_dims.unwrap_or((graph.width, graph.height));
+    let w = w_flag.unwrap_or(base_w);
+    let h = h_flag.unwrap_or(base_h);
+    if !(64..=8192).contains(&w) || !(64..=8192).contains(&h) {
+        return Err("width and height must be between 64 and 8192".to_string());
+    }
+    Ok(Some((w, h)))
+}
+
 fn run() -> Result<(), String> {
     let argv: Vec<String> = env::args().collect();
     if argv.len() < 2 || matches!(argv[1].as_str(), "-h" | "--help" | "help") {
@@ -146,9 +170,7 @@ fn run() -> Result<(), String> {
         }
         "generate" => {
             let graph = load_graph(rest)?;
-            let res = flag_val(rest, "-r", "--res")
-                .map(|s| s.parse::<u32>().map_err(|_| format!("invalid res '{s}'")))
-                .transpose()?;
+            let dims = parse_dims_flags(rest, &graph)?;
             let backend = flag_val(rest, "", "--backend")
                 .map(|s| EvalBackend::from_str_name(&s))
                 .transpose()?
@@ -164,7 +186,7 @@ fn run() -> Result<(), String> {
                     .unwrap_or(1024),
             };
 
-            let maps = evaluate(&graph, res, backend)?;
+            let maps = evaluate_dims(&graph, dims, backend)?;
             let audit = audit_pbr_maps(&maps);
             let summary = export_pbr_maps(&maps, &out_dir, &opts)?;
 
@@ -202,17 +224,14 @@ fn run() -> Result<(), String> {
         }
         "eval" => {
             let graph = load_graph(rest)?;
-            let res = flag_val(rest, "-r", "--res")
-                .map(|s| s.parse::<u32>().map_err(|_| format!("invalid res '{s}'")))
-                .transpose()?
-                .or(Some(512));
+            let dims = parse_dims_flags(rest, &graph)?.or(Some((512, 512)));
             let backend = flag_val(rest, "", "--backend")
                 .map(|s| EvalBackend::from_str_name(&s))
                 .transpose()?
                 .unwrap_or(EvalBackend::Auto);
             let autofix = has_flag(rest, "--autofix");
 
-            let maps = evaluate(&graph, res, backend)?;
+            let maps = evaluate_dims(&graph, dims, backend)?;
             let before = audit_pbr_maps(&maps);
 
             if !autofix {
@@ -228,7 +247,7 @@ fn run() -> Result<(), String> {
             }
 
             let (fixed_graph, patches) = autofix_graph(&graph, &before);
-            let fixed_maps = evaluate(&fixed_graph, res, backend)?;
+            let fixed_maps = evaluate_dims(&fixed_graph, dims, backend)?;
             let after = audit_pbr_maps(&fixed_maps);
 
             if let Some(out_rgm) = flag_val(rest, "", "--write-fixed") {
@@ -266,9 +285,7 @@ fn run() -> Result<(), String> {
         }
         "preview" => {
             let graph = load_graph(rest)?;
-            let res = flag_val(rest, "-r", "--res")
-                .map(|s| s.parse::<u32>().map_err(|_| format!("invalid res '{s}'")))
-                .transpose()?;
+            let dims = parse_dims_flags(rest, &graph)?;
             let size: u32 = flag_val(rest, "", "--size")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(512);
@@ -279,7 +296,7 @@ fn run() -> Result<(), String> {
             let out_dir = PathBuf::from(flag_val(rest, "-o", "--out").unwrap_or_else(|| "out".to_string()));
             fs::create_dir_all(&out_dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
 
-            let maps = evaluate(&graph, res, backend)?;
+            let maps = evaluate_dims(&graph, dims, backend)?;
             let prefix = sanitize_name(&maps.name);
             let t0 = Instant::now();
             let ball_path = out_dir.join(format!("{prefix}_ball.png"));
@@ -370,8 +387,8 @@ fn print_audit(r: &rugor::audit::AuditReport) {
     println!(
         "Material: {} ({}x{}) | Score: {}/100 [{}]",
         r.material,
-        r.resolution,
-        r.resolution,
+        r.width,
+        r.height,
         r.score,
         if r.passed { "PASS" } else { "FAIL" }
     );

@@ -381,12 +381,12 @@ pub fn bevel(src: &ScalarBuf, distance: f32, smoothness: f32, profile: &str) -> 
     let mut col_in = vec![0.0f32; h];
     let mut col_out = vec![0.0f32; h];
     for x in 0..w {
-        for y in 0..h {
-            col_in[y] = horiz[y * w + x];
+        for (y, slot) in col_in.iter_mut().enumerate() {
+            *slot = horiz[y * w + x];
         }
         edt_1d_periodic(&col_in, &mut col_out);
-        for y in 0..h {
-            g[y * w + x] = col_out[y].sqrt();
+        for (y, &dist2) in col_out.iter().enumerate() {
+            g[y * w + x] = dist2.sqrt();
         }
     }
 
@@ -459,6 +459,65 @@ pub fn gaussian_blur(src: &ScalarBuf, radius: f32) -> ScalarBuf {
             acc += tmp.data[sy * w + x as usize] * wt;
         }
         acc
+    })
+}
+
+/// Substance-grade periodic Edge Detect filter (`sobel`, `laplacian`, `morph` / `outline`).
+/// Extracts crisp or softened edge masks from height/tile/shape maps for chipped paint, edge wear, and panel seams.
+pub fn edge_detect(
+    src: &ScalarBuf,
+    width_frac: f32,
+    strength: f32,
+    roundness: f32,
+    mode: &str,
+) -> ScalarBuf {
+    let w = src.width;
+    let h = src.height;
+    let r = (width_frac.clamp(0.001, 0.05) * w.max(h) as f32).round().max(1.0) as i32;
+    let gain = strength.clamp(0.1, 20.0);
+    let rnd = roundness.clamp(0.0, 1.0);
+    // Higher roundness softens contrast via gamma; lower roundness sharpens edges
+    let gamma = 0.35 + rnd * 1.3;
+    let mode_code: u8 = match mode.to_ascii_lowercase().as_str() {
+        "laplacian" | "ridge" => 1,
+        "morph" | "outline" | "morphological" => 2,
+        _ => 0, // sobel
+    };
+
+    parallel_rows_scalar(w, h, |x, y| {
+        let xi = x as i32;
+        let yi = y as i32;
+        let tl = src.get_wrap(xi - r, yi - r);
+        let t = src.get_wrap(xi, yi - r);
+        let tr = src.get_wrap(xi + r, yi - r);
+        let l = src.get_wrap(xi - r, yi);
+        let c = src.get_wrap(xi, yi);
+        let ri = src.get_wrap(xi + r, yi);
+        let bl = src.get_wrap(xi - r, yi + r);
+        let b = src.get_wrap(xi, yi + r);
+        let br = src.get_wrap(xi + r, yi + r);
+
+        let raw = match mode_code {
+            1 => {
+                // Absolute 8-neighbor Laplacian
+                let avg = (tl + t + tr + l + ri + bl + b + br) * 0.125;
+                (c - avg).abs() * 2.4 * gain
+            }
+            2 => {
+                // Morphological gradient: dilation - erosion across 3x3 ring of radius r
+                let hi = tl.max(t).max(tr).max(l).max(c).max(ri).max(bl).max(b).max(br);
+                let lo = tl.min(t).min(tr).min(l).min(c).min(ri).min(bl).min(b).min(br);
+                (hi - lo) * gain
+            }
+            _ => {
+                // Periodic Sobel gradient magnitude
+                let gx = (tr + 2.0 * ri + br - tl - 2.0 * l - bl) * 0.25;
+                let gy = (bl + 2.0 * b + br - tl - 2.0 * t - tr) * 0.25;
+                (gx * gx + gy * gy).sqrt() * gain
+            }
+        };
+
+        raw.clamp(0.0, 1.0).powf(gamma).clamp(0.0, 1.0)
     })
 }
 
@@ -830,9 +889,9 @@ pub fn color_ramp(
                 stops[stops.len() - 1].1
             } else {
                 let mut res = stops[0].1;
-                for i in 0..stops.len() - 1 {
-                    let (p0, c0) = stops[i];
-                    let (p1, c1) = stops[i + 1];
+                for win in stops.windows(2) {
+                    let (p0, c0) = win[0];
+                    let (p1, c1) = win[1];
                     if t >= p0 && t <= p1 {
                         let f = ((t - p0) / (p1 - p0).max(1e-6)).clamp(0.0, 1.0);
                         res = [
@@ -1142,5 +1201,153 @@ pub fn seam_fix(src: &NodeBuf, width_frac: f32) -> NodeBuf {
                 data: out,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_square_buf(w: u32, h: u32) -> ScalarBuf {
+        let mut buf = ScalarBuf::new(w, h, 0.0);
+        for y in (h / 4)..(3 * h / 4) {
+            for x in (w / 4)..(3 * w / 4) {
+                buf.data[(y * w + x) as usize] = 1.0;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn test_edge_detect_all_modes_on_flat_and_step() {
+        let flat = ScalarBuf::new(32, 32, 0.5);
+        let sq = synthetic_square_buf(64, 64);
+        for mode in ["sobel", "laplacian", "morph"] {
+            let ef = edge_detect(&flat, 0.02, 3.0, 0.5, mode);
+            assert!(ef.data.iter().all(|&v| v < 1e-5), "flat input should yield 0 edge in {mode}");
+
+            let es = edge_detect(&sq, 0.02, 3.0, 0.4, mode);
+            let center = es.get_wrap(32, 32);
+            let border = es.get_wrap(16, 32);
+            assert!(border > 0.5, "mode {mode} missed square border: border={border}");
+            assert!(center < 0.05, "mode {mode} fired in flat center: center={center}");
+            assert!(es.data.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        }
+    }
+
+    #[test]
+    fn test_height_to_normal_unit_length_and_opengl_vs_directx() {
+        let mut slope = ScalarBuf::new(32, 32, 0.0);
+        for y in 0..32 {
+            for x in 0..32 {
+                // Periodic wave along Y
+                let v = (y as f32 / 32.0 * TAU).sin() * 0.5 + 0.5;
+                slope.data[(y * 32 + x) as usize] = v;
+            }
+        }
+        let gl = height_to_normal(&slope, 4.0, "scharr", NormalFormat::OpenGl);
+        let dx = height_to_normal(&slope, 4.0, "scharr", NormalFormat::DirectX);
+        for (p_gl, p_dx) in gl.data.iter().zip(dx.data.iter()) {
+            let nx = p_gl[0] * 2.0 - 1.0;
+            let ny = p_gl[1] * 2.0 - 1.0;
+            let nz = p_gl[2] * 2.0 - 1.0;
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            assert!((len - 1.0).abs() < 1e-4, "normal non-unit: {len}");
+            assert!(nz > 0.0);
+            // OpenGL +Y vs DirectX -Y must be exact Y mirror
+            assert!(((p_gl[1] + p_dx[1]) - 1.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn test_height_to_ao_flat_vs_cavity() {
+        let flat = ScalarBuf::new(32, 32, 0.5);
+        let ao_flat = height_to_ao(&flat, 0.08, 8, 6, 1.2, 0.01);
+        assert!(ao_flat.data.iter().all(|&v| (v - 1.0).abs() < 1e-5));
+
+        let mut pit = ScalarBuf::new(64, 64, 0.9);
+        for y in 29..35 {
+            for x in 29..35 {
+                pit.data[y * 64 + x] = 0.05;
+            }
+        }
+        let ao_pit = height_to_ao(&pit, 0.14, 8, 6, 1.5, 0.01);
+        assert!(ao_pit.get_wrap(32, 32) < 0.70, "pit center must be occluded, got {}", ao_pit.get_wrap(32, 32));
+        assert!(ao_pit.get_wrap(0, 0) > 0.95, "flat rim should stay unoccluded");
+    }
+
+    #[test]
+    fn test_bevel_and_gaussian_blur_periodic() {
+        let sq = synthetic_square_buf(64, 64);
+        let bev = bevel(&sq, 0.15, 0.0, "round");
+        assert!(bev.get_wrap(32, 32) > 0.9, "interior should reach full bevel height");
+        assert!(bev.get_wrap(0, 0) < 0.01, "outside should stay 0");
+        assert!(bev.get_wrap(18, 32) > 0.1 && bev.get_wrap(18, 32) < 0.95);
+
+        let blurred = gaussian_blur(&sq, 0.03);
+        assert!(blurred.get_wrap(16, 32) > 0.2 && blurred.get_wrap(16, 32) < 0.8);
+    }
+
+    #[test]
+    fn test_histogram_levels_curve_and_math_ops() {
+        let mut ramp = ScalarBuf::new(32, 1, 0.0);
+        for x in 0..32 {
+            ramp.data[x] = x as f32 / 31.0;
+        }
+        let hs = histogram_scan(&ramp, 0.5, 0.9, false);
+        assert!(hs.data[0] < 0.01 && hs.data[31] > 0.99);
+        let hr = histogram_range(&ramp, 0.4, 0.5);
+        assert!((hr.data[0] - 0.3).abs() < 1e-4 && (hr.data[31] - 0.7).abs() < 1e-4);
+        let lv = levels(&ramp, 0.0, 1.0, 2.0, 0.2, 0.8);
+        assert!((lv.data[0] - 0.2).abs() < 1e-4 && (lv.data[31] - 0.8).abs() < 1e-4);
+        let cv = curve(&ramp, vec![(0.0, 0.1), (0.5, 0.8), (1.0, 0.9)]);
+        assert!((cv.data[0] - 0.1).abs() < 1e-3 && (cv.data[31] - 0.9).abs() < 1e-3);
+
+        let clamped = math_op(&ramp, None, "clamp", 0.0, 0.25, 0.75);
+        assert!(clamped.data.iter().all(|&v| (0.25..=0.75).contains(&v)));
+    }
+
+    #[test]
+    fn test_blend_modes_color_ramp_transform_and_invert() {
+        let a = NodeBuf::Scalar(ScalarBuf::new(16, 16, 0.3));
+        let b = NodeBuf::Scalar(ScalarBuf::new(16, 16, 0.7));
+        let mask = ScalarBuf::new(16, 16, 0.5);
+        for mode in [
+            "mix", "add", "sub", "mul", "screen", "overlay", "min", "max", "soft_light", "height_blend",
+        ] {
+            let out = blend(&a, &b, Some(&mask), 1.0, mode, 0.2).as_scalar();
+            assert!(out.data.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        }
+
+        let cr = color_ramp(
+            &ScalarBuf::new(8, 8, 0.5),
+            vec![(0.0, [0.0, 0.0, 0.0]), (1.0, [1.0, 0.5, 0.25])],
+            0.0,
+            1.0,
+            1.0,
+        );
+        assert!((cr.data[0][0] - 0.5).abs() < 1e-4);
+
+        let inv = invert(&a).as_scalar();
+        assert!((inv.data[0] - 0.7).abs() < 1e-5);
+
+        let tr = transform(&a, 0.25, 0.5, 2.0, 2.0, 1).as_scalar();
+        assert!((tr.data[0] - 0.3).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_pbr_clamp_and_normal_normalize_repairs() {
+        let dark_die = ColorBuf::new(8, 8, [0.001, 0.001, 0.001, 1.0]);
+        let met = ScalarBuf::new(8, 8, 0.0);
+        let fixed = pbr_clamp(&dark_die, Some(&met), 0.03, 0.85);
+        assert!(fixed.data[0][0] >= 0.029);
+
+        let bad_nrm = ColorBuf::new(8, 8, [0.1, 0.1, 0.1, 1.0]);
+        let fixed_nrm = normal_normalize(&bad_nrm, 0.25);
+        let nx = fixed_nrm.data[0][0] * 2.0 - 1.0;
+        let ny = fixed_nrm.data[0][1] * 2.0 - 1.0;
+        let nz = fixed_nrm.data[0][2] * 2.0 - 1.0;
+        assert!(((nx * nx + ny * ny + nz * nz).sqrt() - 1.0).abs() < 1e-4);
+        assert!(nz > 0.18, "normalized positive Z expected > 0.18, got {nz}");
     }
 }

@@ -217,8 +217,8 @@ fn simplex_4d(x: f32, y: f32, z: f32, w: f32, seed: u32) -> f32 {
 
 fn torus_simplex(u: f32, v: f32, scale: f32, seed: u32) -> f32 {
     let r = max(scale, 0.25) / TAU;
-    let au = u * TAU;
-    let av = v * TAU;
+    let au = fract1(u) * TAU;
+    let av = fract1(v) * TAU;
     return simplex_4d(cos(au) * r, sin(au) * r, cos(av) * r, sin(av) * r, seed);
 }
 
@@ -1176,4 +1176,153 @@ fn op_pack_rmah(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.y * P.dims.x + gid.x;
     // in_s0 = roughness, in_s1 = metallic, in_s2 = ao
     out_c[idx] = pack_rgba(vec4<f32>(in_s0[idx], in_s1[idx], in_s2[idx], 1.0));
+}
+
+// ---------- Substance Splatter (Periodic Multi-Instance Tile/Decal Splatter) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_splatter(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let u = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let v = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let pat = P.dims.w;
+    let n = i32(clamp(P.u_extra.x, 2u, 32u));
+    let num_layers = clamp(P.u_extra.y, 1u, 4u);
+    let blend_m = P.u_extra.z;
+    let base_scale = clamp(P.p0.x, 0.05, 1.1);
+    let sc_var = clamp(P.p0.y, 0.0, 0.9);
+    let rot_var = clamp(P.p0.z, 0.0, 1.0);
+    let lum_var = clamp(P.p0.w, 0.0, 0.9);
+    let jit = clamp(P.p1.x, 0.0, 1.0) * 0.9;
+    let dens = clamp(P.p1.y, 0.05, 1.0);
+    let soft = clamp(P.p1.z, 0.01, 0.8);
+
+    var acc = 0.0;
+    var best_depth = -1.0;
+    var best_val = 0.0;
+
+    for (var lay = 0u; lay < num_layers; lay = lay + 1u) {
+        let lay_seed = P.dims.z + lay * 7919u;
+        let off_u = hash_f32(hash_u32(lay_seed ^ 0x243f6a88u));
+        let off_v = hash_f32(hash_u32(lay_seed ^ 0x85a308d3u));
+        let gu = fract1(fract1(u) + off_u) * f32(n);
+        let gv = fract1(fract1(v) + off_v) * f32(n);
+        let cx = i32(floor(gu));
+        let cy = i32(floor(gv));
+        let fx = gu - f32(cx);
+        let fy = gv - f32(cy);
+
+        for (var oy = -1; oy <= 1; oy = oy + 1) {
+            for (var ox = -1; ox <= 1; ox = ox + 1) {
+                let nx = rem_i32(cx + ox, n);
+                let ny = rem_i32(cy + oy, n);
+                let h0 = hash2(nx, ny, lay_seed);
+                if (hash_f32(h0) > dens) { continue; }
+                let h1 = hash_u32(h0 + 0x9e3779b9u);
+                let h2 = hash_u32(h1 + 0x85ebca6bu);
+                let h3 = hash_u32(h2 + 0xc2b2ae35u);
+                let h4 = hash_u32(h3 + 0x27d4eb2fu);
+
+                let jx = 0.5 + (hash_f32(h1) - 0.5) * jit;
+                let jy = 0.5 + (hash_f32(h2) - 0.5) * jit;
+                let dx = fx - (f32(ox) + jx);
+                let dy = fy - (f32(oy) + jy);
+                let sc = max(base_scale * (1.0 - sc_var * hash_f32(h3)), 0.02);
+                let bound = sc * 1.65;
+                if (dx * dx + dy * dy > bound * bound) { continue; }
+
+                let ang = hash_f32(h4) * TAU * rot_var;
+                let ca = cos(ang);
+                let sa = sin(ang);
+                let inv_sc = 1.0 / sc;
+                let lx = (dx * ca + dy * sa) * inv_sc;
+                let ly = (-dx * sa + dy * ca) * inv_sc;
+
+                var sd = sqrt(lx * lx + ly * ly) - 1.0;
+                if (pat == 1u) {
+                    // Chip: anisotropic randomly-faceted 4..6-sided polygon flake
+                    let ex = lx * (0.75 + 0.55 * hash_f32(h1));
+                    let ey = ly * (0.75 + 0.55 * hash_f32(h2));
+                    let sides = f32(4u + (h3 % 3u));
+                    let an = PI / sides;
+                    let a = atan2(ey, ex);
+                    let da = a - (floor((a + PI) / (2.0 * an)) * 2.0 * an - PI + an);
+                    sd = sqrt(ex * ex + ey * ey) * cos(da) - 0.78 * cos(an);
+                } else if (pat == 2u) {
+                    // Flake
+                    let ex = lx * 0.55;
+                    let ey = ly * 1.85;
+                    sd = sqrt(ex * ex + ey * ey) - 0.95;
+                } else if (pat == 3u) {
+                    // Circle
+                    sd = sqrt(lx * lx + ly * ly) - 1.0;
+                } else if (pat == 4u) {
+                    // Square
+                    sd = max(abs(lx), abs(ly)) - 0.85;
+                } else if (pat == 5u) {
+                    // Diamond
+                    sd = (abs(lx) + abs(ly)) - 1.0;
+                } else {
+                    // Splat (default 0)
+                    let a = atan2(ly, lx);
+                    let ph1 = hash_f32(h1) * TAU;
+                    let ph2 = hash_f32(h2) * TAU;
+                    let ph3 = hash_f32(h4) * TAU;
+                    let r_mod = 0.76 + 0.22 * cos(a * 3.0 + ph1) + 0.16 * sin(a * 5.0 + ph2) + 0.10 * cos(a * 7.0 + ph3);
+                    sd = sqrt(lx * lx + ly * ly) - r_mod;
+                }
+
+                let m_val = 1.0 - smoothstep(-soft, soft, sd);
+                if (m_val <= 1e-4) { continue; }
+                let lum = 1.0 - lum_var * hash_f32(hash_u32(h4 ^ 0x517cc1b7u));
+                let val = clamp(m_val * lum, 0.0, 1.0);
+
+                if (blend_m == 1u) {
+                    acc = min(acc + val, 1.0);
+                } else if (blend_m == 2u) {
+                    let depth = hash_f32(hash_u32(h0 ^ 0x1b873593u)) + f32(lay) * 0.25;
+                    if (depth > best_depth && m_val > 0.08) {
+                        best_depth = depth;
+                        best_val = val;
+                    }
+                } else {
+                    acc = max(acc, val);
+                }
+            }
+        }
+    }
+
+    out_s[gid.y * P.dims.x + gid.x] = select(acc, best_val, blend_m == 2u);
+}
+
+// ---------- Substance Edge Detect (Sobel / Laplacian / Morphological Outline) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_edge_detect(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let xi = i32(gid.x);
+    let yi = i32(gid.y);
+    let r = max(i32(round(clamp(P.p0.x, 0.001, 0.05) * f32(max(P.dims.x, P.dims.y)))), 1);
+    let gain = clamp(P.p0.y, 0.1, 20.0);
+    let rnd = clamp(P.p0.z, 0.0, 1.0);
+    let gamma_v = 0.35 + rnd * 1.3;
+
+    let tl = s0_wrap(xi - r, yi - r); let t = s0_wrap(xi, yi - r); let tr = s0_wrap(xi + r, yi - r);
+    let l  = s0_wrap(xi - r, yi);     let c = s0_wrap(xi, yi);     let ri = s0_wrap(xi + r, yi);
+    let bl = s0_wrap(xi - r, yi + r); let b = s0_wrap(xi, yi + r); let br = s0_wrap(xi + r, yi + r);
+
+    var raw_e = 0.0;
+    if (P.dims.w == 1u) {
+        let avg = (tl + t + tr + l + ri + bl + b + br) * 0.125;
+        raw_e = abs(c - avg) * 2.4 * gain;
+    } else if (P.dims.w == 2u) {
+        let hi_v = max(max(max(tl, t), max(tr, l)), max(max(c, ri), max(max(bl, b), br)));
+        let lo_v = min(min(min(tl, t), min(tr, l)), min(min(c, ri), min(min(bl, b), br)));
+        raw_e = (hi_v - lo_v) * gain;
+    } else {
+        let gx = (tr + 2.0 * ri + br - tl - 2.0 * l - bl) * 0.25;
+        let gy = (bl + 2.0 * b + br - tl - 2.0 * t - tr) * 0.25;
+        raw_e = sqrt(gx * gx + gy * gy) * gain;
+    }
+    out_s[gid.y * P.dims.x + gid.x] = clamp(pow(clamp(raw_e, 0.0, 1.0), gamma_v), 0.0, 1.0);
 }

@@ -5,12 +5,12 @@ use rugor::json::{parse_json, JsonValue};
 use rugor::mcp::handle_jsonrpc;
 use rugor::presets::{find_preset, PRESETS};
 use rugor::preview::{render_contact_sheet_png, render_material_ball_png, render_tiled_2x2_png};
-use rugor::{evaluate, EvalBackend};
+use rugor::{evaluate, evaluate_dims, EvalBackend};
 use std::fs;
 
 #[test]
 fn test_all_presets_token_budget_roundtrip_and_audit() {
-    assert!(PRESETS.len() >= 8);
+    assert!(PRESETS.len() >= 10);
     for p in PRESETS {
         let g = parse_rgm(p.dsl).unwrap_or_else(|e| panic!("preset '{}' failed parse: {e}", p.id));
         let tok = g.estimated_tokens();
@@ -65,7 +65,9 @@ fn test_every_generator_and_filter_op_seamless() {
   a1 = aniso_scratch(mode=crosshatch, scale=18)
   g1 = gradient(mode=radial, scale=2)
   sh = shape(kind=polygon, sides=5, repeat_x=4, repeat_y=4, radius=0.32)
+  sp = splatter(pattern=chip, count=6, layers=2, scale=0.4, density=0.75, blend_mode=height)
 
+  ed = edge_detect(src=t1, width=0.015, strength=2.5, roundness=0.5, mode=morph)
   dw = dir_warp(src=t1, warp_map=p2, intensity=0.03, angle=45)
   sb = slope_blur(src=dw, slope=p1, intensity=0.015, samples=6, mode=blur)
   hs = histogram_scan(src=sh, position=0.45, contrast=0.7)
@@ -77,8 +79,11 @@ fn test_every_generator_and_filter_op_seamless() {
   iv = invert(src=g1)
   m1 = math(a=a1, b=hr, op=max)
   hb = blend(a=sb, b=bl, mask=cv, mode=height_blend, contrast=0.25)
-  h_all = blend(a=hb, b=m1, mode=soft_light, opacity=0.3)
+  h_sp = blend(a=hb, b=sp, mode=overlay, opacity=0.12)
+  h_all = blend(a=h_sp, b=m1, mode=soft_light, opacity=0.3)
   height = blend(a=h_all, b=tr, mode=overlay, opacity=0.15)
+  em_col = color_ramp(src=ed, stops=[0.0:#000000, 1.0:#00d8ff])
+  cc_map = levels(src=ed, in_low=0.0, in_high=1.0, out_low=0.9, out_high=0.2)
 
   normal = height_to_normal(src=height, strength=3.5, kernel=sobel)
   ao = height_to_ao(src=height, radius=0.03, directions=8, steps=6, strength=1.1)
@@ -98,6 +103,8 @@ fn test_every_generator_and_filter_op_seamless() {
     metallic: metallic
     height: height
     ao: ao
+    emissive: em_col
+    clearcoat: cc_map
   }
 }
 "#;
@@ -123,36 +130,56 @@ fn test_every_generator_and_filter_op_seamless() {
 
 #[test]
 fn test_cpu_gpu_parity() {
-    #[cfg(feature = "gpu")]
-    assert!(
-        rugor::gpu::is_available(),
-        "GPU feature enabled but wgpu GPU initialization failed! backend={}",
-        rugor::gpu::backend_label()
-    );
+    let mae = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .sum::<f32>()
+            / a.len() as f32
+    };
+    let mae_col = |a: &[[f32; 4]], b: &[[f32; 4]]| -> f32 {
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| {
+                ((x[0] - y[0]).abs() + (x[1] - y[1]).abs() + (x[2] - y[2]).abs()) / 3.0
+            })
+            .sum::<f32>()
+            / a.len() as f32
+    };
+
     if !rugor::gpu::is_available() {
+        // On headless Linux CI (no hardware Vulkan adapter), wgpu cleanly falls back to cpu-simd.
+        // On macOS with GPU feature enabled outside headless CI, require Metal GPU availability.
+        #[cfg(all(feature = "gpu", target_os = "macos"))]
+        if std::env::var("CI").is_err() {
+            panic!(
+                "GPU feature enabled on macOS but Metal GPU initialization failed! backend={}",
+                rugor::gpu::backend_label()
+            );
+        }
+        eprintln!(
+            "SKIP GPU parity: no hardware GPU adapter available (backend={}); verifying CPU fallback determinism.",
+            rugor::gpu::backend_label()
+        );
+        let g = parse_rgm(find_preset("chipped_painted_metal").unwrap().dsl).unwrap();
+        let r1 = evaluate(&g, Some(128), EvalBackend::Auto).unwrap();
+        let r2 = evaluate(&g, Some(128), EvalBackend::Cpu).unwrap();
+        assert_eq!(mae(&r1.height.data, &r2.height.data), 0.0);
+        assert_eq!(mae_col(&r1.albedo.data, &r2.albedo.data), 0.0);
         return;
     }
-    for preset_id in ["weathered_brick", "rusty_steel", "carbon_fiber", "brushed_titanium"] {
+
+    for preset_id in [
+        "weathered_brick",
+        "rusty_steel",
+        "carbon_fiber",
+        "brushed_titanium",
+        "lacquered_carbon_emissive",
+        "chipped_painted_metal",
+    ] {
         let g = parse_rgm(find_preset(preset_id).unwrap().dsl).unwrap();
         let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).unwrap();
         let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).unwrap();
-
-        let mae = |a: &[f32], b: &[f32]| -> f32 {
-            a.iter()
-                .zip(b.iter())
-                .map(|(x, y)| (x - y).abs())
-                .sum::<f32>()
-                / a.len() as f32
-        };
-        let mae_col = |a: &[[f32; 4]], b: &[[f32; 4]]| -> f32 {
-            a.iter()
-                .zip(b.iter())
-                .map(|(x, y)| {
-                    ((x[0] - y[0]).abs() + (x[1] - y[1]).abs() + (x[2] - y[2]).abs()) / 3.0
-                })
-                .sum::<f32>()
-                / a.len() as f32
-        };
 
         let h_mae = mae(&cpu.height.data, &gpu.height.data);
         let a_mae = mae_col(&cpu.albedo.data, &gpu.albedo.data);
@@ -164,6 +191,14 @@ fn test_cpu_gpu_parity() {
             h_mae < 0.015 && a_mae < 0.015 && n_mae < 0.025 && r_mae < 0.015 && ao_mae < 0.02,
             "CPU/GPU parity drift on {preset_id}: h={h_mae:.4} a={a_mae:.4} n={n_mae:.4} r={r_mae:.4} ao={ao_mae:.4}"
         );
+        if let (Some(ce), Some(ge)) = (&cpu.emissive, &gpu.emissive) {
+            let e_mae = mae_col(&ce.data, &ge.data);
+            assert!(e_mae < 0.015, "CPU/GPU emissive parity drift on {preset_id}: {e_mae:.4}");
+        }
+        if let (Some(cc), Some(gc)) = (&cpu.clearcoat, &gpu.clearcoat) {
+            let c_mae = mae(&cc.data, &gc.data);
+            assert!(c_mae < 0.015, "CPU/GPU clearcoat parity drift on {preset_id}: {c_mae:.4}");
+        }
     }
 }
 
@@ -417,4 +452,60 @@ fn test_seam_discontinuity_detected_and_cured() {
         "seam_fix must eliminate SEAM_DISCONTINUITY, got {:?}",
         cured.issues
     );
+}
+
+#[test]
+fn test_non_square_trim_sheet_and_extended_pbr_pipeline() {
+    let g = parse_rgm(find_preset("lacquered_carbon_emissive").unwrap().dsl).unwrap();
+    let maps = evaluate_dims(&g, Some((256, 128)), EvalBackend::Auto).unwrap();
+    assert_eq!((maps.width, maps.height_px), (256, 128));
+    assert!(maps.emissive.is_some());
+    assert!(maps.clearcoat.is_some());
+
+    let report = audit_pbr_maps(&maps);
+    assert!(
+        report.passed && report.score == 100,
+        "non-square extended preset audit failed: {}/100 {:?}",
+        report.score,
+        report.issues
+    );
+
+    if rugor::gpu::is_available() {
+        let cpu = evaluate_dims(&g, Some((256, 128)), EvalBackend::Cpu).unwrap();
+        let gpu = evaluate_dims(&g, Some((256, 128)), EvalBackend::Gpu).unwrap();
+        let h_mae = cpu
+            .height
+            .data
+            .iter()
+            .zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / cpu.height.data.len() as f32;
+        assert!(h_mae < 0.015, "non-square CPU/GPU height drift: {h_mae:.5}");
+    }
+
+    let tmp_dir = std::env::temp_dir().join("rugor_test_ext_trim");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let opts = ExportOptions {
+        png: true,
+        exr: true,
+        orm: true,
+        glb: true,
+        glb_max_res: 256,
+    };
+    let summary = export_pbr_maps(&maps, &tmp_dir, &opts).unwrap();
+    assert!(tmp_dir.join("lacquered_carbon_emissive_emissive.png").exists());
+    assert!(tmp_dir.join("lacquered_carbon_emissive_clearcoat.png").exists());
+    assert!(tmp_dir.join("lacquered_carbon_emissive_emissive.exr").exists());
+    assert!(tmp_dir.join("lacquered_carbon_emissive_clearcoat.exr").exists());
+    assert!(summary.files.len() >= 19);
+
+    // Verify 4x2 extended contact sheet & raytraced clearcoat+emissive ball
+    let sheet = render_contact_sheet_png(&maps, 64);
+    assert_eq!(u32::from_be_bytes(sheet[16..20].try_into().unwrap()), 256); // 4 * 64
+    assert_eq!(u32::from_be_bytes(sheet[20..24].try_into().unwrap()), 128); // 2 * 64
+    let ball = render_material_ball_png(&maps, 128);
+    assert_eq!(&ball[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let _ = fs::remove_dir_all(&tmp_dir);
 }

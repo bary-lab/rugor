@@ -60,6 +60,8 @@ mod inner {
         st_nrm: wgpu::Buffer,
         st_rma: wgpu::Buffer,
         st_hgt: wgpu::Buffer,
+        st_emi: Option<wgpu::Buffer>,
+        st_cc: Option<wgpu::Buffer>,
     }
 
     struct GpuContext {
@@ -306,13 +308,19 @@ mod inner {
         graph: &MaterialGraph,
         res_override: Option<u32>,
     ) -> Result<PbrMaps, String> {
+        evaluate_gpu_dims(graph, res_override.map(|r| (r, r)))
+    }
+
+    /// Evaluate the full PBR node graph on GPU with optional non-square `(width, height)` override.
+    pub fn evaluate_gpu_dims(
+        graph: &MaterialGraph,
+        dims_override: Option<(u32, u32)>,
+    ) -> Result<PbrMaps, String> {
         let ctx = get_ctx()?;
         let t0 = Instant::now();
 
         let order = graph.topo_order()?;
-        let res = res_override.unwrap_or(graph.res);
-        let w = res;
-        let h = res;
+        let (w, h) = dims_override.unwrap_or((graph.width, graph.height));
         let live = graph.live_nodes();
 
         // Filter topological order to live nodes
@@ -322,7 +330,7 @@ mod inner {
             .collect();
 
         // Compute last consumer step for buffer liveness pooling
-        let out_ids: HashSet<&str> = [
+        let mut out_ids: HashSet<&str> = [
             graph.output.albedo.as_str(),
             graph.output.normal.as_str(),
             graph.output.roughness.as_str(),
@@ -332,6 +340,12 @@ mod inner {
         ]
         .into_iter()
         .collect();
+        if let Some(ref em) = graph.output.emissive {
+            out_ids.insert(em.as_str());
+        }
+        if let Some(ref cc) = graph.output.clearcoat {
+            out_ids.insert(cc.as_str());
+        }
 
         let mut last_use: HashMap<&str, usize> = HashMap::new();
         for (step, &node_idx) in active_indices.iter().enumerate() {
@@ -442,6 +456,14 @@ mod inner {
         let met_s = ensure_scalar(&graph.output.metallic, &slots, &mut pool, &mut dispatches)?;
         let hgt_s = ensure_scalar(&graph.output.height, &slots, &mut pool, &mut dispatches)?;
         let ao_s = ensure_scalar(&graph.output.ao, &slots, &mut pool, &mut dispatches)?;
+        let emi_c = match graph.output.emissive {
+            Some(ref id) => Some(ensure_color(id, &slots, &mut pool, &mut dispatches)?),
+            None => None,
+        };
+        let cc_s = match graph.output.clearcoat {
+            Some(ref id) => Some(ensure_scalar(id, &slots, &mut pool, &mut dispatches)?),
+            None => None,
+        };
 
         // Pack (roughness, metallic, ao) into one compact f16 RGBA buffer for fast 4K readback!
         let rma_c = pool.alloc_c();
@@ -468,20 +490,21 @@ mod inner {
         let s_bytes = px_count * 4;
         let c_bytes = px_count * 8;
 
+        let mk_staging = |label: &str, size: u64| {
+            ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+        };
+
         let mut cache_guard = ctx.buf_cache.lock().unwrap();
         let need_rebuild = match cache_guard.as_ref() {
             Some(c) => c.w != w || c.h != h,
             None => true,
         };
         if need_rebuild {
-            let mk_staging = |label: &str, size: u64| {
-                ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(label),
-                    size,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                })
-            };
             *cache_guard = Some(CachedBuffers {
                 w,
                 h,
@@ -491,9 +514,17 @@ mod inner {
                 st_nrm: mk_staging("st-normal", c_bytes),
                 st_rma: mk_staging("st-rma", c_bytes),
                 st_hgt: mk_staging("st-height", s_bytes),
+                st_emi: None,
+                st_cc: None,
             });
         }
         let cached = cache_guard.as_mut().unwrap();
+        if emi_c.is_some() && cached.st_emi.is_none() {
+            cached.st_emi = Some(mk_staging("st-emissive", c_bytes));
+        }
+        if cc_s.is_some() && cached.st_cc.is_none() {
+            cached.st_cc = Some(mk_staging("st-clearcoat", s_bytes));
+        }
         while cached.s_bufs.len() < pool.scalar_total {
             let i = cached.s_bufs.len();
             cached.s_bufs.push(ctx.device.create_buffer(&wgpu::BufferDescriptor {
@@ -518,6 +549,8 @@ mod inner {
         let st_nrm = &cached.st_nrm;
         let st_rma = &cached.st_rma;
         let st_hgt = &cached.st_hgt;
+        let st_emi = cached.st_emi.as_ref();
+        let st_cc = cached.st_cc.as_ref();
 
         // Pack all dispatch uniforms into ONE contiguous buffer
         let mut uni_bytes = vec![0u8; (dispatches.len().max(1) as u64 * UNIFORM_STRIDE) as usize];
@@ -626,19 +659,33 @@ mod inner {
         encoder.copy_buffer_to_buffer(&c_bufs[nrm_c], 0, st_nrm, 0, c_bytes);
         encoder.copy_buffer_to_buffer(&c_bufs[rma_c], 0, st_rma, 0, c_bytes);
         encoder.copy_buffer_to_buffer(&s_bufs[hgt_s], 0, st_hgt, 0, s_bytes);
+        if let (Some(ec), Some(buf)) = (emi_c, st_emi) {
+            encoder.copy_buffer_to_buffer(&c_bufs[ec], 0, buf, 0, c_bytes);
+        }
+        if let (Some(cs), Some(buf)) = (cc_s, st_cc) {
+            encoder.copy_buffer_to_buffer(&s_bufs[cs], 0, buf, 0, s_bytes);
+        }
 
         ctx.queue.submit(std::iter::once(encoder.finish()));
 
-        // Map all 4 staging buffers concurrently & poll once!
+        // Map all staging buffers concurrently & poll once!
         let sl_alb = st_alb.slice(..);
         let sl_nrm = st_nrm.slice(..);
         let sl_rma = st_rma.slice(..);
         let sl_hgt = st_hgt.slice(..);
+        let sl_emi = emi_c.and_then(|_| st_emi.map(|b| b.slice(..)));
+        let sl_cc = cc_s.and_then(|_| st_cc.map(|b| b.slice(..)));
 
         sl_alb.map_async(wgpu::MapMode::Read, |_| {});
         sl_nrm.map_async(wgpu::MapMode::Read, |_| {});
         sl_rma.map_async(wgpu::MapMode::Read, |_| {});
         sl_hgt.map_async(wgpu::MapMode::Read, |_| {});
+        if let Some(ref sl) = sl_emi {
+            sl.map_async(wgpu::MapMode::Read, |_| {});
+        }
+        if let Some(ref sl) = sl_cc {
+            sl.map_async(wgpu::MapMode::Read, |_| {});
+        }
 
         ctx.device
             .poll(wgpu::PollType::wait_indefinitely())
@@ -657,6 +704,20 @@ mod inner {
         let v_hgt = sl_hgt
             .get_mapped_range()
             .map_err(|e| format!("map height failed: {e}"))?;
+        let v_emi = match sl_emi {
+            Some(ref sl) => Some(
+                sl.get_mapped_range()
+                    .map_err(|e| format!("map emissive failed: {e}"))?,
+            ),
+            None => None,
+        };
+        let v_cc = match sl_cc {
+            Some(ref sl) => Some(
+                sl.get_mapped_range()
+                    .map_err(|e| format!("map clearcoat failed: {e}"))?,
+            ),
+            None => None,
+        };
 
         let n_px = (w as usize) * (h as usize);
         let (albedo_data, normal_data, (rough_data, metal_data, ao_data), height_data) =
@@ -684,14 +745,48 @@ mod inner {
                 )
             });
 
+        let emissive = v_emi.as_ref().map(|buf| ColorBuf {
+            width: w,
+            height: h,
+            data: unpack_f16_rgba_fast(buf, n_px),
+        });
+        let clearcoat = v_cc.as_ref().map(|buf| {
+            let mut cc = Vec::with_capacity(n_px);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    buf.as_ptr(),
+                    cc.as_mut_ptr() as *mut u8,
+                    n_px * 4,
+                );
+                cc.set_len(n_px);
+            }
+            ScalarBuf {
+                width: w,
+                height: h,
+                data: cc,
+            }
+        });
+
         drop(v_alb);
         drop(v_nrm);
         drop(v_rma);
         drop(v_hgt);
+        drop(v_emi);
+        drop(v_cc);
         st_alb.unmap();
         st_nrm.unmap();
         st_rma.unmap();
         st_hgt.unmap();
+        if emi_c.is_some()
+            && let Some(buf) = st_emi
+        {
+            buf.unmap();
+        }
+        if cc_s.is_some()
+            && let Some(buf) = st_cc
+        {
+            buf.unmap();
+        }
 
         Ok(PbrMaps {
             name: graph.name.clone(),
@@ -728,6 +823,8 @@ mod inner {
                 height: h,
                 data: ao_data,
             },
+            emissive,
+            clearcoat,
             backend: ctx.backend_name.clone(),
             compute_ms: t0.elapsed().as_secs_f64() * 1000.0,
             kernel_ms,
@@ -796,19 +893,25 @@ mod inner {
             let src0 = &raw[0..r0.len() * 8];
             let src1 = &raw[r0.len() * 8..n_px * 8];
             s.spawn(move || {
-                for i in 0..r0.len() {
-                    let o = i * 8;
-                    r0[i].write(f16_to_f32(u16::from_le_bytes([src0[o], src0[o + 1]])));
-                    m0[i].write(f16_to_f32(u16::from_le_bytes([src0[o + 2], src0[o + 3]])));
-                    a0[i].write(f16_to_f32(u16::from_le_bytes([src0[o + 4], src0[o + 5]])));
+                for ((r, m), (a, px)) in r0
+                    .iter_mut()
+                    .zip(m0.iter_mut())
+                    .zip(a0.iter_mut().zip(src0.chunks_exact(8)))
+                {
+                    r.write(f16_to_f32(u16::from_le_bytes([px[0], px[1]])));
+                    m.write(f16_to_f32(u16::from_le_bytes([px[2], px[3]])));
+                    a.write(f16_to_f32(u16::from_le_bytes([px[4], px[5]])));
                 }
             });
             s.spawn(move || {
-                for i in 0..r1.len() {
-                    let o = i * 8;
-                    r1[i].write(f16_to_f32(u16::from_le_bytes([src1[o], src1[o + 1]])));
-                    m1[i].write(f16_to_f32(u16::from_le_bytes([src1[o + 2], src1[o + 3]])));
-                    a1[i].write(f16_to_f32(u16::from_le_bytes([src1[o + 4], src1[o + 5]])));
+                for ((r, m), (a, px)) in r1
+                    .iter_mut()
+                    .zip(m1.iter_mut())
+                    .zip(a1.iter_mut().zip(src1.chunks_exact(8)))
+                {
+                    r.write(f16_to_f32(u16::from_le_bytes([px[0], px[1]])));
+                    m.write(f16_to_f32(u16::from_le_bytes([px[2], px[3]])));
+                    a.write(f16_to_f32(u16::from_le_bytes([px[4], px[5]])));
                 }
             });
         });
@@ -1089,6 +1192,53 @@ mod inner {
                     node.get_f32("rotation", 0.0),
                 ];
                 Ok(push_s("op_shape", params, None, None, None, None, pool, dispatches))
+            }
+            "splatter" => {
+                params.dims[3] = match node.get_str("pattern", "splat").to_ascii_lowercase().as_str() {
+                    "chip" | "chips" | "spall" => 1,
+                    "flake" | "flakes" | "splinter" => 2,
+                    "circle" | "dot" | "drop" => 3,
+                    "square" | "box" | "tile" => 4,
+                    "diamond" | "shard" => 5,
+                    _ => 0,
+                };
+                params.u_extra[0] = node.get_u32("count", node.get_u32("grid", 6));
+                params.u_extra[1] = node.get_u32("layers", 2);
+                params.u_extra[2] = match node.get_str("blend_mode", "max").to_ascii_lowercase().as_str() {
+                    "add" => 1,
+                    "height" | "depth" | "overlap" => 2,
+                    _ => 0,
+                };
+                params.p0 = [
+                    node.get_f32("scale", 0.42),
+                    node.get_f32("scale_var", 0.45),
+                    node.get_f32("rot_var", 1.0),
+                    node.get_f32("lum_var", 0.35),
+                ];
+                params.p1 = [
+                    node.get_f32("jitter", 0.85),
+                    node.get_f32("density", 0.85),
+                    node.get_f32("softness", 0.15),
+                    0.0,
+                ];
+                Ok(push_s("op_splatter", params, None, None, None, None, pool, dispatches))
+            }
+            "edge_detect" => {
+                let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
+                params.dims[3] = match node.get_str("mode", "sobel").to_ascii_lowercase().as_str() {
+                    "laplacian" | "ridge" => 1,
+                    "morph" | "outline" | "morphological" => 2,
+                    _ => 0,
+                };
+                params.p0 = [
+                    node.get_f32("width", 0.008),
+                    node.get_f32("strength", 2.5),
+                    node.get_f32("roundness", 0.5),
+                    0.0,
+                ];
+                let out = push_s("op_edge_detect", params, Some(s0), None, None, None, pool, dispatches);
+                if let Some(t) = t0 { pool.free_s(t); }
+                Ok(out)
             }
             "dir_warp" => {
                 let src_id = node.get_ref("src").ok_or("dir_warp requires src")?;
@@ -1574,7 +1724,7 @@ mod inner {
 }
 
 #[cfg(feature = "gpu")]
-pub use inner::{backend_label, evaluate_gpu, is_available};
+pub use inner::{backend_label, evaluate_gpu, evaluate_gpu_dims, is_available};
 
 #[cfg(not(feature = "gpu"))]
 pub fn is_available() -> bool {
@@ -1590,6 +1740,14 @@ pub fn backend_label() -> String {
 pub fn evaluate_gpu(
     _graph: &crate::dsl::MaterialGraph,
     _res_override: Option<u32>,
+) -> Result<crate::image::PbrMaps, String> {
+    Err("built in lite mode without GPU support".to_string())
+}
+
+#[cfg(not(feature = "gpu"))]
+pub fn evaluate_gpu_dims(
+    _graph: &crate::dsl::MaterialGraph,
+    _dims_override: Option<(u32, u32)>,
 ) -> Result<crate::image::PbrMaps, String> {
     Err("built in lite mode without GPU support".to_string())
 }

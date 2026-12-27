@@ -204,7 +204,7 @@ impl NodeBuf {
     }
 }
 
-/// Complete 6-channel PBR texture set produced by the engine.
+/// Complete 6-to-8-channel PBR texture set produced by the engine.
 #[derive(Debug, Clone)]
 pub struct PbrMaps {
     pub name: String,
@@ -223,6 +223,10 @@ pub struct PbrMaps {
     pub height: ScalarBuf,
     /// Linear ambient occlusion [0, 1].
     pub ao: ScalarBuf,
+    /// Optional linear RGB emissive map [0, 1] (sRGB on PNG/glTF, linear in EXR).
+    pub emissive: Option<ColorBuf>,
+    /// Optional linear clearcoat intensity map [0, 1] (`KHR_materials_clearcoat` in glTF).
+    pub clearcoat: Option<ScalarBuf>,
     /// Execution backend name ("gpu-metal", "gpu-vulkan", "cpu-simd", etc.)
     pub backend: String,
     /// Total synthesis time (compute + readback) in milliseconds.

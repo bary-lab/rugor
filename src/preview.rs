@@ -123,6 +123,29 @@ fn cook_torrance_direct(
     diff.add(spec).mul3(light_col).mul(ndl)
 }
 
+/// Dielectric Clearcoat GGX specular lobe (IOR 1.5 -> F0 = 0.04, smooth lacquer roughness).
+fn clearcoat_direct(n_cc: V3, v: V3, l: V3, light_col: V3, cc_intensity: f32, cc_rough: f32) -> V3 {
+    let ndl = n_cc.dot(l).max(0.0);
+    if ndl <= 1e-5 || cc_intensity <= 1e-4 {
+        return V3(0.0, 0.0, 0.0);
+    }
+    let ndv = n_cc.dot(v).max(1e-4);
+    let h = v.add(l).norm();
+    let ndh = n_cc.dot(h).max(0.0);
+    let hdv = h.dot(v).max(0.0);
+
+    let r = cc_rough.clamp(0.04, 0.5);
+    let a = r * r;
+    let a2 = a * a;
+    let denom_d = ndh * ndh * (a2 - 1.0) + 1.0;
+    let d_ggx = a2 / (PI * denom_d * denom_d).max(1e-6);
+    let k = (r + 1.0) * (r + 1.0) * 0.125;
+    let g = (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
+    let f = 0.04 + 0.96 * (1.0 - hdv).powi(5);
+    let spec = (d_ggx * g * f) / (4.0 * ndv * ndl).max(1e-5);
+    light_col.mul(spec * ndl * cc_intensity)
+}
+
 #[inline]
 fn aces_filmic(x: f32) -> f32 {
     let a = 2.51;
@@ -293,7 +316,37 @@ pub fn render_material_ball_png(maps: &PbrMaps, size: u32) -> Vec<u8> {
                                         .mul(ao)
                                         .add(f_ibl.mul3(pref).mul(spec_ao));
 
-                                    lo.add(ibl)
+                                    let mut total = lo.add(ibl);
+
+                                    // Optional Clearcoat dielectric lacquer lobe (smooth surface over micro-normal!)
+                                    if let Some(ref cc_buf) = maps.clearcoat {
+                                        let cc = cc_buf.sample_bilinear(u, vv).clamp(0.0, 1.0);
+                                        if cc > 1e-3 {
+                                            let cc_rgh = 0.06f32;
+                                            let n_cc = geo_n.lerp(n, 0.22).norm();
+                                            let ndv_cc = n_cc.dot(v).max(1e-4);
+                                            let f_cc = 0.04 + 0.96 * (1.0 - ndv_cc).powi(5);
+                                            let refl_cc = n_cc.mul(2.0 * ndv_cc).sub(v).norm();
+                                            let cc_ibl = sample_studio_hdri(refl_cc, cc_rgh)
+                                                .mul(f_cc * cc * 1.15);
+                                            let cc_dir = clearcoat_direct(n_cc, v, key_l, key_col, cc, cc_rgh)
+                                                .add(clearcoat_direct(n_cc, v, fill_l, fill_col, cc, cc_rgh))
+                                                .add(clearcoat_direct(n_cc, v, rim_l, rim_col, cc, cc_rgh));
+                                            // Energy-conserving coat attenuation on substrate
+                                            total = total
+                                                .mul(1.0 - cc * f_cc * 0.85)
+                                                .add(cc_ibl)
+                                                .add(cc_dir);
+                                        }
+                                    }
+
+                                    // Optional Emissive self-illumination (HDR radiance before ACES tone map!)
+                                    if let Some(ref em_buf) = maps.emissive {
+                                        let em = em_buf.sample_bilinear(u, vv);
+                                        total = total.add(V3(em[0], em[1], em[2]).mul(2.6));
+                                    }
+
+                                    total
                                 } else if let Some(tp) = t_plane {
                                     // Studio cyclorama matte floor with soft ambient occlusion & key shadow
                                     let p = cam_pos.add(rd.mul(tp));
@@ -357,18 +410,20 @@ pub fn render_tiled_2x2_png(maps: &PbrMaps, size: u32) -> Vec<u8> {
     encode_rgb8(size, size, &rgb)
 }
 
-/// Render a 3x2 6-channel PBR contact sheet (`3*cell x 2*cell`):
-/// Top row: [Albedo | Normal | Roughness]
-/// Bottom row: [Metallic | Height | AO]
+/// Render a 6-channel (3x2) or 8-channel (4x2 when emissive/clearcoat present) PBR contact sheet:
+/// 6-ch: [Albedo | Normal | Roughness] / [Metallic | Height | AO]
+/// 8-ch: [Albedo | Normal | Roughness | Metallic] / [Height | AO | Emissive | Clearcoat]
 pub fn render_contact_sheet_png(maps: &PbrMaps, cell: u32) -> Vec<u8> {
-    let w = (cell * 3) as usize;
+    let extended = maps.emissive.is_some() || maps.clearcoat.is_some();
+    let cols = if extended { 4 } else { 3 };
+    let w = (cell * cols) as usize;
     let h = (cell * 2) as usize;
     let cs = cell as usize;
     let mut rgb = vec![0u8; w * h * 3];
 
     for gy in 0..2 {
-        for gx in 0..3 {
-            let panel = gy * 3 + gx;
+        for gx in 0..(cols as usize) {
+            let panel = gy * (cols as usize) + gx;
             for py in 0..cs {
                 let v = (py as f32 + 0.5) / cs as f32;
                 for px in 0..cs {
@@ -398,8 +453,28 @@ pub fn render_contact_sheet_png(maps: &PbrMaps, cell: u32) -> Vec<u8> {
                             let val = f32_to_u8(maps.height.sample_bilinear(u, v));
                             [val, val, val]
                         }
-                        _ => {
+                        5 => {
                             let val = f32_to_u8(maps.ao.sample_bilinear(u, v));
+                            [val, val, val]
+                        }
+                        6 => {
+                            if let Some(ref em) = maps.emissive {
+                                let c = em.sample_bilinear(u, v);
+                                [
+                                    f32_to_u8(linear_to_srgb(c[0])),
+                                    f32_to_u8(linear_to_srgb(c[1])),
+                                    f32_to_u8(linear_to_srgb(c[2])),
+                                ]
+                            } else {
+                                [0, 0, 0]
+                            }
+                        }
+                        _ => {
+                            let val = maps
+                                .clearcoat
+                                .as_ref()
+                                .map(|cc| f32_to_u8(cc.sample_bilinear(u, v)))
+                                .unwrap_or(0);
                             [val, val, val]
                         }
                     };
@@ -414,5 +489,5 @@ pub fn render_contact_sheet_png(maps: &PbrMaps, cell: u32) -> Vec<u8> {
         }
     }
 
-    encode_rgb8(cell * 3, cell * 2, &rgb)
+    encode_rgb8(cell * cols, cell * 2, &rgb)
 }
