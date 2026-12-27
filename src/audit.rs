@@ -262,6 +262,9 @@ pub fn audit_pbr_maps(maps: &PbrMaps) -> AuditReport {
     if let Some(ref bn) = maps.bent_normal {
         channel_seams.push(("bent_normal", color_seam_metrics(bn)));
     }
+    if let Some(ref an) = maps.anisotropy {
+        channel_seams.push(("anisotropy", scalar_seam_metrics(an)));
+    }
     let mut seam_mse_max = 0.0f64;
     let mut seam_ratio_max = 1.0f64;
     for (ch, (mse, ratio)) in channel_seams {
@@ -505,6 +508,10 @@ pub fn autofix_graph(
                 Some(r) => r,
                 None => continue,
             },
+            "anisotropy" => match fixed.output.anisotropy.clone() {
+                Some(r) => r,
+                None => continue,
+            },
             _ => continue,
         };
         fixed.nodes.push(NodeDef {
@@ -525,6 +532,7 @@ pub fn autofix_graph(
             "emissive" => fixed.output.emissive = Some(fix_id.clone()),
             "clearcoat" => fixed.output.clearcoat = Some(fix_id.clone()),
             "bent_normal" => fixed.output.bent_normal = Some(fix_id.clone()),
+            "anisotropy" => fixed.output.anisotropy = Some(fix_id.clone()),
             _ => {}
         }
         patches.push(format!(
@@ -651,6 +659,7 @@ mod tests {
             emissive: None,
             clearcoat: None,
             bent_normal: None,
+            anisotropy: None,
             backend: "cpu-simd".to_string(),
             compute_ms: 1.0,
             kernel_ms: 1.0,

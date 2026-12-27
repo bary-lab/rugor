@@ -229,6 +229,8 @@ pub struct PbrMaps {
     pub clearcoat: Option<ScalarBuf>,
     /// Optional tangent-space bent normal map encoded in [0, 1]^3 (average unoccluded sky direction).
     pub bent_normal: Option<ColorBuf>,
+    /// Optional linear anisotropy intensity map [0, 1] (for brushed metals, carbon weave, vinyl grooves).
+    pub anisotropy: Option<ScalarBuf>,
     /// Execution backend name ("gpu-metal", "gpu-vulkan", "cpu-simd", etc.)
     pub backend: String,
     /// Total synthesis time (compute + readback) in milliseconds.

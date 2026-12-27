@@ -272,6 +272,7 @@ fn test_export_png_exr_glb_and_preview() {
         glb_max_res: 128,
         html: false,
         mtlx: false,
+        usd: false,
     };
     let summary = export_pbr_maps(&maps, &tmp_dir, &opts).unwrap();
     assert!(summary.files.len() >= 15);
@@ -499,6 +500,7 @@ fn test_non_square_trim_sheet_and_extended_pbr_pipeline() {
         glb_max_res: 256,
         html: false,
         mtlx: false,
+        usd: false,
     };
     let summary = export_pbr_maps(&maps, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("lacquered_carbon_emissive_emissive.png").exists());
@@ -596,6 +598,7 @@ fn test_image_input_multi_engine_pack_and_html_inspector() {
         glb_max_res: 128,
         html: true,
         mtlx: false,
+        usd: false,
     };
     export_pbr_maps(&maps_cpu, &out_all, &opts_all).unwrap();
     assert!(out_all.join("img_pack_test_orm.png").exists());
@@ -623,6 +626,7 @@ fn test_image_input_multi_engine_pack_and_html_inspector() {
         glb_max_res: 128,
         html: false,
         mtlx: false,
+        usd: false,
     };
     export_pbr_maps(&maps_cpu, &out_godot, &opts_godot).unwrap();
     assert!(out_godot.join("img_pack_test_orm.png").exists());
@@ -709,6 +713,7 @@ fn test_bent_normal_multi_dir_warp_parity_and_mtlx_export() {
         glb_max_res: 128,
         html: false,
         mtlx: true,
+        usd: false,
     };
     export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("vfx_bent_mtlx_bent_normal.png").exists());
@@ -819,6 +824,7 @@ fn test_stochastic_tile_delight_gpu_parity_and_photo_to_pbr() {
         glb_max_res: 128,
         html: true,
         mtlx: true,
+        usd: false,
     };
     export_pbr_maps(&maps_cpu, &out_dir, &exp_opts).unwrap();
     assert!(out_dir.join("brick_photo_pbr_sphere.glb").exists());
@@ -867,6 +873,145 @@ fn test_stochastic_tile_delight_gpu_parity_and_photo_to_pbr() {
         Some(100)
     );
     assert!(mcp_out.join("nonseamless_brick_photo.mtlx").exists());
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_spline_stroke_anisotropy_parity_and_usd_export() {
+    let dsl = r#"material "welded_brushed_panel" {
+  res: 128
+  normal_format: opengl
+  seed: 314
+
+  brush = aniso_scratch(mode=linear, scale=48, angle=0, density=0.85, depth=0.3)
+  weld = spline_stroke(points=[0.0:0.5, 0.33:0.74, 0.67:0.26, 1.0:0.5], width=0.055, softness=0.015, repeat=2, closed=0, mode=bezier)
+  trace = spline_stroke(points=[0.2:0.2, 0.8:0.2, 0.8:0.8, 0.2:0.8], width=0.03, softness=0.008, repeat=1, closed=1, mode=polyline)
+  seams = blend(a=weld, b=trace, mode=max, opacity=0.7)
+  height = blend(a=brush, b=seams, mode=add, opacity=0.45)
+  normal = height_to_normal(src=height, strength=3.2, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.025, directions=8, steps=6, strength=1.0)
+  albedo = color_ramp(src=height, stops=[0.0:#9a9ea4, 0.6:#bec3ca, 1.0:#dde1e6])
+  roughness = levels(src=seams, in_low=0.0, in_high=1.0, out_low=0.22, out_high=0.48)
+  metallic = constant(0.95)
+  aniso = levels(src=seams, in_low=0.0, in_high=1.0, out_low=0.85, out_high=0.15)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+    anisotropy: aniso
+  }
+}
+"#;
+
+    let g = parse_rgm(dsl).expect("parse spline_stroke + anisotropy graph");
+    let g_rt = parse_rgm(&g.to_dsl()).expect("roundtrip spline_stroke + anisotropy DSL");
+    assert_eq!(g_rt.output.anisotropy.as_deref(), Some("aniso"));
+
+    let cpu = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu eval");
+    assert!(cpu.anisotropy.is_some());
+    let audit = audit_pbr_maps(&cpu);
+    assert!(
+        audit.passed && audit.score == 100,
+        "spline_stroke + anisotropy audit failed: {}/100 {:?}",
+        audit.score,
+        audit.issues
+    );
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g_rt, Some(128), EvalBackend::Gpu).expect("gpu eval");
+        let h_mae = cpu
+            .height
+            .data
+            .iter()
+            .zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let an_mae = cpu
+            .anisotropy
+            .as_ref()
+            .unwrap()
+            .data
+            .iter()
+            .zip(gpu.anisotropy.as_ref().unwrap().data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / cpu.anisotropy.as_ref().unwrap().data.len() as f32;
+        assert!(h_mae < 0.015, "spline_stroke CPU/GPU height drift: {h_mae:.5}");
+        assert!(an_mae < 0.015, "anisotropy CPU/GPU drift: {an_mae:.5}");
+    }
+
+    // Verify anisotropic GGX raytracer renders cleanly
+    let ball = render_material_ball_png(&cpu, 128);
+    assert_eq!(&ball[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    // Export PNG + EXR + MaterialX + OpenUSD (.usda)
+    let tmp_dir = std::env::temp_dir().join("rugor_test_v140_usd");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let opts = ExportOptions {
+        png: true,
+        exr: true,
+        orm: true,
+        pack: PackTarget::Unreal,
+        glb: false,
+        glb_max_res: 128,
+        html: false,
+        mtlx: true,
+        usd: true,
+    };
+    export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
+    assert!(tmp_dir.join("welded_brushed_panel_anisotropy.png").exists());
+    assert!(tmp_dir.join("welded_brushed_panel_anisotropy.exr").exists());
+    let usda = fs::read_to_string(tmp_dir.join("welded_brushed_panel.usda")).unwrap();
+    assert!(usda.starts_with("#usda 1.0\n"));
+    assert!(usda.contains("UsdPreviewSurface"));
+    assert!(usda.contains("def Mesh \"ShaderBall\""));
+    assert!(usda.contains("@./welded_brushed_panel_anisotropy.png@"));
+    let mtlx = fs::read_to_string(tmp_dir.join("welded_brushed_panel.mtlx")).unwrap();
+    assert!(mtlx.contains("specular_roughness_anisotropy"));
+
+    // Verify MCP rugor_generate with usd: true
+    let mcp_out = tmp_dir.join("mcp_usd");
+    let mcp_resp = handle_jsonrpc(&JsonValue::obj(vec![
+        ("jsonrpc", JsonValue::s("2.0")),
+        ("id", JsonValue::i(140)),
+        ("method", JsonValue::s("tools/call")),
+        (
+            "params",
+            JsonValue::obj(vec![
+                ("name", JsonValue::s("rugor_generate")),
+                (
+                    "arguments",
+                    JsonValue::obj(vec![
+                        ("dsl", JsonValue::s(dsl)),
+                        ("res", JsonValue::i(128)),
+                        ("out_dir", JsonValue::s(mcp_out.display().to_string())),
+                        ("usd", JsonValue::b(true)),
+                    ]),
+                ),
+            ]),
+        ),
+    ]))
+    .unwrap();
+    let mcp_txt = mcp_resp
+        .get("result")
+        .unwrap()
+        .get("content")
+        .unwrap()
+        .as_array()
+        .unwrap()[0]
+        .get("text")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    let mcp_res = parse_json(mcp_txt).unwrap();
+    assert_eq!(mcp_res.get("has_anisotropy").unwrap().as_bool(), Some(true));
+    assert!(mcp_out.join("welded_brushed_panel.usda").exists());
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }

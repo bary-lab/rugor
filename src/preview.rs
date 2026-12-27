@@ -73,15 +73,19 @@ fn sample_studio_hdri(d: V3, roughness: f32) -> V3 {
     env
 }
 
-/// Cook-Torrance GGX microfacet direct lighting contribution.
+/// Cook-Torrance GGX microfacet direct lighting contribution (supports Burley anisotropic GGX).
+#[allow(clippy::too_many_arguments)]
 fn cook_torrance_direct(
     n: V3,
+    t_dir: V3,
+    b_dir: V3,
     v: V3,
     l: V3,
     light_col: V3,
     albedo: V3,
     roughness: f32,
     metallic: f32,
+    anisotropy: f32,
 ) -> V3 {
     let ndl = n.dot(l).max(0.0);
     if ndl <= 1e-5 {
@@ -94,11 +98,21 @@ fn cook_torrance_direct(
 
     let r = roughness.clamp(0.045, 1.0);
     let a = r * r;
-    let a2 = a * a;
+    let aniso = anisotropy.clamp(0.0, 0.95);
 
-    // GGX Normal Distribution Function D
-    let denom_d = ndh * ndh * (a2 - 1.0) + 1.0;
-    let d_ggx = a2 / (PI * denom_d * denom_d).max(1e-6);
+    // Isotropic or Burley Anisotropic GGX Normal Distribution Function D
+    let d_ggx = if aniso > 1e-3 {
+        let ax = (a * (1.0 + aniso)).max(0.002);
+        let ay = (a * (1.0 - aniso)).max(0.002);
+        let tdh = t_dir.dot(h);
+        let bdh = b_dir.dot(h);
+        let term = (tdh * tdh) / (ax * ax) + (bdh * bdh) / (ay * ay) + ndh * ndh;
+        1.0 / (PI * ax * ay * term * term).max(1e-6)
+    } else {
+        let a2 = a * a;
+        let denom_d = ndh * ndh * (a2 - 1.0) + 1.0;
+        a2 / (PI * denom_d * denom_d).max(1e-6)
+    };
 
     // Smith-Schlick-GGX Geometry Term G
     let k = (r + 1.0) * (r + 1.0) * 0.125;
@@ -290,11 +304,18 @@ pub fn render_material_ball_png(maps: &PbrMaps, size: u32) -> Vec<u8> {
                                         .norm();
 
                                     let albedo = V3(alb_s[0], alb_s[1], alb_s[2]);
+                                    let aniso = maps
+                                        .anisotropy
+                                        .as_ref()
+                                        .map(|ab| ab.sample_bilinear(u, vv).clamp(0.0, 0.95))
+                                        .unwrap_or(0.0);
+                                    let t_orth = t_vec.sub(n.mul(n.dot(t_vec))).norm();
+                                    let b_orth = n.cross(t_orth).norm();
 
-                                    // Direct Cook-Torrance GGX from 3 studio lights
-                                    let mut lo = cook_torrance_direct(n, v, key_l, key_col, albedo, rgh, met);
-                                    lo = lo.add(cook_torrance_direct(n, v, fill_l, fill_col, albedo, rgh, met));
-                                    lo = lo.add(cook_torrance_direct(n, v, rim_l, rim_col, albedo, rgh, met));
+                                    // Direct Cook-Torrance GGX (isotropic or Burley anisotropic) from 3 studio lights
+                                    let mut lo = cook_torrance_direct(n, t_orth, b_orth, v, key_l, key_col, albedo, rgh, met, aniso);
+                                    lo = lo.add(cook_torrance_direct(n, t_orth, b_orth, v, fill_l, fill_col, albedo, rgh, met, aniso));
+                                    lo = lo.add(cook_torrance_direct(n, t_orth, b_orth, v, rim_l, rim_col, albedo, rgh, met, aniso));
 
                                     // Image-Based Lighting (IBL) with Split-Sum Schlick Fresnel approximation
                                     let ndv = n.dot(v).max(1e-4);

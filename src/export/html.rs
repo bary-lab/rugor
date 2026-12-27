@@ -402,6 +402,7 @@ mod tests {
             emissive: Some(ColorBuf::new(32, 16, [0.0, 0.5, 0.8, 1.0])),
             clearcoat: Some(ScalarBuf::new(32, 16, 0.8)),
             bent_normal: None,
+            anisotropy: None,
             backend: "cpu-simd".to_string(),
             compute_ms: 1.0,
             kernel_ms: 1.0,

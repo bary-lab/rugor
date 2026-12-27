@@ -46,6 +46,7 @@ COMMON OPTIONS:
   --tile / --no-tile       (from-image) Enable/disable Deliot-Heitz hex stochastic tiling (default on)
   --html                   Export zero-CDN single-file interactive HTML5 PBR inspector
   --mtlx                   Export ASWF MaterialX v1.38 .mtlx XML (OpenPBR + Standard Surface)
+  --usd                    Export OpenUSD #usda 1.0 scene + UsdPreviewSurface PBR material (.usda)
   --exr                    Export lossless 32-bit float OpenEXR channels
   --no-glb                 Skip Khronos glTF 2.0 .glb material sphere export
   --autofix                (eval) Automatically repair graph & re-verify 100/100 score
@@ -199,6 +200,7 @@ fn run() -> Result<(), String> {
                     .unwrap_or(1024),
                 html: has_flag(rest, "--html"),
                 mtlx: has_flag(rest, "--mtlx"),
+                usd: has_flag(rest, "--usd"),
             };
 
             let maps = evaluate_dims(&graph, dims, backend)?;
@@ -341,6 +343,7 @@ fn run() -> Result<(), String> {
                     .unwrap_or(1024),
                 html: has_flag(rest, "--html"),
                 mtlx: has_flag(rest, "--mtlx"),
+                usd: has_flag(rest, "--usd"),
             };
 
             let (graph, maps, audit) = photo_to_pbr(&input_path, &photo_opts, backend)?;
@@ -533,7 +536,12 @@ fn run() -> Result<(), String> {
                 graph.estimated_tokens(),
                 rugor::gpu::backend_label()
             );
-            for res in [1024u32, 2048, 4096] {
+            let res_list: &[u32] = if has_flag(rest, "--8k") {
+                &[1024, 2048, 4096, 8192]
+            } else {
+                &[1024, 2048, 4096]
+            };
+            for &res in res_list {
                 if has_flag(rest, "--max-2k") && res > 2048 {
                     continue;
                 }

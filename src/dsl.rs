@@ -76,6 +76,7 @@ pub struct PbrOutputRefs {
     pub emissive: Option<String>,
     pub clearcoat: Option<String>,
     pub bent_normal: Option<String>,
+    pub anisotropy: Option<String>,
 }
 
 impl NodeDef {
@@ -206,6 +207,11 @@ impl MaterialGraph {
         {
             return Err(format!("output.bent_normal references unknown node '{bn}'"));
         }
+        if let Some(ref an) = self.output.anisotropy
+            && !id_to_idx.contains_key(an.as_str())
+        {
+            return Err(format!("output.anisotropy references unknown node '{an}'"));
+        }
 
         // DFS topological sort with cycle detection
         let n = self.nodes.len();
@@ -305,6 +311,9 @@ impl MaterialGraph {
         if let Some(ref bn) = self.output.bent_normal {
             let _ = writeln!(out, "    bent_normal: {bn}");
         }
+        if let Some(ref an) = self.output.anisotropy {
+            let _ = writeln!(out, "    anisotropy: {an}");
+        }
         out.push_str("  }\n");
         out.push_str("}\n");
         out
@@ -390,6 +399,13 @@ impl MaterialGraph {
                         Some(v.to_string())
                     };
                 }
+                "anisotropy" => {
+                    self.output.anisotropy = if v.eq_ignore_ascii_case("none") {
+                        None
+                    } else {
+                        Some(v.to_string())
+                    };
+                }
                 _ => return Err(format!("unknown output channel '{ch}'")),
             }
             self.topo_order()?;
@@ -431,6 +447,9 @@ impl MaterialGraph {
         if let Some(ref bn) = self.output.bent_normal {
             stack.push(bn.clone());
         }
+        if let Some(ref an) = self.output.anisotropy {
+            stack.push(an.clone());
+        }
         while let Some(id) = stack.pop() {
             if live.insert(id.clone())
                 && let Some(node) = self.node(&id)
@@ -469,6 +488,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "gradient"
             | "shape"
             | "splatter"
+            | "spline_stroke"
             | "image_input"
             | "dir_warp"
             | "multi_dir_warp"
@@ -515,6 +535,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("gradient", "generator", "mode(linear|radial|axial|saw|checker), scale, angle"),
         ("shape", "generator", "kind(circle|square|polygon|star|capsule|paraboloid|thorn), sides, repeat_x, repeat_y, radius, roundness, falloff, rotation"),
         ("splatter", "generator", "pattern(splat|chip|flake|circle|square|diamond), count, layers, scale, scale_var, rot_var, lum_var, jitter, density, softness, blend_mode(max|add|height), seed"),
+        ("spline_stroke", "generator", "points([(x:y,...)]), width, softness, repeat, closed(0|1), mode(bezier|polyline)"),
         ("image_input", "generator", "path(\"file.png\"), mode(luma|rgb), colorspace(srgb|linear)"),
         ("dir_warp", "filter", "src, warp_map, intensity, angle"),
         ("multi_dir_warp", "filter", "src, warp_map, intensity, directions, angle, mode(avg|min|max|chain)"),
@@ -900,6 +921,7 @@ impl DslParser {
         let mut emissive = None;
         let mut clearcoat = None;
         let mut bent_normal = None;
+        let mut anisotropy = None;
         let mut closed = false;
 
         while let Some(tok) = self.peek() {
@@ -930,6 +952,7 @@ impl DslParser {
                 "emissive" | "emission" => emissive = Some(node_ref),
                 "clearcoat" | "coat" => clearcoat = Some(node_ref),
                 "bent_normal" => bent_normal = Some(node_ref),
+                "anisotropy" => anisotropy = Some(node_ref),
                 other => return Err(format!("unknown output channel '{other}'")),
             }
         }
@@ -947,6 +970,7 @@ impl DslParser {
             emissive,
             clearcoat,
             bent_normal,
+            anisotropy,
         })
     }
 
@@ -1221,6 +1245,7 @@ mod tests {
         assert!(is_known_op("multi_dir_warp"));
         assert!(is_known_op("stochastic_tile"));
         assert!(is_known_op("delight"));
-        assert_eq!(all_op_specs().len(), 41);
+        assert!(is_known_op("spline_stroke"));
+        assert_eq!(all_op_specs().len(), 42);
     }
 }

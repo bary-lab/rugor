@@ -7,6 +7,7 @@ pub mod glb;
 pub mod html;
 pub mod mtlx;
 pub mod png;
+pub mod usd;
 
 use crate::image::{f32_to_u16, f32_to_u8, linear_to_srgb, NormalFormat, PbrMaps};
 use crate::json::JsonValue;
@@ -59,6 +60,7 @@ pub struct ExportOptions {
     pub glb_max_res: u32,
     pub html: bool,
     pub mtlx: bool,
+    pub usd: bool,
 }
 
 impl Default for ExportOptions {
@@ -72,6 +74,7 @@ impl Default for ExportOptions {
             glb_max_res: 1024,
             html: false,
             mtlx: false,
+            usd: false,
         }
     }
 }
@@ -104,7 +107,7 @@ pub fn export_pbr_maps(
         let want_godot_gl_nrm = opts.pack == PackTarget::Godot;
 
         // Encode PNG channels in parallel using std::thread::scope!
-        let (alb_b, nrm_b, rgh_b, met_b, hgt_b, ao_b, orm_b, mask_b, nrm_gl_b, emi_b, cc_b, bn_b) =
+        let (alb_b, nrm_b, rgh_b, met_b, hgt_b, ao_b, orm_b, mask_b, nrm_gl_b, emi_b, cc_b, bn_b, an_b) =
             std::thread::scope(|s| -> Result<_, String> {
                 let t_alb = s.spawn(|| {
                     let mut rgb = Vec::with_capacity(n * 3);
@@ -209,6 +212,12 @@ pub fn export_pbr_maps(
                         png::encode_rgb8(w, h, &rgb)
                     })
                 });
+                let t_an = s.spawn(|| {
+                    maps.anisotropy.as_ref().map(|an| {
+                        let gray: Vec<u8> = an.data.iter().map(|&v| f32_to_u8(v)).collect();
+                        png::encode_gray8(w, h, &gray)
+                    })
+                });
 
                 let join_err = |lbl: &str| format!("PNG encoder worker '{lbl}' panicked");
                 Ok((
@@ -224,6 +233,7 @@ pub fn export_pbr_maps(
                     t_emi.join().map_err(|_| join_err("emissive"))?,
                     t_cc.join().map_err(|_| join_err("clearcoat"))?,
                     t_bn.join().map_err(|_| join_err("bent_normal"))?,
+                    t_an.join().map_err(|_| join_err("anisotropy"))?,
                 ))
             })?;
 
@@ -258,10 +268,13 @@ pub fn export_pbr_maps(
         if let Some(ref bn_bytes) = bn_b {
             write_file("bent_normal.png", bn_bytes)?;
         }
+        if let Some(ref an_bytes) = an_b {
+            write_file("anisotropy.png", an_bytes)?;
+        }
     }
 
     if opts.exr {
-        let (alb_e, nrm_e, hgt_e, rgh_e, met_e, ao_e, emi_e, cc_e, bn_e) =
+        let (alb_e, nrm_e, hgt_e, rgh_e, met_e, ao_e, emi_e, cc_e, bn_e, an_e) =
             std::thread::scope(|s| -> Result<_, String> {
                 let t1 = s.spawn(|| exr::encode_exr_rgb_f32(w, h, &maps.albedo.data));
                 let t2 = s.spawn(|| exr::encode_exr_rgb_f32(w, h, &maps.normal.data));
@@ -284,6 +297,11 @@ pub fn export_pbr_maps(
                         .as_ref()
                         .map(|bn| exr::encode_exr_rgb_f32(w, h, &bn.data))
                 });
+                let t10 = s.spawn(|| {
+                    maps.anisotropy
+                        .as_ref()
+                        .map(|an| exr::encode_exr_scalar_f32(w, h, &an.data))
+                });
                 let join_err = |lbl: &str| format!("EXR encoder worker '{lbl}' panicked");
                 Ok((
                     t1.join().map_err(|_| join_err("albedo"))?,
@@ -295,6 +313,7 @@ pub fn export_pbr_maps(
                     t7.join().map_err(|_| join_err("emissive"))?,
                     t8.join().map_err(|_| join_err("clearcoat"))?,
                     t9.join().map_err(|_| join_err("bent_normal"))?,
+                    t10.join().map_err(|_| join_err("anisotropy"))?,
                 ))
             })?;
         for (suffix, bytes) in [
@@ -324,6 +343,11 @@ pub fn export_pbr_maps(
             fs::write(&p, &bytes).map_err(|e| format!("write {} failed: {e}", p.display()))?;
             files.push(p);
         }
+        if let Some(bytes) = an_e {
+            let p = out_dir.join(format!("{prefix}_anisotropy.exr"));
+            fs::write(&p, &bytes).map_err(|e| format!("write {} failed: {e}", p.display()))?;
+            files.push(p);
+        }
     }
 
     if opts.glb {
@@ -350,6 +374,15 @@ pub fn export_pbr_maps(
         files.push(p);
     }
 
+    if opts.usd {
+        let ext = if opts.exr && !opts.png { "exr" } else { "png" };
+        let usda_str = usd::encode_usda(maps, ext);
+        let p = out_dir.join(format!("{prefix}.usda"));
+        fs::write(&p, usda_str.as_bytes())
+            .map_err(|e| format!("write {} failed: {e}", p.display()))?;
+        files.push(p);
+    }
+
     // Write manifest.json
     let manifest = JsonValue::obj(vec![
         ("material", JsonValue::s(maps.name.clone())),
@@ -360,6 +393,7 @@ pub fn export_pbr_maps(
         ("has_emissive", JsonValue::b(maps.emissive.is_some())),
         ("has_clearcoat", JsonValue::b(maps.clearcoat.is_some())),
         ("has_bent_normal", JsonValue::b(maps.bent_normal.is_some())),
+        ("has_anisotropy", JsonValue::b(maps.anisotropy.is_some())),
         ("backend", JsonValue::s(maps.backend.clone())),
         ("compute_ms", JsonValue::n((maps.compute_ms * 100.0).round() / 100.0)),
         (

@@ -802,6 +802,130 @@ pub fn eval_splatter(u: f32, v: f32, p: &SplatterParams) -> f32 {
     }
 }
 
+/// Periodic 2D Cubic Bézier / Catmull-Rom / Polyline SDF Stroke generator.
+/// Evaluates shortest distance on the flat 2-torus across 3×3 wrapped offsets for 100% seamless tiling.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_spline_stroke(
+    u: f32,
+    v: f32,
+    points: &[(f32, f32)],
+    width: f32,
+    softness: f32,
+    repeat: f32,
+    closed: bool,
+    polyline: bool,
+) -> f32 {
+    const DEFAULT_PTS: [(f32, f32); 4] = [(0.0, 0.5), (0.33, 0.72), (0.67, 0.28), (1.0, 0.5)];
+    let pts: &[(f32, f32)] = if points.len() >= 2 {
+        &points[..points.len().min(16)]
+    } else {
+        &DEFAULT_PTS
+    };
+    let n = pts.len();
+    let rep = repeat.clamp(1.0, 32.0).round();
+    let ux = (u.rem_euclid(1.0) * rep).rem_euclid(1.0);
+    let vy = (v.rem_euclid(1.0) * rep).rem_euclid(1.0);
+
+    #[inline(always)]
+    fn seg_d2_torus(ux: f32, vy: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+        let abx = b.0 - a.0;
+        let aby = b.1 - a.1;
+        let ab_len2 = (abx * abx + aby * aby).max(1e-10);
+        let mut best = f32::INFINITY;
+        for oy in -1..=1 {
+            let py = vy + oy as f32 - a.1;
+            for ox in -1..=1 {
+                let px = ux + ox as f32 - a.0;
+                let t = ((px * abx + py * aby) / ab_len2).clamp(0.0, 1.0);
+                let dx = px - abx * t;
+                let dy = py - aby * t;
+                let d2 = dx * dx + dy * dy;
+                if d2 < best {
+                    best = d2;
+                }
+            }
+        }
+        best
+    }
+
+    let mut min_d2 = f32::INFINITY;
+    if polyline {
+        let segs = if closed { n } else { n - 1 };
+        for i in 0..segs {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            let d2 = seg_d2_torus(ux, vy, a, b);
+            if d2 < min_d2 {
+                min_d2 = d2;
+            }
+        }
+    } else if n == 4 && !closed {
+        let (p0, p1, p2, p3) = (pts[0], pts[1], pts[2], pts[3]);
+        let steps = 16usize;
+        let mut prev = p0;
+        for s in 1..=steps {
+            let t = s as f32 / steps as f32;
+            let it = 1.0 - t;
+            let w0 = it * it * it;
+            let w1 = 3.0 * it * it * t;
+            let w2 = 3.0 * it * t * t;
+            let w3 = t * t * t;
+            let cur = (
+                w0 * p0.0 + w1 * p1.0 + w2 * p2.0 + w3 * p3.0,
+                w0 * p0.1 + w1 * p1.1 + w2 * p2.1 + w3 * p3.1,
+            );
+            let d2 = seg_d2_torus(ux, vy, prev, cur);
+            if d2 < min_d2 {
+                min_d2 = d2;
+            }
+            prev = cur;
+        }
+    } else {
+        let segs = if closed { n } else { n - 1 };
+        let steps = 8usize;
+        let get_pt = |idx: isize| -> (f32, f32) {
+            if closed {
+                pts[idx.rem_euclid(n as isize) as usize]
+            } else {
+                pts[idx.clamp(0, n as isize - 1) as usize]
+            }
+        };
+        for i in 0..segs {
+            let ii = i as isize;
+            let p0 = get_pt(ii - 1);
+            let p1 = get_pt(ii);
+            let p2 = get_pt(ii + 1);
+            let p3 = get_pt(ii + 2);
+            let mut prev = p1;
+            for s in 1..=steps {
+                let t = s as f32 / steps as f32;
+                let t2 = t * t;
+                let t3 = t2 * t;
+                let cx = 0.5
+                    * ((2.0 * p1.0)
+                        + (-p0.0 + p2.0) * t
+                        + (2.0 * p0.0 - 5.0 * p1.0 + 4.0 * p2.0 - p3.0) * t2
+                        + (-p0.0 + 3.0 * p1.0 - 3.0 * p2.0 + p3.0) * t3);
+                let cy = 0.5
+                    * ((2.0 * p1.1)
+                        + (-p0.1 + p2.1) * t
+                        + (2.0 * p0.1 - 5.0 * p1.1 + 4.0 * p2.1 - p3.1) * t2
+                        + (-p0.1 + 3.0 * p1.1 - 3.0 * p2.1 + p3.1) * t3);
+                let cur = (cx, cy);
+                let d2 = seg_d2_torus(ux, vy, prev, cur);
+                if d2 < min_d2 {
+                    min_d2 = d2;
+                }
+                prev = cur;
+            }
+        }
+    }
+
+    let hw = width.clamp(0.002, 0.25) * 0.5;
+    let sf = softness.clamp(0.001, 0.15);
+    (1.0 - smoothstep(hw - sf, hw + sf, min_d2.sqrt())).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -967,5 +1091,31 @@ mod tests {
             }
         }
         assert!(sum_high > sum_low * 2.0, "higher density must increase coverage");
+    }
+
+    #[test]
+    fn test_spline_stroke_bezier_catmull_and_polyline_periodic() {
+        let bez = [(0.0, 0.5), (0.33, 0.8), (0.67, 0.2), (1.0, 0.5)];
+        let loop_pts = [(0.2, 0.2), (0.8, 0.2), (0.8, 0.8), (0.2, 0.8), (0.5, 0.5)];
+        for &(pts, closed, poly) in &[
+            (&bez[..], false, false),
+            (&bez[..], false, true),
+            (&loop_pts[..], true, false),
+            (&loop_pts[..], true, true),
+        ] {
+            for i in 0..16 {
+                let t = (i as f32 + 0.5) / 16.0;
+                let a = eval_spline_stroke(0.0, t, pts, 0.04, 0.01, 2.0, closed, poly);
+                let b = eval_spline_stroke(1.0, t, pts, 0.04, 0.01, 2.0, closed, poly);
+                let c = eval_spline_stroke(t, 0.0, pts, 0.04, 0.01, 2.0, closed, poly);
+                let d = eval_spline_stroke(t, 1.0, pts, 0.04, 0.01, 2.0, closed, poly);
+                assert!(a.is_finite() && (0.0..=1.0).contains(&a));
+                assert!((a - b).abs() < 1e-5, "spline_stroke u seam mismatch: {a} vs {b}");
+                assert!((c - d).abs() < 1e-5, "spline_stroke v seam mismatch: {c} vs {d}");
+            }
+        }
+        // Directly on Bezier midpoint (0.5, 0.5) -> must hit stroke (~1.0), far away (0.5, 0.05) -> 0.0
+        assert!(eval_spline_stroke(0.5, 0.5, &bez, 0.06, 0.01, 1.0, false, false) > 0.9);
+        assert!(eval_spline_stroke(0.5, 0.05, &bez, 0.06, 0.01, 1.0, false, false) < 0.01);
     }
 }

@@ -484,6 +484,7 @@ mod tests {
             emissive: with_ext.then(|| ColorBuf::new(w, h, [0.0, 0.8, 1.0, 1.0])),
             clearcoat: with_ext.then(|| ScalarBuf::new(w, h, 0.9)),
             bent_normal: None,
+            anisotropy: None,
             backend: "cpu-simd".to_string(),
             compute_ms: 1.0,
             kernel_ms: 1.0,

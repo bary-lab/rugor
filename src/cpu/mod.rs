@@ -9,9 +9,9 @@ use crate::cpu::noise::{
     FbmMode, VoronoiMode,
 };
 use crate::cpu::patterns::{
-    eval_aniso_scratch, eval_gradient, eval_shape, eval_splatter, eval_tile_gen, eval_weave,
-    ScratchMode, SplatterBlend, SplatterParams, SplatterPattern, TileOutput, TileParams,
-    TilePattern, WeavePattern,
+    eval_aniso_scratch, eval_gradient, eval_shape, eval_splatter, eval_spline_stroke,
+    eval_tile_gen, eval_weave, ScratchMode, SplatterBlend, SplatterParams, SplatterPattern,
+    TileOutput, TileParams, TilePattern, WeavePattern,
 };
 use crate::dsl::{ArgVal, MaterialGraph, NodeDef};
 use crate::image::{ColorBuf, NodeBuf, NormalFormat, PbrMaps, ScalarBuf};
@@ -74,6 +74,10 @@ pub fn evaluate_cpu_dims(
         Some(ref id) => Some(get(id)?.as_color()),
         None => None,
     };
+    let anisotropy = match graph.output.anisotropy {
+        Some(ref id) => Some(get(id)?.as_scalar()),
+        None => None,
+    };
 
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     Ok(PbrMaps {
@@ -90,6 +94,7 @@ pub fn evaluate_cpu_dims(
         emissive,
         clearcoat,
         bent_normal,
+        anisotropy,
         backend: "cpu-simd".to_string(),
         compute_ms: ms,
         kernel_ms: ms,
@@ -256,6 +261,21 @@ fn eval_node(
             };
             Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
                 eval_splatter(u, v, &params)
+            })))
+        }
+        "spline_stroke" => {
+            let pts = match node.get_arg("points") {
+                Some(ArgVal::Curve(p)) => p.clone(),
+                _ => vec![(0.0, 0.5), (0.33, 0.72), (0.67, 0.28), (1.0, 0.5)],
+            };
+            let width_f = node.get_f32("width", 0.035);
+            let softness = node.get_f32("softness", 0.01);
+            let repeat = node.get_f32("repeat", 1.0);
+            let closed = node.get_f32("closed", 0.0) > 0.5
+                || node.get_str("closed", "false").eq_ignore_ascii_case("true");
+            let polyline = node.get_str("mode", "bezier").eq_ignore_ascii_case("polyline");
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_spline_stroke(u, v, &pts, width_f, softness, repeat, closed, polyline)
             })))
         }
         "edge_detect" => {

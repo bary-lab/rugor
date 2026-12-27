@@ -223,6 +223,7 @@ fn tool_schemas() -> JsonValue {
                 ("glb", "boolean", "Also export Khronos glTF 2.0 material sphere .glb"),
                 ("html", "boolean", "Also export zero-CDN interactive HTML5 PBR inspector (*_viewer.html)"),
                 ("mtlx", "boolean", "Also export ASWF MaterialX v1.38 .mtlx XML (OpenPBR + Standard Surface)"),
+                ("usd", "boolean", "Also export OpenUSD #usda 1.0 UsdPreviewSurface material + ShaderBall (.usda)"),
             ], vec![])),
         ]),
         JsonValue::obj(vec![
@@ -402,6 +403,7 @@ fn dispatch_tool(name: &str, args: &JsonValue) -> Result<JsonValue, String> {
                     glb_max_res: 1024,
                     html: args.get("html").and_then(|v| v.as_bool()).unwrap_or(false),
                     mtlx: args.get("mtlx").and_then(|v| v.as_bool()).unwrap_or(false),
+                    usd: args.get("usd").and_then(|v| v.as_bool()).unwrap_or(false),
                 };
                 let summary = export_pbr_maps(&maps, &PathBuf::from(dir), &opts)?;
                 export_ms = summary.export_ms;
@@ -419,6 +421,7 @@ fn dispatch_tool(name: &str, args: &JsonValue) -> Result<JsonValue, String> {
                 ("has_emissive", JsonValue::b(maps.emissive.is_some())),
                 ("has_clearcoat", JsonValue::b(maps.clearcoat.is_some())),
                 ("has_bent_normal", JsonValue::b(maps.bent_normal.is_some())),
+                ("has_anisotropy", JsonValue::b(maps.anisotropy.is_some())),
                 ("backend", JsonValue::s(maps.backend)),
                 ("compute_ms", JsonValue::n((maps.compute_ms * 100.0).round() / 100.0)),
                 ("export_ms", JsonValue::n((export_ms * 100.0).round() / 100.0)),

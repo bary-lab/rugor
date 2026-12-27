@@ -96,6 +96,7 @@ mod inner {
         st_emi: Option<wgpu::Buffer>,
         st_cc: Option<wgpu::Buffer>,
         st_bn: Option<wgpu::Buffer>,
+        st_aniso: Option<wgpu::Buffer>,
     }
 
     struct GpuContext {
@@ -409,6 +410,9 @@ mod inner {
         if let Some(ref bn) = graph.output.bent_normal {
             out_ids.insert(bn.as_str());
         }
+        if let Some(ref an) = graph.output.anisotropy {
+            out_ids.insert(an.as_str());
+        }
 
         let mut last_use: HashMap<&str, usize> = HashMap::new();
         for (step, &node_idx) in active_indices.iter().enumerate() {
@@ -531,6 +535,10 @@ mod inner {
             Some(ref id) => Some(ensure_color(id, &slots, &mut pool, &mut steps)?),
             None => None,
         };
+        let an_s = match graph.output.anisotropy {
+            Some(ref id) => Some(ensure_scalar(id, &slots, &mut pool, &mut steps)?),
+            None => None,
+        };
 
         // Pack (roughness, metallic, ao) into one compact f16 RGBA buffer for fast 4K readback!
         let rma_c = pool.alloc_c();
@@ -556,6 +564,18 @@ mod inner {
         let px_count = (w as u64) * (h as u64);
         let s_bytes = px_count * 4;
         let c_bytes = px_count * 8;
+
+        // Guard against 8K+ buffer allocations exceeding adapter storage binding / buffer limits
+        let dev_limits = ctx.device.limits();
+        if c_bytes > dev_limits.max_storage_buffer_binding_size
+            || c_bytes > dev_limits.max_buffer_size
+        {
+            return Err(format!(
+                "resolution {w}x{h} requires {} MiB storage binding (adapter max {} MiB); falling back to CPU SIMD",
+                c_bytes / (1024 * 1024),
+                dev_limits.max_storage_buffer_binding_size / (1024 * 1024)
+            ));
+        }
 
         let mk_staging = |label: &str, size: u64| {
             ctx.device.create_buffer(&wgpu::BufferDescriptor {
@@ -584,6 +604,7 @@ mod inner {
                 st_emi: None,
                 st_cc: None,
                 st_bn: None,
+                st_aniso: None,
             });
         }
         let cached = cache_guard
@@ -597,6 +618,9 @@ mod inner {
         }
         if bn_c.is_some() && cached.st_bn.is_none() {
             cached.st_bn = Some(mk_staging("st-bent-normal", c_bytes));
+        }
+        if an_s.is_some() && cached.st_aniso.is_none() {
+            cached.st_aniso = Some(mk_staging("st-anisotropy", s_bytes));
         }
         while cached.s_bufs.len() < pool.scalar_total {
             let i = cached.s_bufs.len();
@@ -629,6 +653,7 @@ mod inner {
         let st_emi = cached.st_emi.as_ref();
         let st_cc = cached.st_cc.as_ref();
         let st_bn = cached.st_bn.as_ref();
+        let st_aniso = cached.st_aniso.as_ref();
 
         // Pack all dispatch uniforms into ONE contiguous buffer
         let dispatch_count = steps
@@ -862,6 +887,9 @@ mod inner {
         if let (Some(bc), Some(buf)) = (bn_c, st_bn) {
             encoder.copy_buffer_to_buffer(&c_bufs[bc], 0, buf, 0, c_bytes);
         }
+        if let (Some(as_i), Some(buf)) = (an_s, st_aniso) {
+            encoder.copy_buffer_to_buffer(&s_bufs[as_i], 0, buf, 0, s_bytes);
+        }
 
         ctx.queue.submit(std::iter::once(encoder.finish()));
 
@@ -873,6 +901,7 @@ mod inner {
         let sl_emi = emi_c.and_then(|_| st_emi.map(|b| b.slice(..)));
         let sl_cc = cc_s.and_then(|_| st_cc.map(|b| b.slice(..)));
         let sl_bn = bn_c.and_then(|_| st_bn.map(|b| b.slice(..)));
+        let sl_an = an_s.and_then(|_| st_aniso.map(|b| b.slice(..)));
 
         sl_alb.map_async(wgpu::MapMode::Read, |_| {});
         sl_nrm.map_async(wgpu::MapMode::Read, |_| {});
@@ -885,6 +914,9 @@ mod inner {
             sl.map_async(wgpu::MapMode::Read, |_| {});
         }
         if let Some(ref sl) = sl_bn {
+            sl.map_async(wgpu::MapMode::Read, |_| {});
+        }
+        if let Some(ref sl) = sl_an {
             sl.map_async(wgpu::MapMode::Read, |_| {});
         }
 
@@ -926,6 +958,13 @@ mod inner {
             ),
             None => None,
         };
+        let v_an = match sl_an {
+            Some(ref sl) => Some(
+                sl.get_mapped_range()
+                    .map_err(|e| format!("map anisotropy failed: {e}"))?,
+            ),
+            None => None,
+        };
 
         let n_px = (w as usize) * (h as usize);
         let (albedo_data, normal_data, (rough_data, metal_data, ao_data), height_data) =
@@ -957,6 +996,11 @@ mod inner {
             height: h,
             data: unpack_f16_rgba_fast(buf, n_px),
         });
+        let anisotropy = v_an.as_ref().map(|buf| ScalarBuf {
+            width: w,
+            height: h,
+            data: le_bytes_to_f32_vec(buf, n_px),
+        });
 
         drop(v_alb);
         drop(v_nrm);
@@ -965,6 +1009,7 @@ mod inner {
         drop(v_emi);
         drop(v_cc);
         drop(v_bn);
+        drop(v_an);
         st_alb.unmap();
         st_nrm.unmap();
         st_rma.unmap();
@@ -981,6 +1026,11 @@ mod inner {
         }
         if bn_c.is_some()
             && let Some(buf) = st_bn
+        {
+            buf.unmap();
+        }
+        if an_s.is_some()
+            && let Some(buf) = st_aniso
         {
             buf.unmap();
         }
@@ -1023,6 +1073,7 @@ mod inner {
             emissive,
             clearcoat,
             bent_normal,
+            anisotropy,
             backend: ctx.backend_name.clone(),
             compute_ms: t0.elapsed().as_secs_f64() * 1000.0,
             kernel_ms,
@@ -2067,6 +2118,28 @@ mod inner {
                         Ok(push_s("op_seam_fix", params, Some(src.pool_idx), None, None, None, pool, dispatches))
                     }
                 }
+            }
+            "spline_stroke" => {
+                let pts: Vec<(f32, f32)> = match node.get_arg("points") {
+                    Some(ArgVal::Curve(p)) if p.len() >= 2 => p.iter().copied().take(16).collect(),
+                    _ => vec![(0.0, 0.5), (0.33, 0.72), (0.67, 0.28), (1.0, 0.5)],
+                };
+                for (i, &(px, py)) in pts.iter().enumerate() {
+                    params.stops[i] = [px, py, 0.0, 0.0];
+                }
+                let closed = node.get_f32("closed", 0.0) > 0.5
+                    || node.get_str("closed", "false").eq_ignore_ascii_case("true");
+                let poly = node.get_str("mode", "bezier").eq_ignore_ascii_case("polyline");
+                params.u_extra[0] = pts.len() as u32;
+                params.u_extra[1] = u32::from(closed);
+                params.u_extra[2] = u32::from(poly);
+                params.p0 = [
+                    node.get_f32("width", 0.035),
+                    node.get_f32("softness", 0.01),
+                    node.get_f32("repeat", 1.0),
+                    0.0,
+                ];
+                Ok(push_s("op_spline_stroke", params, None, None, None, None, pool, dispatches))
             }
             "stochastic_tile" => {
                 let src_id = node.get_ref("src").ok_or("stochastic_tile requires src")?;

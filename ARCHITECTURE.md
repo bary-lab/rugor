@@ -1,4 +1,4 @@
-# Rugor Architecture (`v1.3.0`)
+# Rugor Architecture (`v1.4.0`)
 
 ## 1. End-to-End Pipeline
 
@@ -9,22 +9,22 @@
                      ┌─────────────────────┴─────────────────────┐
                      ▼                                           ▼
         [GPU Backend: wgpu 31]                     [Lite Backend: CPU Multi-Core SIMD]
-        Metal / Vulkan / DX12                      std::thread::scope row-banded f32
-        • Unified 41-op hybrid DAG                 • Exact mathematical parity (< 0.015 MAE)
+        Metal / Vulkan / DX12 (up to 8K)           std::thread::scope row-banded f32
+        • Unified 42-op hybrid DAG                 • Exact mathematical parity (< 0.015 MAE)
         • Liveness-pooled f32 + f16(vec2<u32>)     • O(N) Periodic 2D Felzenszwalb EDT Bevel
-        • Deliot-Heitz Hex Tile + Delight + JFA    • Torus Union-Find Flood-Fill Suite
-        • #![forbid(unsafe_code)] + 0 prod unwrap  • Zero GPU dependency (~670 KB binary)
+        • Spline Stroke + Hex Tile + Delight + JFA • Torus Union-Find Flood-Fill Suite
+        • #![forbid(unsafe_code)] + 0 prod unwrap  • Zero GPU dependency (~686 KB binary)
                      │                                           │
                      └─────────────────────┬─────────────────────┘
                                            ▼
-                         Up-to-9-Channel PbrMaps (f32, W×H)
-     (albedo, normal, roughness, metallic, height, ao, [emissive], [clearcoat], [bent_normal])
+                        Up-to-10-Channel PbrMaps (f32, W×H)
+     (albedo, normal, roughness, metallic, height, ao, [emissive], [clearcoat], [bent_normal], [anisotropy])
                                            │
      ┌─────────────┬──────────────┬────────┴───────┬──────────────────┬────────────────┬──────────┐
      ▼             ▼              ▼                ▼                  ▼                ▼          ▼
-  PNG 8/16-bit  OpenEXR 2.0   MaterialX v1.38  Khronos glTF 2.0   Zero-CDN HTML5    GGX Ball   Audit +
-  Unreal/Unity/ Float32 ZIPS  OpenPBR + Std    `.glb` + Clearcoat WebGL2 Inspector  Raytracer  5-Tool MCP
-  Godot Packs   (All Ch.)     `.mtlx` XML      Extension          (--html)
+  PNG 8/16-bit  OpenEXR 2.0   OpenUSD .usda +  Khronos glTF 2.0   Zero-CDN HTML5    Aniso GGX  Audit +
+  Unreal/Unity/ Float32 ZIPS  MaterialX .mtlx  `.glb` + Clearcoat WebGL2 Inspector  Raytracer  5-Tool MCP
+  Godot Packs   (All Ch.)     (OpenPBR + USD)  Extension          (--html)
 ```
 
 ---
@@ -52,7 +52,10 @@ Every procedural generator and filter in Rugor operates strictly on the flat 2-t
   - **MaterialX v1.38 `.mtlx` Exporter (`src/export/mtlx.rs`)**: Emits zero-dependency well-formed XML with `<open_pbr_surface>`, companion `<standard_surface>`, `<displacement>`, `<surfacematerial>`, and `<tiledimage>` bindings across all active channels.
   - **Deliot & Heitz (2019) Hex-Tile Stochastic Seamless Tiling (`stochastic_tile`)**: Maps any non-seamless photographic or procedural input onto a 4-way toroidal staggered hex lattice (`py` snapped to even integers so vertical wrap shifts `vx -> vx - py/2` canonically via `div_euclid`/`rem_euclid`), keeps patch origins inside a safe interior margin so non-seamless photo borders never leak in, and applies variance-preserving barycentric blending on both CPU & WGSL GPU (`seam_mse < 0.001`).
   - **Photo Delighting & Photo-to-4K-PBR Pipeline (`delight`, `src/photo.rs`, `rugor from-image`)**: Removes uneven cast shadows and specular hotspots via multi-scale Gaussian illumination ratio normalization (`(l_wide + 0.08) / (l_blur + 0.08)`), synthesizes multi-scale height, Scharr normal, HBAO, horizon bent normal, roughness, and physically clamped albedo, and automatically runs `eval --autofix` to guarantee `100/100 [PASS]`.
-  - **100% Memory-Safe & Zero-Panic Hardening**: `#![forbid(unsafe_code)]` enforced crate-wide in both `src/lib.rs` and `src/main.rs` (0 `unsafe` blocks, safe little-endian uniform/staging serialization and safe thread-scoped `f16` unpacking), zero `.unwrap()/.expect()` calls in production `src/`, bounded zlib inflation (`decompress_to_vec_zlib_with_limit`), and `8192×8192` / 64M-pixel DoS guards in `decode_png`.
+  - **Periodic Procedural Spline Stroke (`spline_stroke`)**: Evaluates shortest Euclidean distance on $\mathbb{T}^2$ across 3×3 wrapped offsets for Cubic Bézier, Catmull-Rom, and Polyline curves (up to 16 control points stored directly in `GpuParams::stops`, open or closed, with integer `repeat` tiling) on both CPU & WGSL GPU.
+  - **OpenUSD `#usda 1.0` Exporter (`src/export/usd.rs`)**: Zero-dependency pure-Rust ASCII USD generator emitting a UV-mapped `ShaderBall` mesh, `UsdPrimvarReader_float2`, `UsdPreviewSurface`, and `UsdUVTexture` bindings (including normal `scale=(2,2,2,1)` / `bias=(-1,-1,-1,0)` and optional `emissiveColor`, `clearcoat`, and `anisotropy`).
+  - **Extended `anisotropy` Channel & 8K GPU Limit Guards**: Optional scalar `anisotropy` output across DSL, CPU/GPU lazy staging, PNG/EXR/MaterialX (`specular_roughness_anisotropy`)/OpenUSD export, and Burley anisotropic GGX specular distribution in `src/preview.rs`; `src/gpu/mod.rs` proactively validates `c_bytes` against adapter `max_storage_buffer_binding_size` and `max_buffer_size` for zero-panic 8K (`8192×8192`) execution or seamless CPU SIMD fallback.
+  - **100% Memory-Safe & Zero-Panic Hardening**: `#![forbid(unsafe_code)]` enforced crate-wide in both `src/lib.rs` and `src/main.rs` (0 `unsafe` blocks, safe little-endian uniform/staging serialization and safe thread-scoped `f16` unpacking), zero `.unwrap()/.expect()` calls in production `src/`, bounded zlib inflation (`decompress_to_vec_zlib_with_limit`), and `8192×8192` / 67.1M-pixel DoS guards in `decode_png`.
 
 ---
 
@@ -89,4 +92,4 @@ Designed for **sub-second 4K (`4096×4096`, 16.78M pixels)** synthesis while kee
 | `wgpu` 31 (`std`, platform backend only, `wgsl`) | Metal (macOS) / Vulkan (Linux) / DX12+Vulkan (Win) Compute | `gpu` only |
 | `pollster` 1.0 | Blocking async GPU adapter/device init | `gpu` only |
 
-No `serde`, `serde_json`, `clap`, `image`, `exr`, `gltf`, `rayon`, or `tokio` — custom zero-dependency JSON (`src/json.rs`), PNG encoder/decoder, OpenEXR/MaterialX/glTF `.glb`/HTML5 inspector (`src/export/`), thread-scoped parallelism (`std::thread::scope`), and stdio MCP server (`src/mcp.rs`) keep `rugor-lite` at **670 KB** and full GPU `rugor` at **2.18 MiB**.
+No `serde`, `serde_json`, `clap`, `image`, `exr`, `gltf`, `rayon`, or `tokio` — custom zero-dependency JSON (`src/json.rs`), PNG encoder/decoder, OpenEXR/OpenUSD/MaterialX/glTF `.glb`/HTML5 inspector (`src/export/`), thread-scoped parallelism (`std::thread::scope`), and stdio MCP server (`src/mcp.rs`) keep `rugor-lite` at **686 KB** and full GPU `rugor` at **2.20 MiB**.

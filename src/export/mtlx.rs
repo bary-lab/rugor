@@ -81,6 +81,12 @@ pub fn encode_mtlx(maps: &PbrMaps, ext: &str) -> String {
             "    <tiledimage name=\"img_bent_normal\" type=\"vector3\">\n      <input name=\"file\" type=\"filename\" value=\"{id}_bent_normal.{e}\" colorspace=\"none\" />\n    </tiledimage>"
         );
     }
+    if maps.anisotropy.is_some() {
+        let _ = writeln!(
+            out,
+            "    <tiledimage name=\"img_anisotropy\" type=\"float\">\n      <input name=\"file\" type=\"filename\" value=\"{id}_anisotropy.{e}\" colorspace=\"none\" />\n    </tiledimage>"
+        );
+    }
 
     // NodeGraph output ports
     out.push_str("    <output name=\"out_albedo\" type=\"color3\" nodename=\"img_albedo\" />\n");
@@ -97,6 +103,9 @@ pub fn encode_mtlx(maps: &PbrMaps, ext: &str) -> String {
     }
     if maps.bent_normal.is_some() {
         out.push_str("    <output name=\"out_bent_normal\" type=\"vector3\" nodename=\"img_bent_normal\" />\n");
+    }
+    if maps.anisotropy.is_some() {
+        out.push_str("    <output name=\"out_anisotropy\" type=\"float\" nodename=\"img_anisotropy\" />\n");
     }
     out.push_str("  </nodegraph>\n");
 
@@ -133,6 +142,12 @@ pub fn encode_mtlx(maps: &PbrMaps, ext: &str) -> String {
         );
         out.push_str("    <input name=\"coat_roughness\" type=\"float\" value=\"0.08\" />\n");
     }
+    if maps.anisotropy.is_some() {
+        let _ = writeln!(
+            out,
+            "    <input name=\"specular_roughness_anisotropy\" type=\"float\" nodegraph=\"NG_{id}\" output=\"out_anisotropy\" />"
+        );
+    }
     out.push_str("  </open_pbr_surface>\n");
 
     // 3. Companion Autodesk Standard Surface shader (Arnold / Maya / UE5 Interchange compatibility)
@@ -167,6 +182,12 @@ pub fn encode_mtlx(maps: &PbrMaps, ext: &str) -> String {
             "    <input name=\"coat\" type=\"float\" nodegraph=\"NG_{id}\" output=\"out_clearcoat\" />"
         );
         out.push_str("    <input name=\"coat_roughness\" type=\"float\" value=\"0.08\" />\n");
+    }
+    if maps.anisotropy.is_some() {
+        let _ = writeln!(
+            out,
+            "    <input name=\"specular_anisotropy\" type=\"float\" nodegraph=\"NG_{id}\" output=\"out_anisotropy\" />"
+        );
     }
     out.push_str("  </standard_surface>\n");
 
@@ -243,6 +264,7 @@ mod tests {
             emissive: Some(ColorBuf::new(4, 4, [0.0, 0.8, 1.0, 1.0])),
             clearcoat: Some(ScalarBuf::new(4, 4, 0.9)),
             bent_normal: Some(ColorBuf::new(4, 4, [0.5, 0.5, 1.0, 1.0])),
+            anisotropy: Some(ScalarBuf::new(4, 4, 0.7)),
             backend: "cpu-simd".to_string(),
             compute_ms: 1.0,
             kernel_ms: 1.0,
@@ -257,6 +279,8 @@ mod tests {
         assert!(xml.contains("img_emissive"));
         assert!(xml.contains("img_clearcoat"));
         assert!(xml.contains("img_bent_normal"));
+        assert!(xml.contains("img_anisotropy"));
+        assert!(xml.contains("specular_roughness_anisotropy"));
         assert!(xml.contains("coat_weight"));
         assert!(xml.contains("emission_color"));
     }

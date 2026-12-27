@@ -1550,3 +1550,99 @@ fn op_delight_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
         out_s[idx] = clamp(in_s0[idx] * sc, 0.0, 1.0);
     }
 }
+
+// ---------- Periodic 2D Cubic Bezier / Catmull-Rom / Polyline SDF Stroke ----------
+
+fn seg_d2_torus(ux: f32, vy: f32, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let ab = b - a;
+    let ab_len2 = max(dot(ab, ab), 1e-10);
+    var best = 1e9;
+    for (var oy = -1; oy <= 1; oy = oy + 1) {
+        let py = vy + f32(oy) - a.y;
+        for (var ox = -1; ox <= 1; ox = ox + 1) {
+            let px = ux + f32(ox) - a.x;
+            let t = clamp((px * ab.x + py * ab.y) / ab_len2, 0.0, 1.0);
+            let dx = px - ab.x * t;
+            let dy = py - ab.y * t;
+            let d2 = dx * dx + dy * dy;
+            if (d2 < best) { best = d2; }
+        }
+    }
+    return best;
+}
+
+fn spline_pt(idx: i32, n: i32, closed: bool) -> vec2<f32> {
+    var k = idx;
+    if (closed) {
+        k = rem_i32(idx, n);
+    } else {
+        k = clamp(idx, 0, n - 1);
+    }
+    return P.stops[u32(k)].xy;
+}
+
+@compute @workgroup_size(16, 16)
+fn op_spline_stroke(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let u = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let v = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let n = clamp(i32(P.u_extra.x), 2, 16);
+    let closed = P.u_extra.y != 0u;
+    let poly = P.u_extra.z != 0u;
+    let rep = round(clamp(P.p0.z, 1.0, 32.0));
+    let ux = fract1(fract1(u) * rep);
+    let vy = fract1(fract1(v) * rep);
+
+    var min_d2 = 1e9;
+    if (poly) {
+        let segs = select(n - 1, n, closed);
+        for (var i = 0; i < segs; i = i + 1) {
+            let a = P.stops[u32(i)].xy;
+            let b = P.stops[u32((i + 1) % n)].xy;
+            min_d2 = min(min_d2, seg_d2_torus(ux, vy, a, b));
+        }
+    } else if (n == 4 && !closed) {
+        let p0 = P.stops[0].xy;
+        let p1 = P.stops[1].xy;
+        let p2 = P.stops[2].xy;
+        let p3 = P.stops[3].xy;
+        var prev = p0;
+        for (var s = 1; s <= 16; s = s + 1) {
+            let t = f32(s) / 16.0;
+            let it = 1.0 - t;
+            let cur = (it * it * it) * p0
+                + (3.0 * it * it * t) * p1
+                + (3.0 * it * t * t) * p2
+                + (t * t * t) * p3;
+            min_d2 = min(min_d2, seg_d2_torus(ux, vy, prev, cur));
+            prev = cur;
+        }
+    } else {
+        let segs = select(n - 1, n, closed);
+        for (var i = 0; i < segs; i = i + 1) {
+            let p0 = spline_pt(i - 1, n, closed);
+            let p1 = spline_pt(i, n, closed);
+            let p2 = spline_pt(i + 1, n, closed);
+            let p3 = spline_pt(i + 2, n, closed);
+            var prev = p1;
+            for (var s = 1; s <= 8; s = s + 1) {
+                let t = f32(s) / 8.0;
+                let t2 = t * t;
+                let t3 = t2 * t;
+                let cur = 0.5 * (
+                    (2.0 * p1)
+                    + (-p0 + p2) * t
+                    + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+                    + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+                );
+                min_d2 = min(min_d2, seg_d2_torus(ux, vy, prev, cur));
+                prev = cur;
+            }
+        }
+    }
+
+    let hw = clamp(P.p0.x, 0.002, 0.25) * 0.5;
+    let sf = clamp(P.p0.y, 0.001, 0.15);
+    out_s[idx] = clamp(1.0 - smoothstep(hw - sf, hw + sf, sqrt(min_d2)), 0.0, 1.0);
+}
