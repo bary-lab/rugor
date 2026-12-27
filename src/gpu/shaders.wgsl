@@ -1326,3 +1326,113 @@ fn op_edge_detect(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     out_s[gid.y * P.dims.x + gid.x] = clamp(pow(clamp(raw_e, 0.0, 1.0), gamma_v), 0.0, 1.0);
 }
+
+// ---------- Multi-Directional Horizon Bent Normal Baker ----------
+
+@compute @workgroup_size(16, 16)
+fn op_height_to_bent_normal(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let h0 = in_s0[idx];
+    let dirs = clamp(P.u_extra.x, 4u, 24u);
+    let steps = clamp(P.u_extra.y, 3u, 16u);
+    let rad_px = max(clamp(P.p0.x, 0.004, 0.15) * f32(max(P.dims.x, P.dims.y)), 2.0);
+    let str_k = clamp(P.p0.y, 0.1, 4.0);
+    let bias = clamp(P.p0.z, 0.0, 0.25);
+    let y_sign = P.p0.w; // +1.0 OpenGL, -1.0 DirectX
+    let h_scale = rad_px * 0.28;
+
+    var bx = 0.0;
+    var by = 0.0;
+    var bz = 0.0;
+    for (var d = 0u; d < dirs; d = d + 1u) {
+        let ang = (f32(d) / f32(dirs)) * TAU;
+        let dx = cos(ang);
+        let dy = sin(ang);
+        var max_sin = 0.0;
+        for (var s = 1u; s <= steps; s = s + 1u) {
+            let tf = f32(s) / f32(steps);
+            let r = max(tf * tf * rad_px, 1.0);
+            let sx = i32(round(f32(gid.x) + dx * r));
+            let sy = i32(round(f32(gid.y) + dy * r));
+            let dh = (s0_wrap(sx, sy) - h0) * h_scale - bias;
+            if (dh > 0.0) {
+                let se = min((dh / sqrt(dh * dh + r * r)) * (1.0 - clamp(r / (rad_px * 1.15), 0.0, 1.0) * 0.45), 0.99);
+                max_sin = max(max_sin, se);
+            }
+        }
+        let alpha = asin(max_sin);
+        let phi_mid = 0.5 * (alpha + PI * 0.5);
+        let w_open = max(1.0 - max_sin, 0.02);
+        let c_phi = cos(phi_mid);
+        let s_phi = sin(phi_mid);
+        bx += dx * c_phi * w_open * str_k;
+        by += dy * c_phi * w_open * str_k;
+        bz += s_phi * w_open;
+    }
+
+    let n = normalize(vec3<f32>(bx, -by * y_sign, max(bz, 0.15 * f32(dirs))));
+    out_c[idx] = pack_rgba(vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0));
+}
+
+// ---------- Substance Multi-Directional Warp (avg / min / max / chain) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_multi_dir_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let u0 = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let v0 = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let is_col = P.dims.w == 1u;
+    let dirs = clamp(P.u_extra.x, 2u, 8u);
+    let mode_m = P.u_extra.y;
+    let inten = P.p0.x;
+    let base_rad = P.p0.y * (PI / 180.0);
+
+    if (mode_m == 3u) {
+        var cu = u0;
+        var cv = v0;
+        let step_k = 1.0 / f32(dirs);
+        for (var k = 0u; k < dirs; k = k + 1u) {
+            let a = base_rad + (f32(k) / f32(dirs)) * TAU;
+            let m_w = s1_bilerp(cu, cv) - 0.5;
+            cu += cos(a) * inten * m_w * step_k;
+            cv += sin(a) * inten * m_w * step_k;
+        }
+        if (is_col) {
+            out_c[idx] = pack_rgba(c0_bilerp(cu, cv));
+        } else {
+            out_s[idx] = clamp(s0_bilerp(cu, cv), 0.0, 1.0);
+        }
+        return;
+    }
+
+    let m = in_s1[idx] - 0.5;
+    if (is_col) {
+        var acc = vec3<f32>(0.0);
+        if (mode_m == 1u) { acc = vec3<f32>(1e9); }
+        else if (mode_m == 2u) { acc = vec3<f32>(-1e9); }
+        for (var k = 0u; k < dirs; k = k + 1u) {
+            let a = base_rad + (f32(k) / f32(dirs)) * TAU;
+            let cv = c0_bilerp(u0 + cos(a) * inten * m, v0 + sin(a) * inten * m).xyz;
+            if (mode_m == 1u) { acc = min(acc, cv); }
+            else if (mode_m == 2u) { acc = max(acc, cv); }
+            else { acc += cv; }
+        }
+        if (mode_m == 0u) { acc /= f32(dirs); }
+        out_c[idx] = pack_rgba(vec4<f32>(clamp(acc, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+    } else {
+        var acc_s = 0.0;
+        if (mode_m == 1u) { acc_s = 1e9; }
+        else if (mode_m == 2u) { acc_s = -1e9; }
+        for (var k = 0u; k < dirs; k = k + 1u) {
+            let a = base_rad + (f32(k) / f32(dirs)) * TAU;
+            let sv = s0_bilerp(u0 + cos(a) * inten * m, v0 + sin(a) * inten * m);
+            if (mode_m == 1u) { acc_s = min(acc_s, sv); }
+            else if (mode_m == 2u) { acc_s = max(acc_s, sv); }
+            else { acc_s += sv; }
+        }
+        if (mode_m == 0u) { acc_s /= f32(dirs); }
+        out_s[idx] = clamp(acc_s, 0.0, 1.0);
+    }
+}

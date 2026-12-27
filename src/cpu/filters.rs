@@ -112,6 +112,120 @@ pub fn dir_warp(src: &NodeBuf, warp_map: &ScalarBuf, intensity: f32, angle_deg: 
     }
 }
 
+/// Substance-grade Multi-Directional Warp (`avg`, `min`, `max`, `chain`) across `2..=8` directions.
+pub fn multi_dir_warp(
+    src: &NodeBuf,
+    warp_map: &ScalarBuf,
+    intensity: f32,
+    directions: u32,
+    angle_deg: f32,
+    mode: &str,
+) -> NodeBuf {
+    let w = warp_map.width;
+    let h = warp_map.height;
+    let inv_w = 1.0 / w as f32;
+    let inv_h = 1.0 / h as f32;
+    let dirs = directions.clamp(2, 8);
+    let base_rad = angle_deg.to_radians();
+    let mode_code: u8 = match mode.to_ascii_lowercase().as_str() {
+        "min" => 1,
+        "max" => 2,
+        "chain" => 3,
+        _ => 0, // avg
+    };
+
+    let mut dir_vecs = Vec::with_capacity(dirs as usize);
+    for k in 0..dirs {
+        let a = base_rad + (k as f32 / dirs as f32) * TAU;
+        dir_vecs.push((a.cos() * intensity, a.sin() * intensity));
+    }
+
+    match src {
+        NodeBuf::Scalar(s) => NodeBuf::Scalar(parallel_rows_scalar(w, h, |x, y| {
+            let u0 = (x as f32 + 0.5) * inv_w;
+            let v0 = (y as f32 + 0.5) * inv_h;
+            if mode_code == 3 {
+                // Chain mode: sequential multi-directional domain warp
+                let mut cu = u0;
+                let mut cv = v0;
+                let step_k = 1.0 / dirs as f32;
+                for &(dx, dy) in &dir_vecs {
+                    let m = warp_map.sample_bilinear(cu, cv) - 0.5;
+                    cu += dx * m * step_k;
+                    cv += dy * m * step_k;
+                }
+                return s.sample_bilinear(cu, cv).clamp(0.0, 1.0);
+            }
+            let m = warp_map.data[(y * w + x) as usize] - 0.5;
+            let mut acc = match mode_code {
+                1 => f32::INFINITY,
+                2 => f32::NEG_INFINITY,
+                _ => 0.0,
+            };
+            for &(dx, dy) in &dir_vecs {
+                let sv = s.sample_bilinear(u0 + dx * m, v0 + dy * m);
+                match mode_code {
+                    1 => acc = acc.min(sv),
+                    2 => acc = acc.max(sv),
+                    _ => acc += sv,
+                }
+            }
+            if mode_code == 0 {
+                (acc / dirs as f32).clamp(0.0, 1.0)
+            } else {
+                acc.clamp(0.0, 1.0)
+            }
+        })),
+        NodeBuf::Color(c) => NodeBuf::Color(parallel_rows_color(w, h, |x, y| {
+            let u0 = (x as f32 + 0.5) * inv_w;
+            let v0 = (y as f32 + 0.5) * inv_h;
+            if mode_code == 3 {
+                let mut cu = u0;
+                let mut cv = v0;
+                let step_k = 1.0 / dirs as f32;
+                for &(dx, dy) in &dir_vecs {
+                    let m = warp_map.sample_bilinear(cu, cv) - 0.5;
+                    cu += dx * m * step_k;
+                    cv += dy * m * step_k;
+                }
+                return c.sample_bilinear(cu, cv);
+            }
+            let m = warp_map.data[(y * w + x) as usize] - 0.5;
+            let mut acc = match mode_code {
+                1 => [f32::INFINITY; 4],
+                2 => [f32::NEG_INFINITY; 4],
+                _ => [0.0f32; 4],
+            };
+            for &(dx, dy) in &dir_vecs {
+                let cv = c.sample_bilinear(u0 + dx * m, v0 + dy * m);
+                for ch in 0..3 {
+                    match mode_code {
+                        1 => acc[ch] = acc[ch].min(cv[ch]),
+                        2 => acc[ch] = acc[ch].max(cv[ch]),
+                        _ => acc[ch] += cv[ch],
+                    }
+                }
+            }
+            if mode_code == 0 {
+                let inv_d = 1.0 / dirs as f32;
+                [
+                    (acc[0] * inv_d).clamp(0.0, 1.0),
+                    (acc[1] * inv_d).clamp(0.0, 1.0),
+                    (acc[2] * inv_d).clamp(0.0, 1.0),
+                    1.0,
+                ]
+            } else {
+                [
+                    acc[0].clamp(0.0, 1.0),
+                    acc[1].clamp(0.0, 1.0),
+                    acc[2].clamp(0.0, 1.0),
+                    1.0,
+                ]
+            }
+        })),
+    }
+}
+
 /// Slope Blur: Substance's signature edge-chipping & rock-erosion filter.
 /// Marches `samples` steps along the gradient of `slope` map and aggregates with `min`, `max`, or `blur`.
 pub fn slope_blur(
@@ -246,11 +360,15 @@ pub fn curve(src: &ScalarBuf, mut points: Vec<(f32, f32)>) -> ScalarBuf {
         return src.clone();
     }
     points.sort_by(|a, b| a.0.total_cmp(&b.0));
-    if points.first().unwrap().0 > 0.0 {
-        points.insert(0, (0.0, points[0].1));
+    if let Some(&(first_x, first_y)) = points.first()
+        && first_x > 0.0
+    {
+        points.insert(0, (0.0, first_y));
     }
-    if points.last().unwrap().0 < 1.0 {
-        points.push((1.0, points.last().unwrap().1));
+    if let Some(&(last_x, last_y)) = points.last()
+        && last_x < 1.0
+    {
+        points.push((1.0, last_y));
     }
 
     // Build 1025-sample LUT with Fritsch-Carlson / Catmull-Rom smooth interpolation
@@ -634,6 +752,88 @@ pub fn height_to_ao(
         }
         let avg_occ = (occ_sum / dirs as f32) * str_k;
         (1.0 - avg_occ).clamp(0.08, 1.0)
+    })
+}
+
+/// Multi-Directional Horizon Bent Normal Baker from Height map.
+/// Computes the normalized average unoccluded sky direction in tangent space (OpenGL +Y or DirectX -Y),
+/// eliminating indirect specular light-leaking in Unreal Engine 5 and Unity HDRP.
+pub fn height_to_bent_normal(
+    src: &ScalarBuf,
+    radius: f32,
+    directions: u32,
+    steps: u32,
+    strength: f32,
+    bias: f32,
+    format: NormalFormat,
+) -> ColorBuf {
+    let w = src.width;
+    let h = src.height;
+    let dirs = directions.clamp(4, 24);
+    let stps = steps.clamp(3, 16);
+    let rad_px = (radius.clamp(0.004, 0.15) * w.max(h) as f32).max(2.0);
+    let str_k = strength.clamp(0.1, 4.0);
+    let b = bias.clamp(0.0, 0.25);
+    let height_scale = rad_px * 0.28;
+    let y_sign = match format {
+        NormalFormat::OpenGl => 1.0f32,
+        NormalFormat::DirectX => -1.0f32,
+    };
+
+    let mut dir_vecs = Vec::with_capacity(dirs as usize);
+    for d in 0..dirs {
+        let ang = (d as f32 / dirs as f32) * TAU;
+        dir_vecs.push((ang.cos(), ang.sin()));
+    }
+    let mut step_r = Vec::with_capacity(stps as usize);
+    for s in 1..=stps {
+        let t = s as f32 / stps as f32;
+        step_r.push((t * t * rad_px).max(1.0));
+    }
+
+    parallel_rows_color(w, h, |x, y| {
+        let h0 = src.data[(y * w + x) as usize];
+        let mut bx = 0.0f32;
+        let mut by = 0.0f32;
+        let mut bz = 0.0f32;
+
+        for &(dx, dy) in &dir_vecs {
+            let mut max_sin = 0.0f32;
+            for &r in &step_r {
+                let sx = (x as f32 + dx * r).round() as i32;
+                let sy = (y as f32 + dy * r).round() as i32;
+                let hs = src.get_wrap(sx, sy);
+                let dh = (hs - h0) * height_scale - b;
+                if dh > 0.0 {
+                    let sin_elev = dh / (dh * dh + r * r).sqrt();
+                    let atten = 1.0 - (r / (rad_px * 1.15)).clamp(0.0, 1.0) * 0.45;
+                    let s_eff = (sin_elev * atten).min(0.99);
+                    if s_eff > max_sin {
+                        max_sin = s_eff;
+                    }
+                }
+            }
+            let alpha = max_sin.asin();
+            let phi_mid = 0.5 * (alpha + std::f32::consts::FRAC_PI_2);
+            let w_open = (1.0 - max_sin).max(0.02);
+            let c_phi = phi_mid.cos();
+            let s_phi = phi_mid.sin();
+            bx += dx * c_phi * w_open * str_k;
+            by += dy * c_phi * w_open * str_k;
+            bz += s_phi * w_open;
+        }
+
+        // Convert texture-space (+u right, +v down) to tangent-space (+X right, +Y up in OpenGL / -Y in DirectX)
+        let nx = bx;
+        let ny = -by * y_sign;
+        let nz = bz.max(0.15 * dirs as f32);
+        let inv_len = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+        [
+            (nx * inv_len) * 0.5 + 0.5,
+            (ny * inv_len) * 0.5 + 0.5,
+            (nz * inv_len) * 0.5 + 0.5,
+            1.0,
+        ]
     })
 }
 
@@ -1892,5 +2092,51 @@ mod tests {
         assert!(lum.data[0] > 0.35 && lum.data[0] < 0.65);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_height_to_bent_normal_flat_wall_and_opengl_vs_directx() {
+        // Flat plane -> bent normal must point straight up (0, 0, +1) -> [0.5, 0.5, 1.0]
+        let flat = ScalarBuf::new(32, 32, 0.5);
+        let bn_flat = height_to_bent_normal(&flat, 0.1, 12, 6, 1.2, 0.01, NormalFormat::OpenGl);
+        let p0 = bn_flat.get_wrap(16, 16);
+        assert!((p0[0] - 0.5).abs() < 1e-3 && (p0[1] - 0.5).abs() < 1e-3 && p0[2] > 0.99);
+
+        // Tall wall on the right half (x >= 18): pixel at x=15 has wall to +X -> bent normal tilts LEFT (nx < 0 -> R < 0.5)
+        let mut step = ScalarBuf::new(32, 32, 0.1);
+        for y in 0..32 {
+            for x in 18..28 {
+                step.data[y * 32 + x] = 0.95;
+            }
+        }
+        let bn_gl = height_to_bent_normal(&step, 0.25, 12, 8, 1.5, 0.01, NormalFormat::OpenGl);
+        let bn_dx = height_to_bent_normal(&step, 0.25, 12, 8, 1.5, 0.01, NormalFormat::DirectX);
+        let p_left = bn_gl.get_wrap(15, 16);
+        assert!(p_left[0] < 0.45, "wall on +X must bend normal toward -X, got R={}", p_left[0]);
+        // Unit length & exact Y mirror between OpenGL and DirectX
+        for (a, b) in bn_gl.data.iter().zip(bn_dx.data.iter()) {
+            let nx = a[0] * 2.0 - 1.0;
+            let ny = a[1] * 2.0 - 1.0;
+            let nz = a[2] * 2.0 - 1.0;
+            assert!(((nx * nx + ny * ny + nz * nz).sqrt() - 1.0).abs() < 1e-3);
+            assert!(nz > 0.1);
+            assert!(((a[1] + b[1]) - 1.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn test_multi_dir_warp_all_modes_scalar_and_color() {
+        let sq = synthetic_square_buf(32, 32);
+        let wm = crate::cpu::noise::run_parallel_scalar(32, 32, |_, _, u, v| {
+            crate::cpu::noise::torus_simplex_2d(u, v, 4.0, 9)
+        });
+        let s_in = NodeBuf::Scalar(sq.clone());
+        let c_in = NodeBuf::Color(sq.to_color());
+        for mode in ["avg", "min", "max", "chain"] {
+            let os = multi_dir_warp(&s_in, &wm, 0.04, 4, 15.0, mode).as_scalar();
+            let oc = multi_dir_warp(&c_in, &wm, 0.04, 4, 15.0, mode).as_color();
+            assert!(os.data.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+            assert!(oc.data.iter().all(|p| p[0].is_finite() && (0.0..=1.0).contains(&p[0])));
+        }
     }
 }

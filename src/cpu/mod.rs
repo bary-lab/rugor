@@ -70,6 +70,10 @@ pub fn evaluate_cpu_dims(
         Some(ref id) => Some(get(id)?.as_scalar()),
         None => None,
     };
+    let bent_normal = match graph.output.bent_normal {
+        Some(ref id) => Some(get(id)?.as_color()),
+        None => None,
+    };
 
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     Ok(PbrMaps {
@@ -85,6 +89,7 @@ pub fn evaluate_cpu_dims(
         ao,
         emissive,
         clearcoat,
+        bent_normal,
         backend: "cpu-simd".to_string(),
         compute_ms: ms,
         kernel_ms: ms,
@@ -275,7 +280,9 @@ fn eval_node(
                 let src = req_scalar(node, "src", bufs)?;
                 e.insert(filters::build_flood_fill_field(&src, threshold, connect_8));
             }
-            let field = ff_cache.get(&cache_key).unwrap();
+            let field = ff_cache
+                .get(&cache_key)
+                .ok_or_else(|| "internal flood_fill cache miss".to_string())?;
             let out = match node.op.as_str() {
                 "flood_fill_random" => filters::flood_fill_random_from_field(
                     field,
@@ -315,6 +322,15 @@ fn eval_node(
             let intensity = node.get_f32("intensity", 0.04);
             let angle = node.get_f32("angle", 0.0);
             Ok(filters::dir_warp(src, &wm, intensity, angle))
+        }
+        "multi_dir_warp" => {
+            let src = req_node(node, "src", bufs)?;
+            let wm = req_scalar(node, "warp_map", bufs)?;
+            let intensity = node.get_f32("intensity", 0.03);
+            let dirs = node.get_u32("directions", 4);
+            let angle = node.get_f32("angle", 0.0);
+            let mode = node.get_str("mode", "avg");
+            Ok(filters::multi_dir_warp(src, &wm, intensity, dirs, angle, mode))
         }
         "slope_blur" => {
             let src = req_scalar(node, "src", bufs)?;
@@ -389,6 +405,21 @@ fn eval_node(
             let bias = node.get_f32("bias", 0.02);
             Ok(NodeBuf::Scalar(filters::height_to_ao(
                 &src, radius, dirs, steps, strength, bias,
+            )))
+        }
+        "height_to_bent_normal" => {
+            let src = req_scalar(node, "src", bufs)?;
+            let radius = node.get_f32("radius", 0.03);
+            let dirs = node.get_u32("directions", 12);
+            let steps = node.get_u32("steps", 8);
+            let strength = node.get_f32("strength", 1.2);
+            let bias = node.get_f32("bias", 0.02);
+            let fmt = node
+                .get_ref("format")
+                .and_then(NormalFormat::from_str_name)
+                .unwrap_or(mat_normal_fmt);
+            Ok(NodeBuf::Color(filters::height_to_bent_normal(
+                &src, radius, dirs, steps, strength, bias, fmt,
             )))
         }
         "curvature" => {

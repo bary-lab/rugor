@@ -62,6 +62,7 @@ mod inner {
         st_hgt: wgpu::Buffer,
         st_emi: Option<wgpu::Buffer>,
         st_cc: Option<wgpu::Buffer>,
+        st_bn: Option<wgpu::Buffer>,
     }
 
     struct GpuContext {
@@ -203,7 +204,7 @@ mod inner {
 
     impl GpuContext {
         fn get_pipeline(&self, entry: &'static str) -> wgpu::ComputePipeline {
-            let mut map = self.pipelines.lock().unwrap();
+            let mut map = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(p) = map.get(entry) {
                 return p.clone();
             }
@@ -372,6 +373,9 @@ mod inner {
         if let Some(ref cc) = graph.output.clearcoat {
             out_ids.insert(cc.as_str());
         }
+        if let Some(ref bn) = graph.output.bent_normal {
+            out_ids.insert(bn.as_str());
+        }
 
         let mut last_use: HashMap<&str, usize> = HashMap::new();
         for (step, &node_idx) in active_indices.iter().enumerate() {
@@ -490,6 +494,10 @@ mod inner {
             Some(ref id) => Some(ensure_scalar(id, &slots, &mut pool, &mut steps)?),
             None => None,
         };
+        let bn_c = match graph.output.bent_normal {
+            Some(ref id) => Some(ensure_color(id, &slots, &mut pool, &mut steps)?),
+            None => None,
+        };
 
         // Pack (roughness, metallic, ao) into one compact f16 RGBA buffer for fast 4K readback!
         let rma_c = pool.alloc_c();
@@ -525,7 +533,7 @@ mod inner {
             })
         };
 
-        let mut cache_guard = ctx.buf_cache.lock().unwrap();
+        let mut cache_guard = ctx.buf_cache.lock().unwrap_or_else(|e| e.into_inner());
         let need_rebuild = match cache_guard.as_ref() {
             Some(c) => c.w != w || c.h != h,
             None => true,
@@ -542,14 +550,20 @@ mod inner {
                 st_hgt: mk_staging("st-height", s_bytes),
                 st_emi: None,
                 st_cc: None,
+                st_bn: None,
             });
         }
-        let cached = cache_guard.as_mut().unwrap();
+        let cached = cache_guard
+            .as_mut()
+            .ok_or_else(|| "gpu buffer cache missing".to_string())?;
         if emi_c.is_some() && cached.st_emi.is_none() {
             cached.st_emi = Some(mk_staging("st-emissive", c_bytes));
         }
         if cc_s.is_some() && cached.st_cc.is_none() {
             cached.st_cc = Some(mk_staging("st-clearcoat", s_bytes));
+        }
+        if bn_c.is_some() && cached.st_bn.is_none() {
+            cached.st_bn = Some(mk_staging("st-bent-normal", c_bytes));
         }
         while cached.s_bufs.len() < pool.scalar_total {
             let i = cached.s_bufs.len();
@@ -581,6 +595,7 @@ mod inner {
         let st_hgt = &cached.st_hgt;
         let st_emi = cached.st_emi.as_ref();
         let st_cc = cached.st_cc.as_ref();
+        let st_bn = cached.st_bn.as_ref();
 
         // Pack all dispatch uniforms into ONE contiguous buffer
         let dispatch_count = steps
@@ -782,7 +797,9 @@ mod inner {
                             *connect_8,
                         ));
                     }
-                    let field = ff_cache.get(&key).unwrap();
+                    let field = ff_cache
+                        .get(&key)
+                        .ok_or_else(|| "internal gpu flood_fill cache miss".to_string())?;
                     let result = match kind {
                         FloodFillOpKind::Random { min_v, max_v, seed } => {
                             crate::cpu::filters::flood_fill_random_from_field(
@@ -825,6 +842,9 @@ mod inner {
         if let (Some(cs), Some(buf)) = (cc_s, st_cc) {
             encoder.copy_buffer_to_buffer(&s_bufs[cs], 0, buf, 0, s_bytes);
         }
+        if let (Some(bc), Some(buf)) = (bn_c, st_bn) {
+            encoder.copy_buffer_to_buffer(&c_bufs[bc], 0, buf, 0, c_bytes);
+        }
 
         ctx.queue.submit(std::iter::once(encoder.finish()));
 
@@ -835,6 +855,7 @@ mod inner {
         let sl_hgt = st_hgt.slice(..);
         let sl_emi = emi_c.and_then(|_| st_emi.map(|b| b.slice(..)));
         let sl_cc = cc_s.and_then(|_| st_cc.map(|b| b.slice(..)));
+        let sl_bn = bn_c.and_then(|_| st_bn.map(|b| b.slice(..)));
 
         sl_alb.map_async(wgpu::MapMode::Read, |_| {});
         sl_nrm.map_async(wgpu::MapMode::Read, |_| {});
@@ -844,6 +865,9 @@ mod inner {
             sl.map_async(wgpu::MapMode::Read, |_| {});
         }
         if let Some(ref sl) = sl_cc {
+            sl.map_async(wgpu::MapMode::Read, |_| {});
+        }
+        if let Some(ref sl) = sl_bn {
             sl.map_async(wgpu::MapMode::Read, |_| {});
         }
 
@@ -878,10 +902,17 @@ mod inner {
             ),
             None => None,
         };
+        let v_bn = match sl_bn {
+            Some(ref sl) => Some(
+                sl.get_mapped_range()
+                    .map_err(|e| format!("map bent_normal failed: {e}"))?,
+            ),
+            None => None,
+        };
 
         let n_px = (w as usize) * (h as usize);
         let (albedo_data, normal_data, (rough_data, metal_data, ao_data), height_data) =
-            std::thread::scope(|s| {
+            std::thread::scope(|s| -> Result<_, String> {
                 let t1 = s.spawn(|| unpack_f16_rgba_fast(&v_alb, n_px));
                 let t2 = s.spawn(|| unpack_f16_rgba_fast(&v_nrm, n_px));
                 let t3 = s.spawn(|| unpack_f16_rma_fast(&v_rma, n_px));
@@ -897,13 +928,13 @@ mod inner {
                     }
                     h
                 });
-                (
-                    t1.join().unwrap(),
-                    t2.join().unwrap(),
-                    t3.join().unwrap(),
-                    t4.join().unwrap(),
-                )
-            });
+                Ok((
+                    t1.join().map_err(|_| "gpu albedo unpack worker panicked".to_string())?,
+                    t2.join().map_err(|_| "gpu normal unpack worker panicked".to_string())?,
+                    t3.join().map_err(|_| "gpu rma unpack worker panicked".to_string())?,
+                    t4.join().map_err(|_| "gpu height unpack worker panicked".to_string())?,
+                ))
+            })?;
 
         let emissive = v_emi.as_ref().map(|buf| ColorBuf {
             width: w,
@@ -926,6 +957,11 @@ mod inner {
                 data: cc,
             }
         });
+        let bent_normal = v_bn.as_ref().map(|buf| ColorBuf {
+            width: w,
+            height: h,
+            data: unpack_f16_rgba_fast(buf, n_px),
+        });
 
         drop(v_alb);
         drop(v_nrm);
@@ -933,6 +969,7 @@ mod inner {
         drop(v_hgt);
         drop(v_emi);
         drop(v_cc);
+        drop(v_bn);
         st_alb.unmap();
         st_nrm.unmap();
         st_rma.unmap();
@@ -944,6 +981,11 @@ mod inner {
         }
         if cc_s.is_some()
             && let Some(buf) = st_cc
+        {
+            buf.unmap();
+        }
+        if bn_c.is_some()
+            && let Some(buf) = st_bn
         {
             buf.unmap();
         }
@@ -985,6 +1027,7 @@ mod inner {
             },
             emissive,
             clearcoat,
+            bent_normal,
             backend: ctx.backend_name.clone(),
             compute_ms: t0.elapsed().as_secs_f64() * 1000.0,
             kernel_ms,
@@ -1529,6 +1572,34 @@ mod inner {
                 }
                 Ok(out)
             }
+            "multi_dir_warp" => {
+                let src_id = node.get_ref("src").ok_or("multi_dir_warp requires src")?;
+                let src = *slots.get(src_id).ok_or("multi_dir_warp missing src")?;
+                let (wm, tmp) = get_scalar_input(node, "warp_map", slots, pool, dispatches, w, h)?;
+                params.u_extra[0] = node.get_u32("directions", 4);
+                params.u_extra[1] = match node.get_str("mode", "avg").to_ascii_lowercase().as_str() {
+                    "min" => 1,
+                    "max" => 2,
+                    "chain" => 3,
+                    _ => 0,
+                };
+                params.p0[0] = node.get_f32("intensity", 0.03);
+                params.p0[1] = node.get_f32("angle", 0.0);
+                let out = match src.kind {
+                    SlotKind::Color => {
+                        params.dims[3] = 1;
+                        push_c("op_multi_dir_warp", params, None, Some(wm), None, Some(src.pool_idx), None, pool, dispatches)
+                    }
+                    SlotKind::Scalar => {
+                        params.dims[3] = 0;
+                        push_s("op_multi_dir_warp", params, Some(src.pool_idx), Some(wm), None, None, pool, dispatches)
+                    }
+                };
+                if let Some(t) = tmp {
+                    pool.free_s(t);
+                }
+                Ok(out)
+            }
             "slope_blur" => {
                 let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
                 let (s1, t1) = get_scalar_input(node, "slope", slots, pool, dispatches, w, h)?;
@@ -1583,11 +1654,15 @@ mod inner {
                 if pts.is_empty() {
                     pts = vec![(0.0, 0.0), (1.0, 1.0)];
                 }
-                if pts.first().unwrap().0 > 0.0 {
-                    pts.insert(0, (0.0, pts[0].1));
+                if let Some(&(fx, fy)) = pts.first()
+                    && fx > 0.0
+                {
+                    pts.insert(0, (0.0, fy));
                 }
-                if pts.last().unwrap().0 < 1.0 {
-                    pts.push((1.0, pts.last().unwrap().1));
+                if let Some(&(lx, ly)) = pts.last()
+                    && lx < 1.0
+                {
+                    pts.push((1.0, ly));
                 }
                 let n = pts.len().min(16);
                 params.u_extra[3] = n as u32;
@@ -1761,6 +1836,28 @@ mod inner {
                     0.0,
                 ];
                 let out = push_s("op_height_to_ao", params, Some(s0), None, None, None, pool, dispatches);
+                if let Some(t) = t0 { pool.free_s(t); }
+                Ok(out)
+            }
+            "height_to_bent_normal" => {
+                let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
+                params.u_extra[0] = node.get_u32("directions", 12);
+                params.u_extra[1] = node.get_u32("steps", 8);
+                let fmt = node
+                    .get_ref("format")
+                    .and_then(NormalFormat::from_str_name)
+                    .unwrap_or(mat_nf);
+                let y_sign = match fmt {
+                    NormalFormat::OpenGl => 1.0,
+                    NormalFormat::DirectX => -1.0,
+                };
+                params.p0 = [
+                    node.get_f32("radius", 0.03),
+                    node.get_f32("strength", 1.2),
+                    node.get_f32("bias", 0.02),
+                    y_sign,
+                ];
+                let out = push_c("op_height_to_bent_normal", params, Some(s0), None, None, None, None, pool, dispatches);
                 if let Some(t) = t0 { pool.free_s(t); }
                 Ok(out)
             }

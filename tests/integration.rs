@@ -271,6 +271,7 @@ fn test_export_png_exr_glb_and_preview() {
         glb: true,
         glb_max_res: 128,
         html: false,
+        mtlx: false,
     };
     let summary = export_pbr_maps(&maps, &tmp_dir, &opts).unwrap();
     assert!(summary.files.len() >= 15);
@@ -497,6 +498,7 @@ fn test_non_square_trim_sheet_and_extended_pbr_pipeline() {
         glb: true,
         glb_max_res: 256,
         html: false,
+        mtlx: false,
     };
     let summary = export_pbr_maps(&maps, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("lacquered_carbon_emissive_emissive.png").exists());
@@ -593,6 +595,7 @@ fn test_image_input_multi_engine_pack_and_html_inspector() {
         glb: true,
         glb_max_res: 128,
         html: true,
+        mtlx: false,
     };
     export_pbr_maps(&maps_cpu, &out_all, &opts_all).unwrap();
     assert!(out_all.join("img_pack_test_orm.png").exists());
@@ -619,10 +622,101 @@ fn test_image_input_multi_engine_pack_and_html_inspector() {
         glb: false,
         glb_max_res: 128,
         html: false,
+        mtlx: false,
     };
     export_pbr_maps(&maps_cpu, &out_godot, &opts_godot).unwrap();
     assert!(out_godot.join("img_pack_test_orm.png").exists());
     assert!(out_godot.join("img_pack_test_normal_gl.png").exists());
 
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_bent_normal_multi_dir_warp_parity_and_mtlx_export() {
+    let dsl = r#"material "vfx_bent_mtlx" {
+  res: 128
+  normal_format: opengl
+  seed: 77
+
+  base = tile_gen(pattern=brick, tiles_x=4, tiles_y=8, mortar=0.06, bevel=0.08, rand_height=0.2)
+  warp_n = fbm(mode=simplex, scale=6, octaves=4, gain=0.5)
+  w_min = multi_dir_warp(src=base, warp_map=warp_n, intensity=0.025, directions=4, angle=15, mode=min)
+  w_chain = multi_dir_warp(src=w_min, warp_map=warp_n, intensity=0.02, directions=4, mode=chain)
+  height = blend(a=w_min, b=w_chain, mode=mix, opacity=0.45)
+  normal = height_to_normal(src=height, strength=4.0, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.03, directions=10, steps=6, strength=1.2)
+  bn = height_to_bent_normal(src=height, radius=0.03, directions=10, steps=6, strength=1.3)
+  albedo = color_ramp(src=height, stops=[0.0:#4d4640, 0.5:#7d6b5d, 1.0:#a89684])
+  roughness = levels(src=height, in_low=0.0, in_high=1.0, out_low=0.85, out_high=0.45)
+  metallic = constant(0.0)
+  cc = constant(0.6)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+    clearcoat: cc
+    bent_normal: bn
+  }
+}
+"#;
+
+    let g = parse_rgm(dsl).expect("parse vfx_bent_mtlx");
+    let g_rt = parse_rgm(&g.to_dsl()).expect("roundtrip bent_normal DSL");
+    let cpu = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu eval");
+    assert!(cpu.bent_normal.is_some());
+    let audit = audit_pbr_maps(&cpu);
+    assert!(audit.passed && audit.score == 100, "audit failed: {:?}", audit.issues);
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g_rt, Some(128), EvalBackend::Gpu).expect("gpu eval");
+        let mae_col = |a: &[[f32; 4]], b: &[[f32; 4]]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| {
+                    ((x[0] - y[0]).abs() + (x[1] - y[1]).abs() + (x[2] - y[2]).abs()) / 3.0
+                })
+                .sum::<f32>()
+                / a.len() as f32
+        };
+        let bn_mae = mae_col(
+            &cpu.bent_normal.as_ref().unwrap().data,
+            &gpu.bent_normal.as_ref().unwrap().data,
+        );
+        let h_mae = cpu
+            .height
+            .data
+            .iter()
+            .zip(gpu.height.data.iter())
+            .map(|(x, y)| (x - y).abs())
+            .sum::<f32>()
+            / cpu.height.data.len() as f32;
+        assert!(h_mae < 0.015, "multi_dir_warp CPU/GPU height drift: {h_mae:.5}");
+        assert!(bn_mae < 0.015, "bent_normal CPU/GPU drift: {bn_mae:.5}");
+    }
+
+    let tmp_dir = std::env::temp_dir().join("rugor_test_v120_mtlx");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let opts = ExportOptions {
+        png: true,
+        exr: true,
+        orm: true,
+        pack: PackTarget::Unreal,
+        glb: false,
+        glb_max_res: 128,
+        html: false,
+        mtlx: true,
+    };
+    export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
+    assert!(tmp_dir.join("vfx_bent_mtlx_bent_normal.png").exists());
+    assert!(tmp_dir.join("vfx_bent_mtlx_bent_normal.exr").exists());
+    let mtlx_str = fs::read_to_string(tmp_dir.join("vfx_bent_mtlx.mtlx")).unwrap();
+    assert!(mtlx_str.contains("<materialx version=\"1.38\">"));
+    assert!(mtlx_str.contains("<open_pbr_surface "));
+    assert!(mtlx_str.contains("vfx_bent_mtlx_bent_normal.png"));
+    assert!(mtlx_str.contains("vfx_bent_mtlx_clearcoat.png"));
     let _ = fs::remove_dir_all(&tmp_dir);
 }

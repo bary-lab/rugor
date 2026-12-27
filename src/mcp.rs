@@ -220,6 +220,7 @@ fn tool_schemas() -> JsonValue {
                 ("exr", "boolean", "Also export 32-bit float OpenEXR channels"),
                 ("glb", "boolean", "Also export Khronos glTF 2.0 material sphere .glb"),
                 ("html", "boolean", "Also export zero-CDN interactive HTML5 PBR inspector (*_viewer.html)"),
+                ("mtlx", "boolean", "Also export ASWF MaterialX v1.38 .mtlx XML (OpenPBR + Standard Surface)"),
             ], vec![])),
         ]),
         JsonValue::obj(vec![
@@ -357,6 +358,7 @@ fn dispatch_tool(name: &str, args: &JsonValue) -> Result<JsonValue, String> {
                     glb: args.get("glb").and_then(|v| v.as_bool()).unwrap_or(true),
                     glb_max_res: 1024,
                     html: args.get("html").and_then(|v| v.as_bool()).unwrap_or(false),
+                    mtlx: args.get("mtlx").and_then(|v| v.as_bool()).unwrap_or(false),
                 };
                 let summary = export_pbr_maps(&maps, &PathBuf::from(dir), &opts)?;
                 export_ms = summary.export_ms;
@@ -373,6 +375,7 @@ fn dispatch_tool(name: &str, args: &JsonValue) -> Result<JsonValue, String> {
                 ("height", JsonValue::u(maps.height_px as usize)),
                 ("has_emissive", JsonValue::b(maps.emissive.is_some())),
                 ("has_clearcoat", JsonValue::b(maps.clearcoat.is_some())),
+                ("has_bent_normal", JsonValue::b(maps.bent_normal.is_some())),
                 ("backend", JsonValue::s(maps.backend)),
                 ("compute_ms", JsonValue::n((maps.compute_ms * 100.0).round() / 100.0)),
                 ("export_ms", JsonValue::n((export_ms * 100.0).round() / 100.0)),

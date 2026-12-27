@@ -1,4 +1,4 @@
-# Rugor Benchmarks & Verification Report (`v1.1.0`)
+# Rugor Benchmarks & Verification Report (`v1.2.0`)
 
 > **Hardware**: Apple M1 (8-Core CPU, 8-Core GPU, Metal 4, 16 GB Unified Memory)  
 > **Toolchain**: `rustc 1.97.1` / `cargo 1.97.1`, macOS ARM64  
@@ -6,12 +6,12 @@
 
 ---
 
-## 1. Dual-Tier Binary Size Gate (`v1.1.0`)
+## 1. Dual-Tier Binary Size Gate (`v1.2.0`)
 
-| Build Tier | Cargo Flags | Budget | **Actual Size (`v1.1.0`)** | Margin |
+| Build Tier | Cargo Flags | Budget | **Actual Size (`v1.2.0`)** | Margin |
 |---|---|---|---|---|
-| **`rugor-lite`** (Zero GPU, pure CPU SIMD, 37 ops, PNG decoder, HTML5 viewer) | `--profile release-lite --no-default-features` | `<= 700 KB` | **`653,040 B` (`638 KB`)** | **62 KB under budget** |
-| **`rugor`** (Full `wgpu 31` Metal GPU Compute, 37 ops, PNG decoder, HTML5 viewer) | `--profile release-lite --features gpu` | `<= 2.35 MiB` | **`2,238,384 B` (`2.13 MiB`)** | **220 KB under budget** |
+| **`rugor-lite`** (Zero GPU, pure CPU SIMD, 39 ops, PNG decoder, MaterialX, HTML5 viewer) | `--profile release-lite --no-default-features` | `<= 720 KB` | **`669,728 B` (`654 KB`)** | **66 KB under budget** |
+| **`rugor`** (Full `wgpu 31` Metal GPU Compute, 39 ops, PNG decoder, MaterialX, HTML5 viewer) | `--profile release-lite --features gpu` | `<= 2.38 MiB` | **`2,255,040 B` (`2.15 MiB`)** | **240 KB under budget** |
 
 ---
 
@@ -57,12 +57,13 @@ Speedup of `gpu-metal` over 8-core Apple M1 CPU SIMD at 2K on `weathered_brick`:
 
 ---
 
-## 4. Quality & CI Verification Summary (`v1.1.0`)
+## 4. Quality & CI Verification Summary (`v1.2.0`)
 
+- Static Production Panic Audit: **`0` `.unwrap()/.expect()` calls** in non-test `src/`
 - `RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings`: **PASS (0 warnings)**
 - `RUSTFLAGS="-D warnings" cargo clippy --no-default-features --all-targets -- -D warnings`: **PASS (0 warnings)**
-- `RUSTFLAGS="-D warnings" cargo test --no-default-features`: **62/62 PASS** (53 unit tests + 9 integration tests)
-- `RUSTFLAGS="-D warnings" cargo test`: **62/62 PASS** (53 unit tests + 9 integration tests, including strict CPU↔GPU numerical parity `< 0.015` MAE across `flood_fill_*`, `image_input`, `edge_detect`, `splatter`, `emissive`/`clearcoat`, and non-square trim sheets)
+- `RUSTFLAGS="-D warnings" cargo test --no-default-features`: **66/66 PASS** (56 unit tests + 10 integration tests)
+- `RUSTFLAGS="-D warnings" cargo test`: **66/66 PASS** (56 unit tests + 10 integration tests, including strict CPU↔GPU numerical parity `< 0.015` MAE across `height_to_bent_normal`, `multi_dir_warp`, `flood_fill_*`, `image_input`, `edge_detect`, `splatter`, `emissive`/`clearcoat`, and non-square trim sheets)
 - Cross-platform CI matrix: `ubuntu-latest`, `macos-latest`, `windows-latest` + automated `release.yml` binaries (`macos-arm64`, `linux-x86_64`, `windows-x86_64`) with `SHA256SUMS.txt`
 - `rugor eval -i examples/broken_demo.rgm --autofix`: **`15/100 [FAIL]` → 4 semantic patches → `100/100 [PASS]`**
 - All 11 presets pass `100/100` PBR physical & seamlessness audit

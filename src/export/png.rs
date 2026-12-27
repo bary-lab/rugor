@@ -2,7 +2,7 @@
 //! Uses `miniz_oxide` (fast deflate) with Sub scanline filtering for compact output and zero `image` crate bloat.
 
 use miniz_oxide::deflate::compress_to_vec_zlib;
-use miniz_oxide::inflate::decompress_to_vec_zlib;
+use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
@@ -145,8 +145,15 @@ pub fn decode_png(bytes: &[u8]) -> Result<DecodedPng, String> {
     let mut saw_iend = false;
     let mut idat = Vec::new();
 
+    let read_u32_be = |slice: &[u8]| -> Result<u32, String> {
+        let arr: [u8; 4] = slice
+            .try_into()
+            .map_err(|_| "truncated 4-byte integer in PNG".to_string())?;
+        Ok(u32::from_be_bytes(arr))
+    };
+
     while pos + 12 <= bytes.len() {
-        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let len = read_u32_be(&bytes[pos..pos + 4])? as usize;
         let end_data = pos
             .checked_add(8)
             .and_then(|v| v.checked_add(len))
@@ -156,7 +163,7 @@ pub fn decode_png(bytes: &[u8]) -> Result<DecodedPng, String> {
         }
         let tag = &bytes[pos + 4..pos + 8];
         let data = &bytes[pos + 8..end_data];
-        let stored_crc = u32::from_be_bytes(bytes[end_data..end_data + 4].try_into().unwrap());
+        let stored_crc = read_u32_be(&bytes[end_data..end_data + 4])?;
         let calc_crc = crc32(&bytes[pos + 4..end_data]);
         if stored_crc != calc_crc {
             return Err(format!(
@@ -170,15 +177,18 @@ pub fn decode_png(bytes: &[u8]) -> Result<DecodedPng, String> {
                 if data.len() != 13 {
                     return Err("invalid IHDR length".to_string());
                 }
-                width = u32::from_be_bytes(data[0..4].try_into().unwrap());
-                height = u32::from_be_bytes(data[4..8].try_into().unwrap());
+                width = read_u32_be(&data[0..4])?;
+                height = read_u32_be(&data[4..8])?;
                 bit_depth = data[8];
                 color_type = data[9];
                 let compression = data[10];
                 let filter_method = data[11];
                 let interlace = data[12];
-                if width == 0 || height == 0 || width > 16384 || height > 16384 {
-                    return Err(format!("unsupported PNG dimensions {width}x{height}"));
+                if width == 0 || height == 0 || width > 8192 || height > 8192 {
+                    return Err(format!("unsupported PNG dimensions {width}x{height} (max 8192x8192)"));
+                }
+                if (width as u64) * (height as u64) > 67_108_864 {
+                    return Err(format!("PNG pixel count exceeds 64M limit ({width}x{height})"));
                 }
                 if !matches!(bit_depth, 8 | 16) {
                     return Err(format!("unsupported PNG bit depth {bit_depth} (expected 8 or 16)"));
@@ -220,9 +230,13 @@ pub fn decode_png(bytes: &[u8]) -> Result<DecodedPng, String> {
     let bytes_per_sample = (bit_depth / 8) as usize;
     let bpp = channels * bytes_per_sample;
     let stride = (width as usize) * bpp;
-    let expected_raw = (stride + 1) * (height as usize);
+    let expected_raw = (stride + 1)
+        .checked_mul(height as usize)
+        .ok_or("PNG scanline buffer size overflow")?;
 
-    let raw = decompress_to_vec_zlib(&idat).map_err(|e| format!("PNG zlib inflate failed: {e:?}"))?;
+    let max_inflate = expected_raw.saturating_add(65536);
+    let raw = decompress_to_vec_zlib_with_limit(&idat, max_inflate)
+        .map_err(|e| format!("PNG zlib inflate failed: {e:?}"))?;
     if raw.len() < expected_raw {
         return Err(format!(
             "PNG decompressed data too short ({} < {})",
@@ -480,10 +494,31 @@ mod tests {
     #[test]
     fn test_decode_png_rejects_corrupt_and_crc_mismatch() {
         assert!(decode_png(b"not a png").is_err());
-        let mut valid = encode_gray8(4, 4, &[128u8; 16]);
+        let valid = encode_gray8(4, 4, &[128u8; 16]);
+        // Every truncated prefix must fail cleanly without panicking
+        for cut in [0, 7, 8, 12, 20, 32, valid.len() - 1] {
+            assert!(decode_png(&valid[..cut]).is_err(), "truncation at {cut} should err");
+        }
         // Corrupt a byte inside IDAT to trigger CRC failure
-        let idx = valid.len() - 16;
-        valid[idx] ^= 0xff;
-        assert!(decode_png(&valid).unwrap_err().contains("CRC"));
+        let mut bad_crc = valid.clone();
+        let idx = bad_crc.len() - 16;
+        bad_crc[idx] ^= 0xff;
+        assert!(decode_png(&bad_crc).unwrap_err().contains("CRC"));
+
+        // Huge IHDR dimensions DoS guard (16000x16000 > 8192x8192 limit)
+        let mut dos = Vec::new();
+        dos.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&16000u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&16000u32.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = 2;
+        push_chunk(&mut dos, b"IHDR", &ihdr);
+        push_chunk(&mut dos, b"IEND", &[]);
+        assert!(decode_png(&dos).unwrap_err().contains("unsupported PNG dimensions"));
+
+        // Invalid scanline filter byte (filter=9)
+        let bad_filter = encode_png_core(2, 2, 8, 0, &[9, 0, 0, 0, 0, 0]);
+        assert!(decode_png(&bad_filter).unwrap_err().contains("invalid PNG scanline filter"));
     }
 }

@@ -41,6 +41,7 @@ COMMON OPTIONS:
   --backend <auto|gpu|cpu> Execution backend (default: auto)
   --pack <engine>          Channel packing preset: unreal (ORM), unity (MaskMap), godot, all
   --html                   Export zero-CDN single-file interactive HTML5 PBR inspector
+  --mtlx                   Export ASWF MaterialX v1.38 .mtlx XML (OpenPBR + Standard Surface)
   --exr                    Export lossless 32-bit float OpenEXR channels
   --no-glb                 Skip Khronos glTF 2.0 .glb material sphere export
   --autofix                (eval) Automatically repair graph & re-verify 100/100 score
@@ -192,6 +193,7 @@ fn run() -> Result<(), String> {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(1024),
                 html: has_flag(rest, "--html"),
+                mtlx: has_flag(rest, "--mtlx"),
             };
 
             let maps = evaluate_dims(&graph, dims, backend)?;

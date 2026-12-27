@@ -75,6 +75,7 @@ pub struct PbrOutputRefs {
     pub ao: String,
     pub emissive: Option<String>,
     pub clearcoat: Option<String>,
+    pub bent_normal: Option<String>,
 }
 
 impl NodeDef {
@@ -200,6 +201,11 @@ impl MaterialGraph {
         {
             return Err(format!("output.clearcoat references unknown node '{cc}'"));
         }
+        if let Some(ref bn) = self.output.bent_normal
+            && !id_to_idx.contains_key(bn.as_str())
+        {
+            return Err(format!("output.bent_normal references unknown node '{bn}'"));
+        }
 
         // DFS topological sort with cycle detection
         let n = self.nodes.len();
@@ -296,6 +302,9 @@ impl MaterialGraph {
         if let Some(ref cc) = self.output.clearcoat {
             let _ = writeln!(out, "    clearcoat: {cc}");
         }
+        if let Some(ref bn) = self.output.bent_normal {
+            let _ = writeln!(out, "    bent_normal: {bn}");
+        }
         out.push_str("  }\n");
         out.push_str("}\n");
         out
@@ -374,6 +383,13 @@ impl MaterialGraph {
                         Some(v.to_string())
                     };
                 }
+                "bent_normal" => {
+                    self.output.bent_normal = if v.eq_ignore_ascii_case("none") {
+                        None
+                    } else {
+                        Some(v.to_string())
+                    };
+                }
                 _ => return Err(format!("unknown output channel '{ch}'")),
             }
             self.topo_order()?;
@@ -411,6 +427,9 @@ impl MaterialGraph {
         }
         if let Some(ref cc) = self.output.clearcoat {
             stack.push(cc.clone());
+        }
+        if let Some(ref bn) = self.output.bent_normal {
+            stack.push(bn.clone());
         }
         while let Some(id) = stack.pop() {
             if live.insert(id.clone())
@@ -452,6 +471,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "splatter"
             | "image_input"
             | "dir_warp"
+            | "multi_dir_warp"
             | "slope_blur"
             | "edge_detect"
             | "flood_fill_random"
@@ -465,6 +485,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "blur"
             | "height_to_normal"
             | "height_to_ao"
+            | "height_to_bent_normal"
             | "curvature"
             | "weathering"
             | "blend"
@@ -494,6 +515,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("splatter", "generator", "pattern(splat|chip|flake|circle|square|diamond), count, layers, scale, scale_var, rot_var, lum_var, jitter, density, softness, blend_mode(max|add|height), seed"),
         ("image_input", "generator", "path(\"file.png\"), mode(luma|rgb), colorspace(srgb|linear)"),
         ("dir_warp", "filter", "src, warp_map, intensity, angle"),
+        ("multi_dir_warp", "filter", "src, warp_map, intensity, directions, angle, mode(avg|min|max|chain)"),
         ("slope_blur", "filter", "src, slope, intensity, samples, mode(min|max|blur)"),
         ("edge_detect", "filter", "src, width, strength, roundness, mode(sobel|laplacian|morph)"),
         ("flood_fill_random", "filter", "src, threshold, min, max, seed (periodic torus island random ID)"),
@@ -507,6 +529,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("blur", "filter", "src, radius"),
         ("height_to_normal", "pbr", "src, strength, kernel(sobel|scharr), format(opengl|directx)"),
         ("height_to_ao", "pbr", "src, radius, directions, steps, strength, bias"),
+        ("height_to_bent_normal", "pbr", "src, radius, directions, steps, strength, bias, format(opengl|directx)"),
         ("curvature", "pbr", "src, radius, intensity, mode(laplacian|convex|cavity|edge_wear)"),
         ("weathering", "pbr", "kind(moss|rust|water|dust), height, ao, curv, amount, seed"),
         ("blend", "composite", "a, b, mask, opacity, mode(mix|add|sub|mul|screen|overlay|min|max|height_blend|soft_light), contrast"),
@@ -611,7 +634,9 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
                 && bytes[i + 1..i + 7].iter().all(|c| c.is_ascii_hexdigit())
                 && (i + 7 == bytes.len() || !bytes[i + 7].is_ascii_alphanumeric());
             if is_hex {
-                let s = std::str::from_utf8(&bytes[i..i + 7]).unwrap().to_string();
+                let s = std::str::from_utf8(&bytes[i..i + 7])
+                    .map_err(|_| "invalid utf8 in hex color")?
+                    .to_string();
                 toks.push(Tok::Hex(s));
                 i += 7;
                 continue;
@@ -692,7 +717,8 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
                         i += 1;
                     }
                 }
-                let s = std::str::from_utf8(&bytes[start..i]).unwrap();
+                let s = std::str::from_utf8(&bytes[start..i])
+                    .map_err(|_| "invalid utf8 in number")?;
                 let n: f32 = s
                     .parse()
                     .map_err(|_| format!("invalid number '{s}' in .rgm"))?;
@@ -705,7 +731,9 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
                 {
                     i += 1;
                 }
-                let s = std::str::from_utf8(&bytes[start..i]).unwrap().to_string();
+                let s = std::str::from_utf8(&bytes[start..i])
+                    .map_err(|_| "invalid utf8 in identifier")?
+                    .to_string();
                 toks.push(Tok::Ident(s));
             }
             other => {
@@ -732,7 +760,7 @@ impl DslParser {
         Some(t)
     }
 
-    fn expect(&mut self, expected: Tok) -> Result<(), String> {
+    fn expect_tok(&mut self, expected: Tok) -> Result<(), String> {
         match self.next() {
             Some(ref t) if t == &expected => Ok(()),
             other => Err(format!("expected {:?}, found {:?}", expected, other)),
@@ -748,7 +776,7 @@ impl DslParser {
             Some(Tok::Str(s)) | Some(Tok::Ident(s)) => s,
             other => return Err(format!("expected material name, found {:?}", other)),
         };
-        self.expect(Tok::LBrace)?;
+        self.expect_tok(Tok::LBrace)?;
 
         let mut width: u32 = 1024;
         let mut height: u32 = 1024;
@@ -858,7 +886,7 @@ impl DslParser {
     }
 
     fn parse_output_block(&mut self) -> Result<PbrOutputRefs, String> {
-        self.expect(Tok::LBrace)?;
+        self.expect_tok(Tok::LBrace)?;
         let mut albedo = None;
         let mut normal = None;
         let mut roughness = None;
@@ -867,6 +895,7 @@ impl DslParser {
         let mut ao = None;
         let mut emissive = None;
         let mut clearcoat = None;
+        let mut bent_normal = None;
         let mut closed = false;
 
         while let Some(tok) = self.peek() {
@@ -879,7 +908,7 @@ impl DslParser {
                 Some(Tok::Ident(s)) => s,
                 other => return Err(format!("expected output channel name, found {:?}", other)),
             };
-            self.expect(Tok::Colon)?;
+            self.expect_tok(Tok::Colon)?;
             let node_ref = match self.next() {
                 Some(Tok::Ident(s)) => s,
                 other => return Err(format!("expected node id for output.{ch}, found {:?}", other)),
@@ -896,6 +925,7 @@ impl DslParser {
                 "ao" | "occlusion" => ao = Some(node_ref),
                 "emissive" | "emission" => emissive = Some(node_ref),
                 "clearcoat" | "coat" => clearcoat = Some(node_ref),
+                "bent_normal" => bent_normal = Some(node_ref),
                 other => return Err(format!("unknown output channel '{other}'")),
             }
         }
@@ -912,11 +942,12 @@ impl DslParser {
             ao: ao.ok_or("output missing 'ao'")?,
             emissive,
             clearcoat,
+            bent_normal,
         })
     }
 
     fn parse_arg_list(&mut self) -> Result<Vec<(String, ArgVal)>, String> {
-        self.expect(Tok::LParen)?;
+        self.expect_tok(Tok::LParen)?;
         let mut args = Vec::new();
         let mut pos_idx = 0usize;
         while let Some(tok) = self.peek() {
@@ -969,7 +1000,7 @@ impl DslParser {
                         Some(Tok::Num(n)) => n,
                         other => return Err(format!("expected position number in [], found {:?}", other)),
                     };
-                    self.expect(Tok::Colon)?;
+                    self.expect_tok(Tok::Colon)?;
                     match self.next() {
                         Some(Tok::Hex(h)) => {
                             is_stops = Some(true);
@@ -1182,6 +1213,8 @@ mod tests {
         assert!(is_known_op("flood_fill_gradient"));
         assert!(is_known_op("flood_fill_bbox"));
         assert!(is_known_op("image_input"));
-        assert_eq!(all_op_specs().len(), 37);
+        assert!(is_known_op("height_to_bent_normal"));
+        assert!(is_known_op("multi_dir_warp"));
+        assert_eq!(all_op_specs().len(), 39);
     }
 }
