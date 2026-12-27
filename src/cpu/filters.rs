@@ -1291,8 +1291,8 @@ mod tests {
     #[test]
     fn test_histogram_levels_curve_and_math_ops() {
         let mut ramp = ScalarBuf::new(32, 1, 0.0);
-        for x in 0..32 {
-            ramp.data[x] = x as f32 / 31.0;
+        for (x, dst) in ramp.data.iter_mut().enumerate().take(32) {
+            *dst = x as f32 / 31.0;
         }
         let hs = histogram_scan(&ramp, 0.5, 0.9, false);
         assert!(hs.data[0] < 0.01 && hs.data[31] > 0.99);
