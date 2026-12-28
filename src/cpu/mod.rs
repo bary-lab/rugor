@@ -10,7 +10,8 @@ use crate::cpu::noise::{
 };
 use crate::cpu::patterns::{
     eval_aniso_scratch, eval_caustics, eval_cracks, eval_crystal_facets, eval_fabric_weave,
-    eval_gabor_noise, eval_gradient, eval_herringbone_op, eval_knurling, eval_marble_veins, eval_reaction_diffusion, eval_scales_shingles,
+    eval_gabor_noise, eval_gradient, eval_herringbone_op, eval_knurling, eval_marble_veins,
+    eval_reaction_diffusion, eval_ripple, eval_scales_shingles,
     eval_scratches, eval_shape, eval_shape_splatter, eval_splatter, eval_spline_stroke,
     eval_tile_gen, eval_weave, eval_wood_grain, ScratchMode, SplatterBlend,
     SplatterParams, SplatterPattern, TileOutput, TileParams, TilePattern, WeavePattern,
@@ -528,6 +529,27 @@ fn eval_node(
             Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
                 eval_herringbone_op(u, v, scale, ratio, grout, bevel, out_mode, seed)
             })))
+        }
+        "ripple" => {
+            let sources = node.get_u32("sources", 4);
+            let freq = node.get_f32("freq", 8.0);
+            let decay = node.get_f32("decay", 0.35);
+            let phase = node.get_f32("phase", 0.0);
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_ripple(u, v, sources, freq, decay, phase, seed)
+            })))
+        }
+        "channel_mix" => {
+            let src = req_node(node, "src", bufs)?;
+            let r_m = filters::parse_channel_mix_mode(node.get_str("r", "r"), 0);
+            let g_m = filters::parse_channel_mix_mode(node.get_str("g", "g"), 1);
+            let b_m = filters::parse_channel_mix_mode(node.get_str("b", "b"), 2);
+            let gr = node.get_f32("gain_r", 1.0);
+            let gg = node.get_f32("gain_g", 1.0);
+            let gb = node.get_f32("gain_b", 1.0);
+            Ok(NodeBuf::Color(filters::channel_mix(
+                src, r_m, g_m, b_m, gr, gg, gb,
+            )))
         }
         "knurling" => {
             let cx = node.get_u32("cells_x", 16);

@@ -3162,6 +3162,36 @@ mod inner {
                 }
                 Ok(out)
             }
+            "ripple" => {
+                params.u_extra[0] = node.get_u32("sources", 4);
+                params.p0[0] = node.get_f32("freq", 8.0);
+                params.p0[1] = node.get_f32("decay", 0.35);
+                params.p0[2] = node.get_f32("phase", 0.0);
+                Ok(push_s("op_ripple", params, None, None, None, None, pool, dispatches))
+            }
+            "channel_mix" => {
+                let src_id = node.get_ref("src").ok_or("channel_mix requires src")?;
+                let src = *slots.get(src_id).ok_or("channel_mix missing src")?;
+                params.u_extra[0] =
+                    crate::cpu::filters::parse_channel_mix_mode(node.get_str("r", "r"), 0);
+                params.u_extra[1] =
+                    crate::cpu::filters::parse_channel_mix_mode(node.get_str("g", "g"), 1);
+                params.u_extra[2] =
+                    crate::cpu::filters::parse_channel_mix_mode(node.get_str("b", "b"), 2);
+                params.p0[0] = node.get_f32("gain_r", 1.0);
+                params.p0[1] = node.get_f32("gain_g", 1.0);
+                params.p0[2] = node.get_f32("gain_b", 1.0);
+                match src.kind {
+                    SlotKind::Color => {
+                        params.dims[3] = 1;
+                        Ok(push_c("op_channel_mix", params, None, None, None, Some(src.pool_idx), None, pool, dispatches))
+                    }
+                    SlotKind::Scalar => {
+                        params.dims[3] = 0;
+                        Ok(push_c("op_channel_mix", params, Some(src.pool_idx), None, None, None, None, pool, dispatches))
+                    }
+                }
+            }
             other => Err(format!("unsupported gpu op '{other}'")),
         }
     }

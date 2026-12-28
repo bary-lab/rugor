@@ -392,6 +392,46 @@ pub fn eval_voronoi(
     }
 }
 
+/// Shared parallel row dispatcher compiled once per pixel type (`f32`, `[f32; 4]`),
+/// keeping monomorphized inner row loops while eliminating ~60x duplicated `std::thread::scope`
+/// codegen across CPU generators and filters.
+pub fn dispatch_parallel_rows<T: Send>(
+    width: usize,
+    height: usize,
+    data: &mut [T],
+    fill_row: &(dyn Fn(u32, &mut [T]) + Sync),
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        for y in 0..height {
+            fill_row(y as u32, &mut data[y * width..(y + 1) * width]);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(height);
+        let rows_per_chunk = height.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (chunk_idx, slice) in data.chunks_mut(rows_per_chunk * width).enumerate() {
+                let y_start = chunk_idx * rows_per_chunk;
+                scope.spawn(move || {
+                    let rows = slice.len() / width;
+                    for local_y in 0..rows {
+                        let y = (y_start + local_y) as u32;
+                        fill_row(y, &mut slice[local_y * width..(local_y + 1) * width]);
+                    }
+                });
+            }
+        });
+    }
+}
+
 pub fn run_parallel_scalar<F>(width: u32, height: u32, f: F) -> ScalarBuf
 where
     F: Fn(u32, u32, f32, f32) -> f32 + Sync,
@@ -401,44 +441,13 @@ where
     let mut data = vec![0.0f32; w * h];
     let inv_w = 1.0 / width as f32;
     let inv_h = 1.0 / height as f32;
-    #[cfg(target_arch = "wasm32")]
-    {
-        for y in 0..height {
-            let v = (y as f32 + 0.5) * inv_h;
-            let row = &mut data[y as usize * w..(y as usize + 1) * w];
-            for (x_idx, dst) in row.iter_mut().enumerate() {
-                let u = (x_idx as f32 + 0.5) * inv_w;
-                *dst = f(x_idx as u32, y, u, v);
-            }
+    dispatch_parallel_rows(w, h, &mut data, &|y, row| {
+        let v = (y as f32 + 0.5) * inv_h;
+        for (x_idx, dst) in row.iter_mut().enumerate() {
+            let u = (x_idx as f32 + 0.5) * inv_w;
+            *dst = f(x_idx as u32, y, u, v);
         }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(h.max(1));
-        let rows_per_chunk = h.div_ceil(threads);
-
-        std::thread::scope(|scope| {
-            for (chunk_idx, slice) in data.chunks_mut(rows_per_chunk * w).enumerate() {
-                let y_start = chunk_idx * rows_per_chunk;
-                let f_ref = &f;
-                scope.spawn(move || {
-                    let rows = slice.len() / w;
-                    for local_y in 0..rows {
-                        let y = (y_start + local_y) as u32;
-                        let v = (y as f32 + 0.5) * inv_h;
-                        let row = &mut slice[local_y * w..(local_y + 1) * w];
-                        for (x_idx, dst) in row.iter_mut().enumerate() {
-                            let u = (x_idx as f32 + 0.5) * inv_w;
-                            *dst = f_ref(x_idx as u32, y, u, v);
-                        }
-                    }
-                });
-            }
-        });
-    }
+    });
 
     ScalarBuf {
         width,

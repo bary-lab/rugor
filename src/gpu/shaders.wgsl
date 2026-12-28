@@ -3233,3 +3233,70 @@ fn op_dust_accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
     let raw = align * (1.0 - cb * 0.45) + crevice * (cb * 0.55);
     out_s[gid.y * P.dims.x + gid.x] = clamp((raw - 0.5) * con + 0.5, 0.0, 1.0);
 }
+
+// ---------- Multi-Source Toroidal Interference Ripples (ripple) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_ripple(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let uu = fract1((f32(gid.x) + 0.5) / f32(P.dims.x));
+    let vv = fract1((f32(gid.y) + 0.5) / f32(P.dims.y));
+    let n = clamp(P.u_extra.x, 1u, 12u);
+    let freq = clamp(P.p0.x, 1.0, 64.0);
+    let dec = clamp(P.p0.y, 0.0, 4.0);
+    let phase = P.p0.z;
+
+    var acc = 0.0;
+    for (var k = 0u; k < n; k = k + 1u) {
+        let h0 = hash2(i32(k) * 17 + 3, 29, P.dims.z + 731u);
+        let h1 = hash_u32(h0 + 0x9e3779b9u);
+        let su = hash_f32(h0);
+        let sv = hash_f32(h1);
+        let du = fract1(uu - su + 0.5) - 0.5;
+        let dv = fract1(vv - sv + 0.5) - 0.5;
+        let d = sqrt(du * du + dv * dv);
+        let win = 1.0 - smoothstep(0.38, 0.50, d);
+        let env = exp(-d * dec * 4.0) * win;
+        acc += cos(d * freq * TAU - phase) * env;
+    }
+    let norm = max(sqrt(f32(n)), 1.0);
+    out_s[gid.y * P.dims.x + gid.x] = clamp(0.5 + 0.5 * (acc / norm), 0.0, 1.0);
+}
+
+// ---------- Color Channel Swizzle / Extract / Invert / Gain (channel_mix) ----------
+
+fn pick_channel_mix_wgsl(c: vec4<f32>, mode: u32) -> f32 {
+    let luma = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+    switch (mode) {
+        case 0u: { return c.x; }
+        case 1u: { return c.y; }
+        case 2u: { return c.z; }
+        case 3u: { return luma; }
+        case 4u: { return 1.0 - c.x; }
+        case 5u: { return 1.0 - c.y; }
+        case 6u: { return 1.0 - c.z; }
+        case 7u: { return 1.0 - luma; }
+        case 8u: { return 0.0; }
+        default: { return 1.0; }
+    }
+}
+
+@compute @workgroup_size(16, 16)
+fn op_channel_mix(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    var p = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    if (P.dims.w == 1u) {
+        p = unpack_rgba(in_c0[idx]);
+    } else {
+        let v = in_s0[idx];
+        p = vec4<f32>(v, v, v, 1.0);
+    }
+    let gr = clamp(P.p0.x, 0.0, 4.0);
+    let gg = clamp(P.p0.y, 0.0, 4.0);
+    let gb = clamp(P.p0.z, 0.0, 4.0);
+    let ro = clamp(pick_channel_mix_wgsl(p, P.u_extra.x) * gr, 0.0, 1.0);
+    let go = clamp(pick_channel_mix_wgsl(p, P.u_extra.y) * gg, 0.0, 1.0);
+    let bo = clamp(pick_channel_mix_wgsl(p, P.u_extra.z) * gb, 0.0, 1.0);
+    out_c[idx] = pack_rgba(vec4<f32>(ro, go, bo, 1.0));
+}

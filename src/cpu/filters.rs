@@ -12,7 +12,7 @@
 //! - Color Ramp (multi-stop linear RGB with HSV micro-shift)
 //! - Transform, Invert, Math, PBR Clamp, Normal Normalize, Seam Fix
 
-use crate::cpu::noise::{eval_fbm, FbmMode};
+use crate::cpu::noise::{dispatch_parallel_rows, eval_fbm, FbmMode};
 use crate::image::{ColorBuf, NodeBuf, NormalFormat, ScalarBuf};
 use std::f32::consts::TAU;
 
@@ -23,39 +23,11 @@ where
     let w = width as usize;
     let h = height as usize;
     let mut data = vec![0.0f32; w * h];
-    #[cfg(target_arch = "wasm32")]
-    {
-        for y in 0..height {
-            let row = &mut data[y as usize * w..(y as usize + 1) * w];
-            for (x_idx, dst) in row.iter_mut().enumerate() {
-                *dst = f(x_idx as u32, y);
-            }
+    dispatch_parallel_rows(w, h, &mut data, &|y, row| {
+        for (x_idx, dst) in row.iter_mut().enumerate() {
+            *dst = f(x_idx as u32, y);
         }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(h.max(1));
-        let chunk_rows = h.div_ceil(threads);
-        std::thread::scope(|s| {
-            for (ci, slice) in data.chunks_mut(chunk_rows * w).enumerate() {
-                let y0 = ci * chunk_rows;
-                let f_ref = &f;
-                s.spawn(move || {
-                    let rows = slice.len() / w;
-                    for ly in 0..rows {
-                        let y = (y0 + ly) as u32;
-                        let row = &mut slice[ly * w..(ly + 1) * w];
-                        for (x_idx, dst) in row.iter_mut().enumerate() {
-                            *dst = f_ref(x_idx as u32, y);
-                        }
-                    }
-                });
-            }
-        });
-    }
+    });
     ScalarBuf {
         width,
         height,
@@ -70,39 +42,11 @@ where
     let w = width as usize;
     let h = height as usize;
     let mut data = vec![[0.0f32; 4]; w * h];
-    #[cfg(target_arch = "wasm32")]
-    {
-        for y in 0..height {
-            let row = &mut data[y as usize * w..(y as usize + 1) * w];
-            for (x_idx, dst) in row.iter_mut().enumerate() {
-                *dst = f(x_idx as u32, y);
-            }
+    dispatch_parallel_rows(w, h, &mut data, &|y, row| {
+        for (x_idx, dst) in row.iter_mut().enumerate() {
+            *dst = f(x_idx as u32, y);
         }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(h.max(1));
-        let chunk_rows = h.div_ceil(threads);
-        std::thread::scope(|s| {
-            for (ci, slice) in data.chunks_mut(chunk_rows * w).enumerate() {
-                let y0 = ci * chunk_rows;
-                let f_ref = &f;
-                s.spawn(move || {
-                    let rows = slice.len() / w;
-                    for ly in 0..rows {
-                        let y = (y0 + ly) as u32;
-                        let row = &mut slice[ly * w..(ly + 1) * w];
-                        for (x_idx, dst) in row.iter_mut().enumerate() {
-                            *dst = f_ref(x_idx as u32, y);
-                        }
-                    }
-                });
-            }
-        });
-    }
+    });
     ColorBuf {
         width,
         height,
@@ -3301,6 +3245,75 @@ pub fn delight(src: &NodeBuf, radius: f32, strength: f32) -> NodeBuf {
     }
 }
 
+/// Map a channel selector string (`r|g|b|luma|inv_r|inv_g|inv_b|inv_luma|zero|one`) to a
+/// compact numeric code shared identically between CPU and WGSL GPU.
+pub fn parse_channel_mix_mode(s: &str, default_code: u32) -> u32 {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "r" | "red" => 0,
+        "g" | "green" => 1,
+        "b" | "blue" => 2,
+        "luma" | "lum" | "y" | "gray" => 3,
+        "inv_r" | "1-r" => 4,
+        "inv_g" | "1-g" => 5,
+        "inv_b" | "1-b" => 6,
+        "inv_luma" | "inv_lum" => 7,
+        "zero" | "0" => 8,
+        "one" | "1" => 9,
+        _ => default_code,
+    }
+}
+
+#[inline]
+fn pick_channel_mix(c: [f32; 4], mode: u32) -> f32 {
+    let luma = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    match mode {
+        0 => c[0],
+        1 => c[1],
+        2 => c[2],
+        3 => luma,
+        4 => 1.0 - c[0],
+        5 => 1.0 - c[1],
+        6 => 1.0 - c[2],
+        7 => 1.0 - luma,
+        8 => 0.0,
+        _ => 1.0,
+    }
+}
+
+/// Color channel swizzle, luma extraction, per-channel inversion, and gain scaling (`channel_mix`).
+pub fn channel_mix(
+    src: &NodeBuf,
+    r_mode: u32,
+    g_mode: u32,
+    b_mode: u32,
+    gain_r: f32,
+    gain_g: f32,
+    gain_b: f32,
+) -> ColorBuf {
+    let gr = gain_r.clamp(0.0, 4.0);
+    let gg = gain_g.clamp(0.0, 4.0);
+    let gb = gain_b.clamp(0.0, 4.0);
+    let (w, h) = match src {
+        NodeBuf::Scalar(s) => (s.width, s.height),
+        NodeBuf::Color(c) => (c.width, c.height),
+    };
+    parallel_rows_color(w, h, |x, y| {
+        let p = match src {
+            NodeBuf::Scalar(s) => {
+                let v = s.data[(y * w + x) as usize];
+                [v, v, v, 1.0]
+            }
+            NodeBuf::Color(c) => c.data[(y * w + x) as usize],
+        };
+        [
+            (pick_channel_mix(p, r_mode) * gr).clamp(0.0, 1.0),
+            (pick_channel_mix(p, g_mode) * gg).clamp(0.0, 1.0),
+            (pick_channel_mix(p, b_mode) * gb).clamp(0.0, 1.0),
+            1.0,
+        ]
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4223,5 +4236,38 @@ mod tests {
             bot_dust.get_wrap(32, 41),
             bot_dust.get_wrap(32, 23)
         );
+    }
+
+    #[test]
+    fn test_channel_mix_swizzle_luma_invert_and_gain() {
+        let src = NodeBuf::Color(ColorBuf::new(8, 8, [0.2, 0.5, 0.8, 1.0]));
+        // Swizzle RGB -> BGR
+        let bgr = channel_mix(
+            &src,
+            parse_channel_mix_mode("b", 0),
+            parse_channel_mix_mode("g", 1),
+            parse_channel_mix_mode("r", 2),
+            1.0,
+            1.0,
+            1.0,
+        );
+        assert!((bgr.data[0][0] - 0.8).abs() < 1e-5);
+        assert!((bgr.data[0][1] - 0.5).abs() < 1e-5);
+        assert!((bgr.data[0][2] - 0.2).abs() < 1e-5);
+
+        // Luma + inv_b + gain clamping
+        let mix = channel_mix(
+            &src,
+            parse_channel_mix_mode("luma", 0),
+            parse_channel_mix_mode("inv_b", 1),
+            parse_channel_mix_mode("one", 2),
+            1.0,
+            2.0,
+            0.5,
+        );
+        let expected_luma = 0.2126 * 0.2 + 0.7152 * 0.5 + 0.0722 * 0.8;
+        assert!((mix.data[0][0] - expected_luma).abs() < 1e-5);
+        assert!((mix.data[0][1] - 0.4).abs() < 1e-5);
+        assert!((mix.data[0][2] - 0.5).abs() < 1e-5);
     }
 }

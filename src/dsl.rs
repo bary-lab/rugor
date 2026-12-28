@@ -146,25 +146,8 @@ impl NodeDef {
     pub fn input_refs(&self) -> Vec<&str> {
         let mut refs = Vec::new();
         for (k, v) in &self.args {
-            if matches!(
-                k.as_str(),
-                "src"
-                    | "a"
-                    | "b"
-                    | "mask"
-                    | "slope"
-                    | "warp_map"
-                    | "height"
-                    | "ao"
-                    | "curv"
-                    | "normal"
-                    | "base"
-                    | "detail"
-                    | "gradient"
-                    | "ha"
-                    | "hb"
-                    | "guide"
-            ) && let ArgVal::Ident(id) = v
+            if is_input_port_for_op(&self.op, k)
+                && let ArgVal::Ident(id) = v
             {
                 refs.push(id.as_str());
             }
@@ -624,6 +607,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "reaction_diffusion"
             | "cracks"
             | "marble_veins"
+            | "ripple"
             | "image_input"
             | "dir_warp"
             | "multi_dir_warp"
@@ -664,6 +648,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "gradient_dynamic"
             | "hsl_adjust"
             | "color_balance"
+            | "channel_mix"
             | "transform"
             | "invert"
             | "math"
@@ -701,6 +686,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("reaction_diffusion", "generator", "feed(0.01..0.09), kill(0.03..0.075), iters(20..600), scale(1..16), seed (Gray-Scott PDE)"),
         ("cracks", "generator", "scale(2..64), width(0.005..0.25), warp(0..0.5), octaves(1..4), taper(0..1), seed (Voronoi fracture network)"),
         ("marble_veins", "generator", "veins(1..24), turbulence(0..2), sharpness(0.5..16), angle(deg), octaves(1..8), seed (periodic marble mineral veins)"),
+        ("ripple", "generator", "sources(1..12), freq(1..64), decay(0..4), phase(rad), seed (multi-source toroidal interference ripples)"),
         ("image_input", "generator", "path(\"file.png\"), mode(luma|rgb), colorspace(srgb|linear)"),
         ("dir_warp", "filter", "src, warp_map, intensity, angle"),
         ("multi_dir_warp", "filter", "src, warp_map, intensity, directions, angle, mode(avg|min|max|chain)"),
@@ -741,6 +727,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("gradient_dynamic", "color", "src, gradient(Color), axis(u|v), v_pos(0..1) (2D palette lookup)"),
         ("hsl_adjust", "color", "src, hue(-360..360), sat(0..3), light(-1..1), contrast(0..4), exposure(-4..4)"),
         ("color_balance", "color", "src, shadow_r/g/b, mid_r/g/b, high_r/g/b (-1..1), preserve_luma(0|1) (3-way shadows/midtones/highlights color grading)"),
+        ("channel_mix", "color", "src, r/g/b(r|g|b|luma|inv_r|inv_g|inv_b|inv_luma|zero|one), gain_r/g/b(0..4) (color channel swizzle & gain)"),
         ("transform", "filter", "src, offset_x, offset_y, tile_x, tile_y, rot_90"),
         ("invert", "math", "src"),
         ("math", "math", "a, b, op(add|sub|mul|div|pow|min|max|abs|clamp|smoothstep), value, min, max"),
@@ -1464,7 +1451,10 @@ pub struct OptimizeReport {
     pub removed_nodes: Vec<String>,
 }
 
-fn is_input_port_key(k: &str) -> bool {
+fn is_input_port_for_op(op: &str, k: &str) -> bool {
+    if op == "channel_mix" {
+        return k == "src";
+    }
     matches!(
         k,
         "src"
@@ -1569,7 +1559,7 @@ pub fn optimize_graph_cse(graph: &MaterialGraph) -> Result<(MaterialGraph, CseRe
     for idx in order {
         let mut node = graph.nodes[idx].clone();
         for (k, v) in &mut node.args {
-            if is_input_port_key(k)
+            if is_input_port_for_op(&node.op, k)
                 && let ArgVal::Ident(dep) = v
             {
                 *dep = resolve_alias(dep, &alias);
@@ -1660,25 +1650,8 @@ fn op_category(op: &str) -> &'static str {
 fn input_port_edges(node: &NodeDef) -> Vec<(&str, &str)> {
     let mut edges = Vec::new();
     for (k, v) in &node.args {
-        if matches!(
-            k.as_str(),
-            "src"
-                | "a"
-                | "b"
-                | "mask"
-                | "slope"
-                | "warp_map"
-                | "height"
-                | "ao"
-                | "curv"
-                | "normal"
-                | "base"
-                | "detail"
-                | "gradient"
-                | "ha"
-                | "hb"
-                | "guide"
-        ) && let ArgVal::Ident(id) = v
+        if is_input_port_for_op(&node.op, k)
+            && let ArgVal::Ident(id) = v
         {
             edges.push((k.as_str(), id.as_str()));
         }
@@ -2001,7 +1974,9 @@ mod tests {
         assert!(is_known_op("edge_mask"));
         assert!(is_known_op("herringbone"));
         assert!(is_known_op("dust_accumulate"));
-        assert_eq!(all_op_specs().len(), 72);
+        assert!(is_known_op("ripple"));
+        assert!(is_known_op("channel_mix"));
+        assert!(all_op_specs().len() >= 74);
 
         let g1 = parse_rgm(MINIMAL_VALID).unwrap();
         let mut g2 = g1.clone();
@@ -2033,7 +2008,7 @@ mod tests {
         let g = parse_rgm(dsl).unwrap();
         let g2 = parse_rgm(&g.to_dsl()).unwrap();
         assert_eq!(g2.nodes.len(), g.nodes.len());
-        assert_eq!(all_op_specs().len(), 72);
+        assert!(all_op_specs().len() >= 55);
     }
 
     #[test]
@@ -2112,7 +2087,7 @@ mod tests {
     #[test]
     fn test_dsl_70_ops_milestone_registry() {
         let specs = all_op_specs();
-        assert_eq!(specs.len(), 72);
+        assert_eq!(specs.len(), 74);
         let mut names = std::collections::HashSet::new();
         for &(op, _, _) in specs {
             assert!(is_known_op(op), "op '{op}' missing from is_known_op");

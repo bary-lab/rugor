@@ -1997,6 +1997,41 @@ pub fn eval_herringbone_op(
     (prof * rand_h).clamp(0.0, 1.0)
 }
 
+/// Seamless periodic multi-source interference ripples (`ripple`):
+/// Places `sources` (1..=12) deterministic wave origins on the unit torus and sums exponentially
+/// attenuated, wrap-windowed cosine waves so water drops, zen sand rakes, and standing interference
+/// rings tile seamlessly with zero boundary discontinuity.
+pub fn eval_ripple(
+    u: f32,
+    v: f32,
+    sources: u32,
+    freq: f32,
+    decay: f32,
+    phase: f32,
+    seed: u32,
+) -> f32 {
+    let uu = u.rem_euclid(1.0);
+    let vv = v.rem_euclid(1.0);
+    let n = sources.clamp(1, 12);
+    let f = freq.clamp(1.0, 64.0);
+    let dec = decay.clamp(0.0, 4.0);
+    let mut acc = 0.0f32;
+    for k in 0..n {
+        let h0 = hash2(k as i32 * 17 + 3, 29, seed.wrapping_add(731));
+        let h1 = hash_u32(h0.wrapping_add(0x9e37_79b9));
+        let su = hash_f32(h0);
+        let sv = hash_f32(h1);
+        let du = (uu - su + 0.5).rem_euclid(1.0) - 0.5;
+        let dv = (vv - sv + 0.5).rem_euclid(1.0) - 0.5;
+        let d = (du * du + dv * dv).sqrt();
+        let win = 1.0 - smoothstep(0.38, 0.50, d);
+        let env = (-d * dec * 4.0).exp() * win;
+        acc += (d * f * TAU - phase).cos() * env;
+    }
+    let norm = (n as f32).sqrt().max(1.0);
+    (0.5 + 0.5 * (acc / norm)).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2634,5 +2669,27 @@ mod tests {
             (frac - 0.5).abs() < 0.02,
             "herringbone orient must be ~50/50 horizontal/vertical: frac={frac:.4}"
         );
+    }
+
+    #[test]
+    fn test_ripple_periodic_interference_and_phase() {
+        for i in 0..32 {
+            let t = (i as f32 + 0.5) / 32.0;
+            let u0 = eval_ripple(0.0, t, 5, 10.0, 0.4, 0.0, 42);
+            let u1 = eval_ripple(1.0, t, 5, 10.0, 0.4, 0.0, 42);
+            let v0 = eval_ripple(t, 0.0, 5, 10.0, 0.4, 0.0, 42);
+            let v1 = eval_ripple(t, 1.0, 5, 10.0, 0.4, 0.0, 42);
+            assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+            assert!((u0 - u1).abs() < 1e-5, "ripple u seam: {u0} vs {u1}");
+            assert!((v0 - v1).abs() < 1e-5, "ripple v seam: {v0} vs {v1}");
+        }
+        // Single source with phase=0 vs phase=PI must invert around 0.5 at its origin!
+        let h0 = hash2(3, 29, 42u32.wrapping_add(731));
+        let su = hash_f32(h0);
+        let sv = hash_f32(hash_u32(h0.wrapping_add(0x9e37_79b9)));
+        let peak = eval_ripple(su, sv, 1, 8.0, 0.35, 0.0, 42);
+        let trough = eval_ripple(su, sv, 1, 8.0, 0.35, std::f32::consts::PI, 42);
+        assert!(peak > 0.99, "ripple origin peak expected ~1.0, got {peak}");
+        assert!(trough < 0.01, "ripple origin PI-shifted expected ~0.0, got {trough}");
     }
 }
