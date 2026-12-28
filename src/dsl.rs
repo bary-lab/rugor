@@ -571,7 +571,9 @@ pub struct GraphStats {
 pub fn estimate_tokens(text: &str) -> usize {
     // Realistic BPE-like token estimate (~3.6 chars per token for dense code/DSL)
     let words = text
-        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '{' | '}' | ',' | '=' | '[' | ']'))
+        .split(|c: char| {
+            c.is_ascii_whitespace() || matches!(c, '(' | ')' | '{' | '}' | ',' | '=' | '[' | ']')
+        })
         .filter(|s| !s.is_empty())
         .count();
     let chars_est = text.len().div_ceil(4);
@@ -615,6 +617,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "dir_warp"
             | "multi_dir_warp"
             | "flow_warp"
+            | "swirl"
             | "dir_blur"
             | "stochastic_tile"
             | "tile_heal"
@@ -636,6 +639,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "blur"
             | "kuwahara"
             | "morphology"
+            | "emboss"
             | "height_to_normal"
             | "height_to_ao"
             | "height_to_bent_normal"
@@ -698,6 +702,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("dir_warp", "filter", "src, warp_map, intensity, angle"),
         ("multi_dir_warp", "filter", "src, warp_map, intensity, directions, angle, mode(avg|min|max|chain)"),
         ("flow_warp", "filter", "src, guide, strength(0..0.25), steps(1..16), gravity(-2..2) (downhill + gravity semi-Lagrangian advection)"),
+        ("swirl", "filter", "src(Scalar|Color), strength(-25..25 rad), radius(0.02..0.5), cx(0..1), cy(0..1), tiles(1..8) (toroidal vortex distortion)"),
         ("dir_blur", "filter", "src, angle(deg), length(0.001..0.25), samples(3..64), kernel(gaussian|box)"),
         ("stochastic_tile", "filter", "src, scale, rot_jitter, blend, seed (Deliot-Heitz hex stochastic tiling)"),
         ("tile_heal", "filter", "src, blend(0.05..0.48), mode(diamond|hex), seed (variance-preserving seamless tiling healer)"),
@@ -719,6 +724,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("blur", "filter", "src, radius"),
         ("kuwahara", "filter", "src, radius(1..8 px) (periodic 4-quadrant edge-preserving stylization)"),
         ("morphology", "filter", "src, mode(dilate|erode|open|close), radius(1..8 px), kernel(disk|box)"),
+        ("emboss", "filter", "src, angle(deg), strength(0..16), bias(0..1) (directional bas-relief / embossing filter)"),
         ("height_to_normal", "pbr", "src, strength, kernel(sobel|scharr), format(opengl|directx)"),
         ("height_to_ao", "pbr", "src, radius, directions, steps, strength, bias"),
         ("height_to_bent_normal", "pbr", "src, radius, directions, steps, strength, bias, format(opengl|directx)"),
@@ -1988,7 +1994,9 @@ mod tests {
         assert!(is_known_op("hex_tile"));
         assert!(is_known_op("tri_tile"));
         assert!(is_known_op("chromatic_shift"));
-        assert!(all_op_specs().len() >= 78);
+        assert!(is_known_op("swirl"));
+        assert!(is_known_op("emboss"));
+        assert!(all_op_specs().len() >= 80);
 
         let g1 = parse_rgm(MINIMAL_VALID).unwrap();
         let mut g2 = g1.clone();
@@ -2099,7 +2107,7 @@ mod tests {
     #[test]
     fn test_dsl_70_ops_milestone_registry() {
         let specs = all_op_specs();
-        assert_eq!(specs.len(), 78);
+        assert_eq!(specs.len(), 80);
         let mut names = std::collections::HashSet::new();
         for &(op, _, _) in specs {
             assert!(is_known_op(op), "op '{op}' missing from is_known_op");

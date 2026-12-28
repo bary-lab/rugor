@@ -3217,6 +3217,36 @@ mod inner {
                     }
                 }
             }
+            "swirl" => {
+                let src_id = node.get_ref("src").ok_or("swirl requires src")?;
+                let src = *slots.get(src_id).ok_or("swirl missing src")?;
+                params.p0[0] = node.get_f32("strength", 2.5);
+                params.p0[1] = node.get_f32("radius", 0.35);
+                params.p0[2] = node.get_f32("cx", 0.5);
+                params.p0[3] = node.get_f32("cy", 0.5);
+                params.u_extra[0] = node.get_u32("tiles", 1);
+                match src.kind {
+                    SlotKind::Color => {
+                        params.dims[3] = 1;
+                        Ok(push_c("op_swirl", params, None, None, None, Some(src.pool_idx), None, pool, dispatches))
+                    }
+                    SlotKind::Scalar => {
+                        params.dims[3] = 0;
+                        Ok(push_s("op_swirl", params, Some(src.pool_idx), None, None, None, pool, dispatches))
+                    }
+                }
+            }
+            "emboss" => {
+                let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
+                params.p0[0] = node.get_f32("angle", 45.0);
+                params.p0[1] = node.get_f32("strength", 2.0);
+                params.p0[2] = node.get_f32("bias", 0.5);
+                let out = push_s("op_emboss", params, Some(s0), None, None, None, pool, dispatches);
+                if let Some(t) = t0 {
+                    pool.free_s(t);
+                }
+                Ok(out)
+            }
             "channel_mix" => {
                 let src_id = node.get_ref("src").ok_or("channel_mix requires src")?;
                 let src = *slots.get(src_id).ok_or("channel_mix missing src")?;

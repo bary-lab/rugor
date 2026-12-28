@@ -1,0 +1,31 @@
+material "zen_raked_sand_garden" {
+  res: 1024
+  normal_format: opengl
+  seed: 3027
+
+  rip = ripple(sources=3, freq=14.0, decay=0.22, phase=0.0, seed=30)
+  grit = fbm(mode=simplex, scale=44, octaves=4, gain=0.55, seed=88)
+  pebbles = voronoi(scale=36, jitter=0.9, mode=f1, seed=131)
+
+  h1 = blend(a=rip, b=grit, mode=overlay, opacity=0.18)
+  height = blend(a=h1, b=pebbles, mode=mix, opacity=0.08)
+
+  trough = dust_accumulate(src=height, azimuth=90, tilt=0.5, contrast=1.7, crevice_bias=0.65)
+  sand_col = color_ramp(src=grit, stops=[0.0:#9e978b, 0.5:#beb8ac, 1.0:#d8d2c6])
+  shade_col = color(#8c8579)
+  albedo = blend(a=sand_col, b=shade_col, mask=trough, mode=mix, opacity=0.32)
+
+  normal = height_to_normal(src=height, strength=3.4, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.026, directions=10, steps=6, strength=1.15)
+  roughness = levels(src=grit, in_low=0.0, in_high=1.0, out_low=0.8, out_high=0.94)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}

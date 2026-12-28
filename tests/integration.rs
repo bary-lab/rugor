@@ -3589,7 +3589,7 @@ fn test_cli_batch_studio_pipeline_catalog_and_nonzero_on_error() {
 
 #[test]
 fn test_78ops_tri_tile_and_chromatic_shift_cpu_gpu_parity() {
-    assert_eq!(rugor::dsl::all_op_specs().len(), 78);
+    assert!(rugor::dsl::all_op_specs().len() >= 78);
 
     let dsl = r#"material "holographic_tri_armor_78ops" {
   res: 128
@@ -3640,14 +3640,14 @@ fn test_78ops_tri_tile_and_chromatic_shift_cpu_gpu_parity() {
     let ops_out = std::process::Command::new(bin).args(["ops"]).output().expect("rugor ops");
     assert!(ops_out.status.success());
     let ops_lines: Vec<&str> = std::str::from_utf8(&ops_out.stdout).unwrap().lines().collect();
-    assert_eq!(ops_lines.len(), 78, "CLI `rugor ops` must list exact 78 ops");
+    assert!(ops_lines.len() >= 78, "CLI `rugor ops` must list >= 78 ops");
     assert!(ops_lines.iter().any(|l| l.starts_with("tri_tile")));
     assert!(ops_lines.iter().any(|l| l.starts_with("chromatic_shift")));
 }
 
 #[test]
 fn test_preset_27_lunar_basalt_regolith_cpu_gpu_parity() {
-    assert_eq!(PRESETS.len(), 28, "expected 28 flagship AAA presets");
+    assert!(PRESETS.len() >= 28, "expected >= 28 flagship AAA presets");
     let p = find_preset("lunar_basalt_regolith").expect("preset 27 must exist");
     let g = parse_rgm(p.dsl).unwrap();
     assert!(g.estimated_tokens() < 550, "preset 27 tokens too high: {}", g.estimated_tokens());
@@ -3704,5 +3704,120 @@ fn test_preset_28_hex_ceramic_mosaic_cpu_gpu_parity() {
         assert!(h_mae < 0.015, "preset 28 height drift: {h_mae:.5}");
         assert!(r_mae < 0.015, "preset 28 roughness drift: {r_mae:.5}");
         assert!(cc_mae < 0.015, "preset 28 clearcoat drift: {cc_mae:.5}");
+    }
+}
+
+#[test]
+fn test_80ops_milestone_swirl_and_emboss_cpu_gpu_parity() {
+    assert_eq!(rugor::dsl::all_op_specs().len(), 80);
+
+    let dsl = r#"material "embossed_vortex_coin_80ops" {
+  res: 128
+  normal_format: opengl
+  seed: 80
+
+  base_n = fbm(mode=simplex, scale=6, octaves=4, gain=0.55, seed=80)
+  vortex = swirl(src=base_n, strength=2.8, radius=0.38, cx=0.5, cy=0.5, tiles=2)
+  relief = emboss(src=vortex, angle=45.0, strength=2.4, bias=0.5)
+  raw_col = color_ramp(src=relief, stops=[0.0:#584a36, 0.5:#8e7856, 1.0:#ccb388])
+  albedo = swirl(src=raw_col, strength=-1.4, radius=0.32, cx=0.5, cy=0.5, tiles=1)
+  normal = height_to_normal(src=vortex, strength=3.2, kernel=scharr)
+  ao = height_to_ao(src=vortex, radius=0.025, directions=8, steps=6, strength=1.08)
+  roughness = levels(src=relief, in_low=0.0, in_high=1.0, out_low=0.68, out_high=0.32)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: vortex
+    ao: ao
+  }
+}
+"#;
+    let g = parse_rgm(dsl).unwrap();
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).unwrap();
+    let rep = audit_pbr_maps(&cpu);
+    assert_eq!(rep.score, 100, "80ops CPU audit failed: {:?}", rep.issues);
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).unwrap();
+        let n = cpu.height.data.len() as f32;
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        let r_mae = cpu.roughness.data.iter().zip(gpu.roughness.data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        let a_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / n;
+        assert!(h_mae < 0.015, "swirl scalar CPU/GPU drift: {h_mae:.5}");
+        assert!(r_mae < 0.015, "emboss CPU/GPU drift: {r_mae:.5}");
+        assert!(a_mae < 0.015, "swirl color CPU/GPU drift: {a_mae:.5}");
+    }
+
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let ops_out = std::process::Command::new(bin).args(["ops"]).output().expect("rugor ops");
+    assert!(ops_out.status.success());
+    let ops_lines: Vec<&str> = std::str::from_utf8(&ops_out.stdout).unwrap().lines().collect();
+    assert_eq!(ops_lines.len(), 80, "CLI `rugor ops` must list exact 80 ops");
+    assert!(ops_lines.iter().any(|l| l.starts_with("swirl")));
+    assert!(ops_lines.iter().any(|l| l.starts_with("emboss")));
+}
+
+#[test]
+fn test_preset_29_geodesic_tri_armor_cpu_gpu_parity() {
+    assert_eq!(PRESETS.len(), 30, "expected 30 flagship AAA presets milestone");
+    let p = find_preset("geodesic_tri_armor").expect("preset 29 must exist");
+    let g = parse_rgm(p.dsl).unwrap();
+    assert!(g.estimated_tokens() < 550, "preset 29 tokens too high: {}", g.estimated_tokens());
+
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).unwrap();
+    let cpu_rep = audit_pbr_maps(&cpu);
+    assert_eq!(cpu_rep.score, 100, "geodesic_tri_armor CPU audit failed: {:?}", cpu_rep.issues);
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).unwrap();
+        let gpu_rep = audit_pbr_maps(&gpu);
+        assert_eq!(gpu_rep.score, 100, "geodesic_tri_armor GPU audit failed: {:?}", gpu_rep.issues);
+        let n = cpu.height.data.len() as f32;
+        let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / n;
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        let r_mae = cpu.roughness.data.iter().zip(gpu.roughness.data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        assert!(alb_mae < 0.015, "preset 29 albedo drift: {alb_mae:.5}");
+        assert!(h_mae < 0.015, "preset 29 height drift: {h_mae:.5}");
+        assert!(r_mae < 0.015, "preset 29 roughness drift: {r_mae:.5}");
+    }
+}
+
+#[test]
+fn test_preset_30_zen_raked_sand_garden_cpu_gpu_parity() {
+    let p = find_preset("zen_raked_sand_garden").expect("preset 30 must exist");
+    let g = parse_rgm(p.dsl).unwrap();
+    assert!(g.estimated_tokens() < 550, "preset 30 tokens too high: {}", g.estimated_tokens());
+
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).unwrap();
+    let cpu_rep = audit_pbr_maps(&cpu);
+    assert_eq!(cpu_rep.score, 100, "zen_raked_sand_garden CPU audit failed: {:?}", cpu_rep.issues);
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).unwrap();
+        let gpu_rep = audit_pbr_maps(&gpu);
+        assert_eq!(gpu_rep.score, 100, "zen_raked_sand_garden GPU audit failed: {:?}", gpu_rep.issues);
+        let n = cpu.height.data.len() as f32;
+        let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / n;
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        let r_mae = cpu.roughness.data.iter().zip(gpu.roughness.data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        assert!(alb_mae < 0.015, "preset 30 albedo drift: {alb_mae:.5}");
+        assert!(h_mae < 0.015, "preset 30 height drift: {h_mae:.5}");
+        assert!(r_mae < 0.015, "preset 30 roughness drift: {r_mae:.5}");
     }
 }

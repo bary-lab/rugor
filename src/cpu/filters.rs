@@ -3353,6 +3353,83 @@ pub fn chromatic_shift(src: &NodeBuf, offset: f32, angle_deg: f32) -> ColorBuf {
     })
 }
 
+/// Seamless periodic toroidal vortex distortion (`swirl`) supporting both Scalar and Color buffers.
+/// Uses a C1-smooth cubic falloff that reaches exact zero at `radius <= 0.5` so all 4 tile borders
+/// remain strictly seamless.
+pub fn swirl(
+    src: &NodeBuf,
+    strength: f32,
+    radius: f32,
+    cx: f32,
+    cy: f32,
+    tiles: u32,
+) -> NodeBuf {
+    let st = strength.clamp(-25.0, 25.0);
+    let r = radius.clamp(0.02, 0.50);
+    let tn = tiles.clamp(1, 8) as f32;
+    let inv_tn = 1.0 / tn;
+    let swirl_uv = |u: f32, v: f32| -> (f32, f32) {
+        let lu = (u * tn - cx + 0.5).rem_euclid(1.0) - 0.5;
+        let lv = (v * tn - cy + 0.5).rem_euclid(1.0) - 0.5;
+        let d = (lu * lu + lv * lv).sqrt();
+        if d < r {
+            let q = (1.0 - d / r).clamp(0.0, 1.0);
+            let w = q * q * (3.0 - 2.0 * q);
+            let ang = st * w;
+            let (s_a, c_a) = ang.sin_cos();
+            let rlu = lu * c_a - lv * s_a;
+            let rlv = lu * s_a + lv * c_a;
+            (u + (rlu - lu) * inv_tn, v + (rlv - lv) * inv_tn)
+        } else {
+            (u, v)
+        }
+    };
+    match src {
+        NodeBuf::Scalar(s) => {
+            let inv_w = 1.0 / s.width.max(1) as f32;
+            let inv_h = 1.0 / s.height.max(1) as f32;
+            NodeBuf::Scalar(parallel_rows_scalar(s.width, s.height, |x, y| {
+                let (su, sv) = swirl_uv(x as f32 * inv_w, y as f32 * inv_h);
+                s.sample_bilinear(su, sv).clamp(0.0, 1.0)
+            }))
+        }
+        NodeBuf::Color(c) => {
+            let inv_w = 1.0 / c.width.max(1) as f32;
+            let inv_h = 1.0 / c.height.max(1) as f32;
+            NodeBuf::Color(parallel_rows_color(c.width, c.height, |x, y| {
+                let (su, sv) = swirl_uv(x as f32 * inv_w, y as f32 * inv_h);
+                let p = c.sample_bilinear(su, sv);
+                [
+                    p[0].clamp(0.0, 1.0),
+                    p[1].clamp(0.0, 1.0),
+                    p[2].clamp(0.0, 1.0),
+                    1.0,
+                ]
+            }))
+        }
+    }
+}
+
+/// Directional bas-relief / embossing filter (`emboss`):
+/// Evaluates symmetric periodic directional derivative along `(cos angle, sin angle)` and maps to
+/// `[0, 1]` centered at `bias`.
+pub fn emboss(src: &ScalarBuf, angle_deg: f32, strength: f32, bias: f32) -> ScalarBuf {
+    let rad = angle_deg.to_radians();
+    let inv_w = 1.0 / src.width.max(1) as f32;
+    let inv_h = 1.0 / src.height.max(1) as f32;
+    let du = rad.cos() * inv_w;
+    let dv = rad.sin() * inv_h;
+    let st = strength.clamp(0.0, 16.0) * 0.25;
+    let b = bias.clamp(0.0, 1.0);
+    parallel_rows_scalar(src.width, src.height, |x, y| {
+        let u = x as f32 * inv_w;
+        let v = y as f32 * inv_h;
+        let hf = src.sample_bilinear(u + du, v + dv);
+        let hb = src.sample_bilinear(u - du, v - dv);
+        (b + (hf - hb) * st).clamp(0.0, 1.0)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4336,5 +4413,61 @@ mod tests {
         assert!(left_px[0] > 0.99 && left_px[1] < 0.01 && left_px[2] < 0.01, "expected pure R fringe: {left_px:?}");
         assert!(mid_px[1] > 0.99 && mid_px[0] < 0.01 && mid_px[2] < 0.01, "expected pure G core: {mid_px:?}");
         assert!(right_px[2] > 0.99 && right_px[0] < 0.01 && right_px[1] < 0.01, "expected pure B fringe: {right_px:?}");
+    }
+
+    #[test]
+    fn test_swirl_identity_boundary_and_rotation() {
+        let (w, h) = (32u32, 32u32);
+        let mut grad = ScalarBuf::new(w, h, 0.0);
+        for y in 0..h {
+            for x in 0..w {
+                grad.data[(y * w + x) as usize] = x as f32 / (w - 1) as f32;
+            }
+        }
+        let src = NodeBuf::Scalar(grad.clone());
+        // Zero strength == exact identity
+        let id = match swirl(&src, 0.0, 0.35, 0.5, 0.5, 1) {
+            NodeBuf::Scalar(s) => s,
+            _ => unreachable!(),
+        };
+        for i in 0..grad.data.len() {
+            assert!((id.data[i] - grad.data[i]).abs() < 1e-5);
+        }
+        // Outside radius=0.30 (e.g. corner (0,0), d = 0.707 > 0.30) must remain untouched; interior must deform
+        let sw = match swirl(&src, 3.0, 0.30, 0.5, 0.5, 1) {
+            NodeBuf::Scalar(s) => s,
+            _ => unreachable!(),
+        };
+        assert!((sw.data[0] - grad.data[0]).abs() < 1e-5, "corner outside radius must be untouched");
+        let mut diff_center = 0.0f32;
+        for y in 10..22 {
+            for x in 10..22 {
+                diff_center += (sw.data[(y * w + x) as usize] - grad.data[(y * w + x) as usize]).abs();
+            }
+        }
+        assert!(diff_center > 10.0, "swirl must visibly twist interior: diff={diff_center}");
+    }
+
+    #[test]
+    fn test_emboss_flat_step_and_180_flip() {
+        let flat = ScalarBuf::new(32, 32, 0.4);
+        let ef = emboss(&flat, 45.0, 2.5, 0.5);
+        assert!(ef.data.iter().all(|&v| (v - 0.5).abs() < 1e-5), "flat emboss must equal bias");
+
+        let mut step = ScalarBuf::new(32, 32, 0.0);
+        for y in 0..32 {
+            for x in 12..20 {
+                step.data[(y * 32 + x) as usize] = 1.0;
+            }
+        }
+        let e0 = emboss(&step, 0.0, 2.0, 0.5);
+        let e180 = emboss(&step, 180.0, 2.0, 0.5);
+        // Rising edge at x=12: angle=0 highlights (>0.7), angle=180 shadows (<0.3), mirror around 0.5!
+        assert!(e0.get_wrap(12, 16) > 0.70, "rising edge highlight expected: {}", e0.get_wrap(12, 16));
+        assert!(e180.get_wrap(12, 16) < 0.30, "180-deg flip shadow expected: {}", e180.get_wrap(12, 16));
+        assert!(
+            ((e0.get_wrap(12, 16) + e180.get_wrap(12, 16)) - 1.0).abs() < 1e-4,
+            "emboss 0 vs 180 must be exact mirror around 0.5"
+        );
     }
 }

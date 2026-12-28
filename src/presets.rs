@@ -1199,6 +1199,86 @@ pub const PRESETS: &[PresetInfo] = &[
 }
 "#,
     },
+    PresetInfo {
+        id: "geodesic_tri_armor",
+        category: "metal",
+        summary: "Sci-fi geodesic triangular titanium armor plating uniting exact periodic tri_tile(height|id|dist), holographic chromatic_shift micro-dispersion, curvature_ms chamfer wear, and machined micro-scratches.",
+        dsl: r#"material "geodesic_tri_armor" {
+  res: 1024
+  normal_format: opengl
+  seed: 2927
+
+  tri_h = tri_tile(scale=6, grout=0.055, bevel=0.14, out=height, seed=29)
+  tri_id = tri_tile(scale=6, grout=0.055, bevel=0.14, out=id, seed=29)
+  tri_d = tri_tile(scale=6, grout=0.055, bevel=0.14, out=dist, seed=29)
+  scr = scratches(count=46, length=0.22, width=0.004, angle=35, jitter=0.55, curvature=0.18, seed=91)
+  seam_m = histogram_scan(src=tri_d, position=0.08, contrast=0.84, invert=1)
+
+  height = blend(a=tri_h, b=scr, mode=sub, opacity=0.08)
+  edge_wear = curvature_ms(src=tri_h, radius=0.012, strength=1.7, mode=convex)
+
+  ti_base = color_ramp(src=tri_id, stops=[0.0:#b8c4d4, 0.5:#c8d4e4, 1.0:#dce6f4])
+  ti_holo = chromatic_shift(src=ti_base, offset=0.006, angle=30.0)
+  wear_col = color(#ebf2fa)
+  plate_col = blend(a=ti_holo, b=wear_col, mask=edge_wear, mode=mix, opacity=0.4)
+  seam_col = color(#3a424d)
+  albedo = blend(a=plate_col, b=seam_col, mask=seam_m, mode=mix, opacity=0.92)
+
+  normal = height_to_normal(src=height, strength=3.2, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.024, directions=10, steps=6, strength=1.12)
+  r_plate = levels(src=scr, in_low=0.0, in_high=1.0, out_low=0.28, out_high=0.46)
+  r_seam = constant(0.76)
+  roughness = blend(a=r_plate, b=r_seam, mask=seam_m, mode=mix, opacity=0.9)
+  metallic = levels(src=seam_m, in_low=0.0, in_high=1.0, out_low=0.92, out_high=0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#,
+    },
+    PresetInfo {
+        id: "zen_raked_sand_garden",
+        category: "ground",
+        summary: "Kyoto karesansui dry-garden raked granite sand combining toroidal multi-source ripple concentric rake grooves, fine silica granite micro-grain, and directional dust_accumulate trough shading.",
+        dsl: r#"material "zen_raked_sand_garden" {
+  res: 1024
+  normal_format: opengl
+  seed: 3027
+
+  rip = ripple(sources=3, freq=14.0, decay=0.22, phase=0.0, seed=30)
+  grit = fbm(mode=simplex, scale=44, octaves=4, gain=0.55, seed=88)
+  pebbles = voronoi(scale=36, jitter=0.9, mode=f1, seed=131)
+
+  h1 = blend(a=rip, b=grit, mode=overlay, opacity=0.18)
+  height = blend(a=h1, b=pebbles, mode=mix, opacity=0.08)
+
+  trough = dust_accumulate(src=height, azimuth=90, tilt=0.5, contrast=1.7, crevice_bias=0.65)
+  sand_col = color_ramp(src=grit, stops=[0.0:#9e978b, 0.5:#beb8ac, 1.0:#d8d2c6])
+  shade_col = color(#8c8579)
+  albedo = blend(a=sand_col, b=shade_col, mask=trough, mode=mix, opacity=0.32)
+
+  normal = height_to_normal(src=height, strength=3.4, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.026, directions=10, steps=6, strength=1.15)
+  roughness = levels(src=grit, in_low=0.0, in_high=1.0, out_low=0.8, out_high=0.94)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#,
+    },
 ];
 
 pub fn find_preset(name: &str) -> Option<&'static PresetInfo> {

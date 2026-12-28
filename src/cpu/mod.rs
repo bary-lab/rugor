@@ -581,6 +581,22 @@ fn eval_node(
             let angle = node.get_f32("angle", 0.0);
             Ok(NodeBuf::Color(filters::chromatic_shift(src, offset, angle)))
         }
+        "swirl" => {
+            let src = req_node(node, "src", bufs)?;
+            let strength = node.get_f32("strength", 2.5);
+            let radius = node.get_f32("radius", 0.35);
+            let cx = node.get_f32("cx", 0.5);
+            let cy = node.get_f32("cy", 0.5);
+            let tiles = node.get_u32("tiles", 1);
+            Ok(filters::swirl(src, strength, radius, cx, cy, tiles))
+        }
+        "emboss" => {
+            let src = req_scalar(node, "src", bufs)?;
+            let angle = node.get_f32("angle", 45.0);
+            let strength = node.get_f32("strength", 2.0);
+            let bias = node.get_f32("bias", 0.5);
+            Ok(NodeBuf::Scalar(filters::emboss(&src, angle, strength, bias)))
+        }
         "channel_mix" => {
             let src = req_node(node, "src", bufs)?;
             let r_m = filters::parse_channel_mix_mode(node.get_str("r", "r"), 0);

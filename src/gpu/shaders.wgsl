@@ -3511,3 +3511,62 @@ fn op_chromatic_shift(@builtin(global_invocation_id) gid: vec3<u32>) {
         out_c[idx] = pack_rgba(vec4<f32>(clamp(cr, 0.0, 1.0), clamp(cg, 0.0, 1.0), clamp(cb, 0.0, 1.0), 1.0));
     }
 }
+
+// ---------- Seamless Periodic Toroidal Vortex Distortion (swirl) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_swirl(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let u = f32(gid.x) / f32(P.dims.x);
+    let v = f32(gid.y) / f32(P.dims.y);
+    let st = clamp(P.p0.x, -25.0, 25.0);
+    let r = clamp(P.p0.y, 0.02, 0.50);
+    let cx = P.p0.z;
+    let cy = P.p0.w;
+    let tn = f32(clamp(P.u_extra.x, 1u, 8u));
+    let inv_tn = 1.0 / tn;
+
+    let lu = fract1(u * tn - cx + 0.5) - 0.5;
+    let lv = fract1(v * tn - cy + 0.5) - 0.5;
+    let d = sqrt(lu * lu + lv * lv);
+    var su = u;
+    var sv = v;
+    if (d < r) {
+        let q = clamp(1.0 - d / r, 0.0, 1.0);
+        let w = q * q * (3.0 - 2.0 * q);
+        let ang = st * w;
+        let sa = sin(ang);
+        let ca = cos(ang);
+        let rlu = lu * ca - lv * sa;
+        let rlv = lu * sa + lv * ca;
+        su = u + (rlu - lu) * inv_tn;
+        sv = v + (rlv - lv) * inv_tn;
+    }
+
+    let idx = gid.y * P.dims.x + gid.x;
+    if (P.dims.w == 1u) {
+        let p = c0_bilerp(su, sv);
+        out_c[idx] = pack_rgba(vec4<f32>(clamp(p.xyz, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+    } else {
+        out_s[idx] = clamp(s0_bilerp(su, sv), 0.0, 1.0);
+    }
+}
+
+// ---------- Directional Bas-Relief / Embossing Filter (emboss) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_emboss(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let inv_w = 1.0 / f32(P.dims.x);
+    let inv_h = 1.0 / f32(P.dims.y);
+    let u = f32(gid.x) * inv_w;
+    let v = f32(gid.y) * inv_h;
+    let rad = P.p0.x * (PI / 180.0);
+    let du = cos(rad) * inv_w;
+    let dv = sin(rad) * inv_h;
+    let st = clamp(P.p0.y, 0.0, 16.0) * 0.25;
+    let b = clamp(P.p0.z, 0.0, 1.0);
+    let hf = s0_bilerp(u + du, v + dv);
+    let hb = s0_bilerp(u - du, v - dv);
+    out_s[gid.y * P.dims.x + gid.x] = clamp(b + (hf - hb) * st, 0.0, 1.0);
+}

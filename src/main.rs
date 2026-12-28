@@ -1209,7 +1209,7 @@ fn print_audit(r: &rugor::audit::AuditReport) {
     for issue in &r.issues {
         println!(
             "  [{}] {} ({}) [-{}]: {}",
-            issue.severity.to_uppercase(),
+            issue.severity.to_ascii_uppercase(),
             issue.code,
             issue.channel,
             issue.penalty,
