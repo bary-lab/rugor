@@ -3363,6 +3363,30 @@ mod inner {
                 };
                 Ok(out)
             }
+            "chainmail" => {
+                params.u_extra[0] = node.get_u32("cols", 10);
+                params.u_extra[1] = node.get_u32("rows", 10);
+                params.u_extra[2] = u32::from(node.get_str("out", "height").eq_ignore_ascii_case("mask"));
+                params.p0[0] = node.get_f32("wire", 0.18);
+                params.p0[1] = node.get_f32("tilt", 0.35);
+                Ok(push_s("op_chainmail", params, None, None, None, None, pool, dispatches))
+            }
+            "fan_cobble" => {
+                params.u_extra[0] = node.get_u32("scale", 4);
+                params.u_extra[1] = node.get_u32("rings", 4);
+                params.u_extra[2] = node.get_u32("stones", 7);
+                params.dims[3] = u32::from(node.get_str("out", "height").eq_ignore_ascii_case("id"));
+                params.p0[0] = node.get_f32("grout", 0.06);
+                params.p0[1] = node.get_f32("bevel", 0.12);
+                Ok(push_s("op_fan_cobble", params, None, None, None, None, pool, dispatches))
+            }
+            "lathe_spin" => {
+                params.u_extra[0] = node.get_u32("tiles", 2);
+                params.p0[0] = node.get_f32("rings", 48.0);
+                params.p0[1] = node.get_f32("noise", 0.3);
+                params.p0[2] = node.get_f32("radial", 0.2);
+                Ok(push_s("op_lathe_spin", params, None, None, None, None, pool, dispatches))
+            }
             "dust_accumulate" => {
                 let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
                 params.p0[0] = node.get_f32("azimuth", 90.0);

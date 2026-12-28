@@ -1381,6 +1381,80 @@ anisotropy: anisotropy
 }
 "#,
     },
+    PresetInfo {
+        id: "glossy_carbon_fiber",
+        category: "composite",
+        summary: "Supercar 2x2 twill carbon-fiber composite uniting carbon_fiber(height|orient|sheen), ACES filmic tonemap calibration, warp/weft anisotropic sheen, and mirror epoxy clearcoat.",
+        dsl: r#"material "glossy_carbon_fiber" {
+res: 1024
+normal_format: opengl
+seed: 3636
+cf_h = carbon_fiber(scale=12, twill=2, gap=0.06, fibers=6, out=height)
+cf_o = carbon_fiber(scale=12, twill=2, gap=0.06, fibers=6, out=orient)
+cf_s = carbon_fiber(scale=12, twill=2, gap=0.06, fibers=6, out=sheen)
+resin = fbm(mode=simplex, scale=18, octaves=3, gain=0.5, seed=66)
+height = blend(a=cf_h, b=resin, mode=overlay, opacity=0.08)
+col_raw = color_ramp(src=cf_s, stops=[0.0:#3f444c, 0.5:#545c68, 1.0:#7c8696])
+albedo = tonemap(src=col_raw, mode=aces, exposure=1.22, contrast=1.08)
+normal = height_to_normal(src=height, strength=3.0, kernel=scharr)
+ao = height_to_ao(src=height, radius=0.02, directions=10, steps=6, strength=1.05)
+roughness = levels(src=cf_h, in_low=0.0, in_high=1.0, out_low=0.32, out_high=0.14)
+metallic = levels(src=cf_s, in_low=0.0, in_high=1.0, out_low=0.08, out_high=0.22)
+anisotropy = levels(src=cf_o, in_low=0.0, in_high=1.0, out_low=0.3, out_high=0.88)
+clearcoat = constant(0.96)
+output {
+albedo: albedo
+normal: normal
+roughness: roughness
+metallic: metallic
+height: height
+ao: ao
+clearcoat: clearcoat
+anisotropy: anisotropy
+}
+}
+"#,
+    },
+    PresetInfo {
+        id: "cyber_pcb_motherboard",
+        category: "tech",
+        summary: "Precision FR-4 electronics motherboard uniting seamless 45-deg circuit_board(height|traces|pads), emerald epoxy solder-mask, ENIG immersion-gold via pads, and glossy lacquer clearcoat.",
+        dsl: r#"material "cyber_pcb_motherboard" {
+res: 1024
+normal_format: opengl
+seed: 3736
+pcb_h = circuit_board(cells=8, trace_width=0.18, pad_radius=0.24, out=height, seed=37)
+pcb_t = circuit_board(cells=8, trace_width=0.18, pad_radius=0.24, out=traces, seed=37)
+pcb_p = circuit_board(cells=8, trace_width=0.18, pad_radius=0.24, out=pads, seed=37)
+weave_m = fbm(mode=simplex, scale=32, octaves=3, gain=0.5, seed=81)
+height = blend(a=pcb_h, b=weave_m, mode=overlay, opacity=0.06)
+mask_col = color_ramp(src=weave_m, stops=[0.0:#225438, 0.5:#296444, 1.0:#337852])
+trace_col = color(#3e8f60)
+gold_col = color(#f0d486)
+board_t = blend(a=mask_col, b=trace_col, mask=pcb_t, mode=mix, opacity=0.85)
+albedo = blend(a=board_t, b=gold_col, mask=pcb_p, mode=mix)
+normal = height_to_normal(src=height, strength=3.0, kernel=scharr)
+ao = height_to_ao(src=height, radius=0.02, directions=10, steps=6, strength=1.1)
+r_board = levels(src=pcb_t, in_low=0.0, in_high=1.0, out_low=0.4, out_high=0.28)
+r_gold = constant(0.16)
+roughness = blend(a=r_board, b=r_gold, mask=pcb_p, mode=mix)
+gold_core = histogram_scan(src=pcb_p, position=0.75, contrast=0.9)
+metallic = levels(src=gold_core, in_low=0.0, in_high=1.0, out_low=0.0, out_high=0.94)
+cc_board = constant(0.72)
+cc_gold = constant(0.2)
+clearcoat = blend(a=cc_board, b=cc_gold, mask=pcb_p, mode=mix)
+output {
+albedo: albedo
+normal: normal
+roughness: roughness
+metallic: metallic
+height: height
+ao: ao
+clearcoat: clearcoat
+}
+}
+"#,
+    },
 ];
 
 pub fn find_preset(name: &str) -> Option<&'static PresetInfo> {

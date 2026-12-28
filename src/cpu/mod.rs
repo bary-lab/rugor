@@ -612,6 +612,44 @@ fn eval_node(
                 patterns::eval_circuit_board(u, v, cells, trace_width, pad_radius, out_mode, seed)
             })))
         }
+        "chainmail" => {
+            let cols = node.get_u32("cols", 10);
+            let rows = node.get_u32("rows", 10);
+            let wire = node.get_f32("wire", 0.18);
+            let tilt = node.get_f32("tilt", 0.35);
+            let out_mode: u32 = if node.get_str("out", "height").eq_ignore_ascii_case("mask") {
+                1
+            } else {
+                0
+            };
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                patterns::eval_chainmail(u, v, cols, rows, wire, tilt, out_mode)
+            })))
+        }
+        "fan_cobble" => {
+            let scale = node.get_u32("scale", 4);
+            let rings = node.get_u32("rings", 4);
+            let stones = node.get_u32("stones", 7);
+            let grout = node.get_f32("grout", 0.06);
+            let bevel = node.get_f32("bevel", 0.12);
+            let out_mode: u32 = if node.get_str("out", "height").eq_ignore_ascii_case("id") {
+                1
+            } else {
+                0
+            };
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                patterns::eval_fan_cobble(u, v, scale, rings, stones, grout, bevel, out_mode, seed)
+            })))
+        }
+        "lathe_spin" => {
+            let tiles = node.get_u32("tiles", 2);
+            let rings = node.get_f32("rings", 48.0);
+            let noise = node.get_f32("noise", 0.3);
+            let radial = node.get_f32("radial", 0.2);
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                patterns::eval_lathe_spin(u, v, tiles, rings, noise, radial, seed)
+            })))
+        }
         "ripple" => {
             let sources = node.get_u32("sources", 4);
             let freq = node.get_f32("freq", 8.0);

@@ -4315,3 +4315,143 @@ fn op_tonemap(@builtin(global_invocation_id) gid: vec3<u32>) {
         out_s[idx] = tm_ch(in_s0[idx], mode_id, exp_mul, con);
     }
 }
+
+// ---------- European 4-in-1 Interlocked Chainmail (chainmail) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_chainmail(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let c = i32(clamp(P.u_extra.x, 2u, 48u));
+    let r = max(i32(clamp(P.u_extra.y, 2u, 48u)) / 2, 1) * 2;
+    let out_mode = P.u_extra.z;
+    let w_rad = clamp(P.p0.x, 0.06, 0.30);
+    let t_ang = clamp(P.p0.y, 0.05, 0.85);
+    let major_r = 0.56;
+
+    let gx = ((f32(gid.x) + 0.5) / f32(P.dims.x)) * f32(c);
+    let gy = ((f32(gid.y) + 0.5) / f32(P.dims.y)) * f32(r);
+    let ix = i32(floor(gx));
+    let iy = i32(floor(gy));
+
+    var best_z = 0.0;
+    var best_mask = 0.0;
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        let cy = iy + dy;
+        let odd = (cy & 1) != 0;
+        let row_off = select(0.0, 0.5, odd);
+        let sign = select(1.0, -1.0, odd);
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let rx = f32(ix + dx) + row_off + 0.5;
+            let ry = f32(cy) + 0.5;
+            let lx = gx - rx;
+            let ly = gy - ry;
+            let d_ring = abs(sqrt(lx * lx + ly * ly) - major_r);
+            if (d_ring < w_rad) {
+                best_mask = max(best_mask, 1.0 - smoothstep(w_rad * 0.72, w_rad, d_ring));
+                let q = clamp(d_ring / w_rad, 0.0, 1.0);
+                let tube_z = sqrt(max(1.0 - q * q, 0.0));
+                let z = clamp(0.45 + 0.38 * tube_z + 0.25 * sign * ly * t_ang, 0.05, 1.0);
+                best_z = max(best_z, z);
+            }
+        }
+    }
+    out_s[idx] = clamp(select(best_z, best_mask, out_mode == 1u), 0.0, 1.0);
+}
+
+// ---------- European Fan / Peacock-Tail Cobblestone (fan_cobble) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_fan_cobble(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let sc = max(i32(clamp(P.u_extra.x, 2u, 24u)) / 2, 1) * 2;
+    let n_rings = f32(clamp(P.u_extra.y, 2u, 8u));
+    let n_stones = f32(clamp(P.u_extra.z, 3u, 16u));
+    let out_mode = P.dims.w;
+    let g = clamp(P.p0.x, 0.0, 0.35);
+    let b = clamp(P.p0.y, 0.01, 0.45);
+    let seed = P.dims.z;
+    let max_r = 1.14;
+
+    let gx = ((f32(gid.x) + 0.5) / f32(P.dims.x)) * f32(sc);
+    let gy = ((f32(gid.y) + 0.5) / f32(P.dims.y)) * f32(sc);
+    let ix = i32(floor(gx));
+    let iy = i32(floor(gy));
+
+    var found = false;
+    var best_cy = -1000000;
+    var best_r = 1e9;
+    var win_cx = 0;
+    var win_cy = 0;
+    var win_lx = 0.0;
+    var win_ly = 0.0;
+
+    for (var dy = -1; dy <= 0; dy = dy + 1) {
+        let cy = iy + dy;
+        let row_off = select(0.0, 0.5, (cy & 1) != 0);
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let cx = ix + dx;
+            let lx = gx - (f32(cx) + row_off + 0.5);
+            let ly = gy - f32(cy);
+            if (ly < -0.02) { continue; }
+            let r = sqrt(lx * lx + ly * ly);
+            if (r <= max_r && (!found || cy > best_cy || (cy == best_cy && r < best_r))) {
+                found = true;
+                best_cy = cy;
+                best_r = r;
+                win_cx = ((cx % sc) + sc) % sc;
+                win_cy = ((cy % sc) + sc) % sc;
+                win_lx = lx;
+                win_ly = ly;
+            }
+        }
+    }
+
+    let rn = clamp(best_r / max_r, 0.0, 0.9999) * n_rings;
+    let ring_i = i32(floor(rn));
+    let fr = rn - f32(ring_i);
+    let theta = atan2(win_lx, max(win_ly, 1e-4));
+    let n_arc = max(round(n_stones * (0.45 + 0.55 * (f32(ring_i) + 0.5) / n_rings)), 2.0);
+    let an = (theta / 1.15 + 0.5) * n_arc;
+    let stone_i = i32(floor(an));
+    let fa = an - f32(stone_i);
+
+    let h0 = hash2(win_cx * 31 + ring_i * 7 + stone_i, win_cy * 37 + ring_i * 13, seed);
+    if (out_mode == 1u) {
+        out_s[idx] = hash_f32(h0);
+        return;
+    }
+    let d_edge = min(min(fr, 1.0 - fr) * 2.0, min(fa, 1.0 - fa) * 2.0);
+    let prof = smoothstep(g, g + b, d_edge);
+    let rand_h = 0.86 + 0.14 * hash_f32(hash_u32(h0 + 0x9e3779b9u));
+    out_s[idx] = clamp(prof * rand_h, 0.0, 1.0);
+}
+
+// ---------- CNC Concentric Lathe Spin / Vinyl Grooves (lathe_spin) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_lathe_spin(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let tn = f32(clamp(P.u_extra.x, 1u, 16u));
+    let n_rings = clamp(P.p0.x, 4.0, 256.0);
+    let n_amt = clamp(P.p0.y, 0.0, 1.0);
+    let r_amt = clamp(P.p0.z, 0.0, 1.0);
+    let seed = P.dims.z;
+
+    let uu = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let vv = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let lx = fract1(uu * tn) - 0.5;
+    let ly = fract1(vv * tn) - 0.5;
+    let d2 = lx * lx + ly * ly;
+    let dist = sqrt(d2);
+
+    let r_phase = dist * n_rings;
+    let r_idx = i32(floor(r_phase));
+    let groove = 0.5 + 0.5 * cos(TAU * r_phase);
+    let ring_var = hash_f32(hash2(r_idx, 17, seed));
+    let base = groove * (1.0 - n_amt * 0.6) + (groove * ring_var) * (n_amt * 0.6);
+    let sunburst = 0.5 + 0.5 * ((lx * lx - ly * ly) / (d2 + 1e-4));
+    out_s[idx] = clamp(base * (1.0 - r_amt * 0.45) + sunburst * (r_amt * 0.45), 0.0, 1.0);
+}

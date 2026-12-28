@@ -608,6 +608,9 @@ pub fn is_known_op(op: &str) -> bool {
             | "rivets"
             | "carbon_fiber"
             | "circuit_board"
+            | "chainmail"
+            | "fan_cobble"
+            | "lathe_spin"
             | "knurling"
             | "caustics"
             | "crystal_facets"
@@ -706,6 +709,9 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("rivets", "generator", "cols(1..64), rows(1..64), radius(0.05..0.44), shape(dome|hex|slotted|phillips), recess(0..0.2), stagger(0..1) (industrial fastener & aircraft rivet array)"),
         ("carbon_fiber", "generator", "scale(2..64), twill(1..4), gap(0..0.25), fibers(2..24), out(height|orient|sheen) (aerospace 2x2 twill carbon-fiber tow weave)"),
         ("circuit_board", "generator", "cells(2..48), trace_width(0.04..0.4), pad_radius(0.08..0.42), out(height|traces|pads), seed (toroidal Manhattan/45-deg PCB traces & via pads)"),
+        ("chainmail", "generator", "cols(2..48), rows(2..48), wire(0.06..0.3), tilt(0.05..0.85), out(height|mask) (3D Z-sorted European 4-in-1 chainmail rings)"),
+        ("fan_cobble", "generator", "scale(2..24), rings(2..8), stones(3..16), grout(0..0.35), bevel(0.01..0.45), out(height|id), seed (European peacock-tail fan cobblestone)"),
+        ("lathe_spin", "generator", "tiles(1..16), rings(4..256), noise(0..1), radial(0..1), seed (CNC concentric lathe grooves & sunburst spin)"),
         ("hex_tile", "generator", "scale(2..64), grout(0..0.35), bevel(0.01..0.5), out(height|id|dist), seed (exact periodic hexagonal honeycomb tiles)"),
         ("tri_tile", "generator", "scale(2..64), grout(0..0.35), bevel(0.01..0.5), out(height|id|dist), seed (exact periodic equilateral triangular mosaic)"),
         ("knurling", "generator", "cells_x(2..128), cells_y(2..128), mode(diamond|straight), flat_top(0..0.85), bevel(0.02..0.95) (CNC machined knurling)"),
@@ -2135,7 +2141,7 @@ mod tests {
     #[test]
     fn test_dsl_70_ops_milestone_registry() {
         let specs = all_op_specs();
-        assert_eq!(specs.len(), 93);
+        assert_eq!(specs.len(), 96);
         let mut names = std::collections::HashSet::new();
         for &(op, _, _) in specs {
             assert!(is_known_op(op), "op '{op}' missing from is_known_op");
@@ -2146,7 +2152,7 @@ mod tests {
     #[test]
     fn test_all_30_presets_parse_valid_dag_zero_dead_nodes_and_unique_ids() {
         let mut ids = std::collections::HashSet::new();
-        assert_eq!(crate::presets::PRESETS.len(), 35);
+        assert_eq!(crate::presets::PRESETS.len(), 37);
         for p in crate::presets::PRESETS {
             assert!(ids.insert(p.id), "duplicate preset id '{}'", p.id);
             let g = parse_rgm(p.dsl).unwrap_or_else(|e| panic!("preset '{}' parse failed: {e}", p.id));

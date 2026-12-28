@@ -2684,6 +2684,185 @@ pub fn eval_circuit_board(
     h.clamp(0.0, 1.0)
 }
 
+/// European 4-in-1 interlocked chainmail (`chainmail`):
+/// Depth-sorts overlapping tilted metallic rings across adjacent even/odd rows for authentic
+/// 3D over/under interlocking on the flat 2-torus. `out_mode`: `0 = height`, `1 = mask`.
+#[inline]
+pub fn eval_chainmail(
+    u: f32,
+    v: f32,
+    cols: u32,
+    rows: u32,
+    wire: f32,
+    tilt: f32,
+    out_mode: u32,
+) -> f32 {
+    let c = cols.clamp(2, 48) as i32;
+    let r = ((rows.clamp(2, 48) as i32 / 2).max(1)) * 2;
+    let w_rad = wire.clamp(0.06, 0.30);
+    let t_ang = tilt.clamp(0.05, 0.85);
+    let major_r = 0.56_f32;
+
+    let gx = u.rem_euclid(1.0) * c as f32;
+    let gy = v.rem_euclid(1.0) * r as f32;
+    let ix = gx.floor() as i32;
+    let iy = gy.floor() as i32;
+
+    let mut best_z = 0.0_f32;
+    let mut best_mask = 0.0_f32;
+
+    for dy in -1..=1 {
+        let cy = iy + dy;
+        let row_odd = (cy & 1) != 0;
+        let row_off = if row_odd { 0.5_f32 } else { 0.0_f32 };
+        let sign = if row_odd { -1.0_f32 } else { 1.0_f32 };
+        for dx in -1..=1 {
+            let rx = (ix + dx) as f32 + row_off + 0.5;
+            let ry = cy as f32 + 0.5;
+            let lx = gx - rx;
+            let ly = gy - ry;
+            let d_ring = ((lx * lx + ly * ly).sqrt() - major_r).abs();
+            if d_ring < w_rad {
+                let m = 1.0 - smoothstep(w_rad * 0.72, w_rad, d_ring);
+                if m > best_mask {
+                    best_mask = m;
+                }
+                let q = (d_ring / w_rad).clamp(0.0, 1.0);
+                let tube_z = (1.0 - q * q).max(0.0).sqrt();
+                let z = (0.45 + 0.38 * tube_z + 0.25 * sign * ly * t_ang).clamp(0.05, 1.0);
+                if z > best_z {
+                    best_z = z;
+                }
+            }
+        }
+    }
+
+    if out_mode == 1 {
+        best_mask.clamp(0.0, 1.0)
+    } else {
+        best_z.clamp(0.0, 1.0)
+    }
+}
+
+/// European peacock-tail / fan cobblestone paving (`fan_cobble`):
+/// Overlapping brick-staggered semicircular fan arches with concentric radial stone rings and
+/// exact even-row torus periodicity. `out_mode`: `0 = height`, `1 = id`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_fan_cobble(
+    u: f32,
+    v: f32,
+    scale: u32,
+    rings: u32,
+    stones: u32,
+    grout: f32,
+    bevel: f32,
+    out_mode: u32,
+    seed: u32,
+) -> f32 {
+    let sc = ((scale.clamp(2, 24) as i32 / 2).max(1)) * 2;
+    let n_rings = rings.clamp(2, 8) as f32;
+    let n_stones = stones.clamp(3, 16) as f32;
+    let max_r = 1.14_f32;
+
+    let gx = u.rem_euclid(1.0) * sc as f32;
+    let gy = v.rem_euclid(1.0) * sc as f32;
+    let ix = gx.floor() as i32;
+    let iy = gy.floor() as i32;
+
+    let mut found = false;
+    let mut best_cy = i32::MIN;
+    let mut best_r = 1e9_f32;
+    let mut win_cx = 0_i32;
+    let mut win_cy = 0_i32;
+    let mut win_lx = 0.0_f32;
+    let mut win_ly = 0.0_f32;
+
+    for dy in -1..=0 {
+        let cy = iy + dy;
+        let row_off = if (cy & 1) != 0 { 0.5_f32 } else { 0.0_f32 };
+        for dx in -1..=1 {
+            let cx = ix + dx;
+            let fx = cx as f32 + row_off + 0.5;
+            let fy = cy as f32;
+            let lx = gx - fx;
+            let ly = gy - fy;
+            if ly < -0.02 {
+                continue;
+            }
+            let r = (lx * lx + ly * ly).sqrt();
+            if r <= max_r && (!found || cy > best_cy || (cy == best_cy && r < best_r)) {
+                found = true;
+                best_cy = cy;
+                best_r = r;
+                win_cx = cx.rem_euclid(sc);
+                win_cy = cy.rem_euclid(sc);
+                win_lx = lx;
+                win_ly = ly;
+            }
+        }
+    }
+
+    let rn = (best_r / max_r).clamp(0.0, 0.9999) * n_rings;
+    let ring_i = rn.floor() as i32;
+    let fr = rn - ring_i as f32;
+    let theta = win_lx.atan2(win_ly.max(1e-4));
+    let n_arc = (n_stones * (0.45 + 0.55 * (ring_i as f32 + 0.5) / n_rings))
+        .round()
+        .max(2.0);
+    let an = (theta / 1.15 + 0.5) * n_arc;
+    let stone_i = an.floor() as i32;
+    let fa = an - stone_i as f32;
+
+    let h0 = hash2(
+        win_cx.wrapping_mul(31).wrapping_add(ring_i.wrapping_mul(7)).wrapping_add(stone_i),
+        win_cy.wrapping_mul(37).wrapping_add(ring_i.wrapping_mul(13)),
+        seed,
+    );
+    if out_mode == 1 {
+        return hash_f32(h0);
+    }
+
+    let d_edge = (fr.min(1.0 - fr) * 2.0).min(fa.min(1.0 - fa) * 2.0);
+    let g = grout.clamp(0.0, 0.35);
+    let b = bevel.clamp(0.01, 0.45);
+    let prof = smoothstep(g, g + b, d_edge);
+    let rand_h = 0.86 + 0.14 * hash_f32(hash_u32(h0.wrapping_add(0x9e37_79b9)));
+    (prof * rand_h).clamp(0.0, 1.0)
+}
+
+/// CNC concentric lathe spin / vinyl micro-grooves (`lathe_spin`):
+/// Combines periodic concentric tool grooves, per-ring chatter variation, and symmetric
+/// seam-continuous radial sunburst anisotropy `(lx^2 - ly^2) / (lx^2 + ly^2)`.
+#[inline]
+pub fn eval_lathe_spin(
+    u: f32,
+    v: f32,
+    tiles: u32,
+    rings: f32,
+    noise: f32,
+    radial: f32,
+    seed: u32,
+) -> f32 {
+    let tn = tiles.clamp(1, 16) as f32;
+    let n_rings = rings.clamp(4.0, 256.0);
+    let n_amt = noise.clamp(0.0, 1.0);
+    let r_amt = radial.clamp(0.0, 1.0);
+
+    let lx = (u.rem_euclid(1.0) * tn).fract() - 0.5;
+    let ly = (v.rem_euclid(1.0) * tn).fract() - 0.5;
+    let d2 = lx * lx + ly * ly;
+    let dist = d2.sqrt();
+
+    let r_phase = dist * n_rings;
+    let r_idx = r_phase.floor() as i32;
+    let groove = 0.5 + 0.5 * (TAU * r_phase).cos();
+    let ring_var = hash_f32(hash2(r_idx, 17, seed));
+    let base = groove * (1.0 - n_amt * 0.6) + (groove * ring_var) * (n_amt * 0.6);
+    let sunburst = 0.5 + 0.5 * ((lx * lx - ly * ly) / (d2 + 1e-4));
+    (base * (1.0 - r_amt * 0.45) + sunburst * (r_amt * 0.45)).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3581,5 +3760,39 @@ mod tests {
             }
         }
         assert!(traces_sum > 200.0 && pads_sum > 80.0, "expected active traces ({traces_sum}) & pads ({pads_sum})");
+    }
+
+    #[test]
+    fn test_chainmail_fan_cobble_and_lathe_spin_periodic_and_profiles() {
+        for out_mode in 0..=1u32 {
+            for i in 0..32 {
+                let t = (i as f32 + 0.5) / 32.0;
+                let cm_u0 = eval_chainmail(0.0, t, 8, 8, 0.18, 0.35, out_mode);
+                let cm_u1 = eval_chainmail(1.0, t, 8, 8, 0.18, 0.35, out_mode);
+                let cm_v0 = eval_chainmail(t, 0.0, 8, 8, 0.18, 0.35, out_mode);
+                let cm_v1 = eval_chainmail(t, 1.0, 8, 8, 0.18, 0.35, out_mode);
+                assert!((cm_u0 - cm_u1).abs() < 1e-5 && (cm_v0 - cm_v1).abs() < 1e-5);
+
+                let fc_u0 = eval_fan_cobble(0.0, t, 4, 4, 7, 0.06, 0.12, out_mode, 42);
+                let fc_u1 = eval_fan_cobble(1.0, t, 4, 4, 7, 0.06, 0.12, out_mode, 42);
+                let fc_v0 = eval_fan_cobble(t, 0.0, 4, 4, 7, 0.06, 0.12, out_mode, 42);
+                let fc_v1 = eval_fan_cobble(t, 1.0, 4, 4, 7, 0.06, 0.12, out_mode, 42);
+                assert!((fc_u0 - fc_u1).abs() < 1e-5 && (fc_v0 - fc_v1).abs() < 1e-5);
+            }
+        }
+        // Lathe spin seamlessness & non-trivial concentric contrast
+        let mut ls_min = 1.0f32;
+        let mut ls_max = 0.0f32;
+        for i in 0..32 {
+            let t = (i as f32 + 0.5) / 32.0;
+            let u0 = eval_lathe_spin(0.0, t, 2, 48.0, 0.3, 0.2, 42);
+            let u1 = eval_lathe_spin(1.0, t, 2, 48.0, 0.3, 0.2, 42);
+            let v0 = eval_lathe_spin(t, 0.0, 2, 48.0, 0.3, 0.2, 42);
+            let v1 = eval_lathe_spin(t, 1.0, 2, 48.0, 0.3, 0.2, 42);
+            assert!((u0 - u1).abs() < 1e-5 && (v0 - v1).abs() < 1e-5);
+            ls_min = ls_min.min(u0);
+            ls_max = ls_max.max(u0);
+        }
+        assert!(ls_max - ls_min > 0.35, "lathe_spin must produce strong groove contrast");
     }
 }
