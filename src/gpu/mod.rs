@@ -2149,6 +2149,74 @@ mod inner {
                 if let Some(t) = t0 { pool.free_s(t); }
                 Ok(out)
             }
+            "gradient_dynamic" => {
+                let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
+                let grad_id = node
+                    .get_ref("gradient")
+                    .ok_or("gradient_dynamic requires gradient")?;
+                let grad_slot = *slots
+                    .get(grad_id)
+                    .ok_or("gradient_dynamic missing gradient")?;
+                let (c0, tmp_c) = match grad_slot.kind {
+                    SlotKind::Color => (grad_slot.pool_idx, None),
+                    SlotKind::Scalar => {
+                        let c = pool.alloc_c();
+                        dispatches.push(GpuStep::dispatch(DispatchSpec {
+                            entry: "op_scalar_to_color",
+                            params,
+                            in_s0: Some(grad_slot.pool_idx),
+                            in_s1: None,
+                            in_s2: None,
+                            in_c0: None,
+                            in_c1: None,
+                            out_s: None,
+                            out_c: Some(c),
+                        }));
+                        (c, Some(c))
+                    }
+                };
+                let is_v = matches!(
+                    node.get_str("axis", "u").to_ascii_lowercase().as_str(),
+                    "v" | "y" | "vertical"
+                );
+                params.dims[3] = u32::from(is_v);
+                params.p0[0] = node.get_f32("v_pos", node.get_f32("pos", 0.5));
+                let out = push_c(
+                    "op_gradient_dynamic",
+                    params,
+                    Some(s0),
+                    None,
+                    None,
+                    Some(c0),
+                    None,
+                    pool,
+                    dispatches,
+                );
+                if let Some(t) = t0 { pool.free_s(t); }
+                if let Some(t) = tmp_c { pool.free_c(t); }
+                Ok(out)
+            }
+            "quantize" => {
+                let src_id = node.get_ref("src").ok_or("quantize requires src")?;
+                let src = *slots.get(src_id).ok_or("quantize missing src")?;
+                params.u_extra[0] = node.get_u32("steps", 8).clamp(2, 256);
+                params.p0 = [
+                    node.get_f32("dither", 0.0).clamp(0.0, 1.0),
+                    node.get_f32("softness", 0.0).clamp(0.0, 1.0),
+                    0.0,
+                    0.0,
+                ];
+                match src.kind {
+                    SlotKind::Color => {
+                        params.dims[3] = 1;
+                        Ok(push_c("op_quantize", params, None, None, None, Some(src.pool_idx), None, pool, dispatches))
+                    }
+                    SlotKind::Scalar => {
+                        params.dims[3] = 0;
+                        Ok(push_s("op_quantize", params, Some(src.pool_idx), None, None, None, pool, dispatches))
+                    }
+                }
+            }
             "dir_blur" => {
                 let src_id = node.get_ref("src").ok_or("dir_blur requires src")?;
                 let src = *slots.get(src_id).ok_or("dir_blur missing src")?;

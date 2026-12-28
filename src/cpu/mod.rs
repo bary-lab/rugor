@@ -432,6 +432,13 @@ fn eval_node(
             let pts = node.get_curve("points");
             Ok(NodeBuf::Scalar(filters::curve(&src, pts)))
         }
+        "quantize" => {
+            let src = req_node(node, "src", bufs)?;
+            let steps = node.get_u32("steps", 8);
+            let dither = node.get_f32("dither", 0.0);
+            let softness = node.get_f32("softness", 0.0);
+            Ok(filters::quantize(src, steps, dither, softness))
+        }
         "bevel" => {
             let src = req_scalar(node, "src", bufs)?;
             let dist = node.get_f32("distance", 0.03);
@@ -552,6 +559,15 @@ fn eval_node(
             let val = node.get_f32("val", 1.0);
             Ok(NodeBuf::Color(filters::color_ramp(
                 &src, stops, h_shift, sat, val,
+            )))
+        }
+        "gradient_dynamic" => {
+            let src = req_scalar(node, "src", bufs)?;
+            let grad = req_node(node, "gradient", bufs)?.as_color();
+            let axis = node.get_str("axis", "u");
+            let v_pos = node.get_f32("v_pos", node.get_f32("pos", 0.5));
+            Ok(NodeBuf::Color(filters::gradient_dynamic(
+                &src, &grad, axis, v_pos,
             )))
         }
         "hsl_adjust" => {

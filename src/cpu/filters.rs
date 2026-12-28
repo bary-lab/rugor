@@ -2365,6 +2365,77 @@ pub fn stochastic_tile(
     }
 }
 
+/// Substance-grade 2D Color Palette Lookup (`gradient_dynamic`):
+/// Samples RGB colors from any 2D Color node `gradient` at `(src(x,y), v_pos)` for `axis=u`
+/// or `(v_pos, src(x,y))` for `axis=v` using smooth bilinear wrap interpolation.
+pub fn gradient_dynamic(src: &ScalarBuf, gradient: &ColorBuf, axis: &str, v_pos: f32) -> ColorBuf {
+    let is_v = matches!(
+        axis.to_ascii_lowercase().as_str(),
+        "v" | "y" | "vertical"
+    );
+    let gw = gradient.width.max(1) as f32;
+    let gh = gradient.height.max(1) as f32;
+    let sc_x = (gw - 1.0) / gw;
+    let sc_y = (gh - 1.0) / gh;
+
+    parallel_rows_color(src.width, src.height, |x, y| {
+        let t = src.data[(y * src.width + x) as usize].clamp(0.0, 1.0);
+        let (u, v) = if is_v {
+            (v_pos, t * sc_y)
+        } else {
+            (t * sc_x, v_pos)
+        };
+        let c = gradient.sample_bilinear(u, v);
+        [
+            c[0].clamp(0.0, 1.0),
+            c[1].clamp(0.0, 1.0),
+            c[2].clamp(0.0, 1.0),
+            1.0,
+        ]
+    })
+}
+
+/// Posterize / Quantize + 4x4 Ordered Bayer Dithering + Smooth Step Transitions.
+/// Works on both Scalar height/masks (terracing) and Color maps (stylized palette banding).
+pub fn quantize(src: &NodeBuf, steps: u32, dither: f32, softness: f32) -> NodeBuf {
+    const BAYER4: [f32; 16] = [
+        0.0, 8.0, 2.0, 10.0,
+        12.0, 4.0, 14.0, 6.0,
+        3.0, 11.0, 1.0, 9.0,
+        15.0, 7.0, 13.0, 5.0,
+    ];
+    let s = steps.clamp(2, 256) as f32;
+    let n_m1 = (s - 1.0).max(1.0);
+    let dith = dither.clamp(0.0, 1.0);
+    let hw = 0.5 * softness.clamp(0.0, 1.0);
+
+    let q_val = |v: f32, b: f32| -> f32 {
+        let vd = (v + b * dith / s).clamp(0.0, 1.0);
+        let p = (vd * s - 0.5).clamp(0.0, n_m1);
+        let i = p.floor();
+        let f = p - i;
+        let blend_v = if hw < 1e-5 {
+            if f >= 0.5 { 1.0 } else { 0.0 }
+        } else {
+            let t = ((f - (0.5 - hw)) / (2.0 * hw)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        ((i + blend_v) / n_m1).clamp(0.0, 1.0)
+    };
+
+    match src {
+        NodeBuf::Scalar(buf) => NodeBuf::Scalar(parallel_rows_scalar(buf.width, buf.height, |x, y| {
+            let b = (BAYER4[(((y & 3) << 2) | (x & 3)) as usize] + 0.5) / 16.0 - 0.5;
+            q_val(buf.data[(y * buf.width + x) as usize], b)
+        })),
+        NodeBuf::Color(buf) => NodeBuf::Color(parallel_rows_color(buf.width, buf.height, |x, y| {
+            let b = (BAYER4[(((y & 3) << 2) | (x & 3)) as usize] + 0.5) / 16.0 - 0.5;
+            let p = buf.data[(y * buf.width + x) as usize];
+            [q_val(p[0], b), q_val(p[1], b), q_val(p[2], b), 1.0]
+        })),
+    }
+}
+
 /// Photo Delighting filter: removes uneven low-frequency cast shadows and specular hotspots
 /// via two-scale high-pass illumination ratio while preserving global albedo brightness.
 pub fn delight(src: &NodeBuf, radius: f32, strength: f32) -> NodeBuf {
@@ -2893,5 +2964,73 @@ mod tests {
         // Color dir_blur finite & bounded
         let c_blur = dir_blur(&NodeBuf::Color(v_band.to_color()), 45.0, 0.08, 12, "gaussian").as_color();
         assert!(c_blur.data.iter().all(|p| p[0].is_finite() && (0.0..=1.0).contains(&p[0])));
+    }
+
+    #[test]
+    fn test_gradient_dynamic_horizontal_vertical_and_wrap() {
+        // Horizontal ramp: Red (1,0,0) at x=0 -> Blue (0,0,1) at x=w-1; top half has G=0, bottom half has G=0.5
+        let (w, h) = (32u32, 32u32);
+        let mut pal = ColorBuf::new(w, h, [0.0, 0.0, 0.0, 1.0]);
+        for y in 0..h {
+            for x in 0..w {
+                let tx = x as f32 / (w - 1) as f32;
+                let g = if y < h / 2 { 0.0 } else { 0.5 };
+                pal.data[(y * w + x) as usize] = [1.0 - tx, g, tx, 1.0];
+            }
+        }
+        // Scalar driver with known samples: 0.0, 0.5, 1.0
+        let mut src = ScalarBuf::new(w, h, 0.5);
+        src.data[0] = 0.0;
+        src.data[1] = 0.5;
+        src.data[2] = 1.0;
+
+        let out_top = gradient_dynamic(&src, &pal, "u", 0.25);
+        assert!((out_top.data[0][0] - 1.0).abs() < 1e-4 && out_top.data[0][2] < 1e-4);
+        assert!((out_top.data[1][0] - 0.5).abs() < 1e-3 && (out_top.data[1][2] - 0.5).abs() < 1e-3);
+        assert!(out_top.data[2][0] < 1e-4 && (out_top.data[2][2] - 1.0).abs() < 1e-4);
+        assert!(out_top.data[1][1] < 1e-4, "top row v_pos=0.25 should have G=0");
+
+        let out_bot = gradient_dynamic(&src, &pal, "u", 0.75);
+        assert!((out_bot.data[1][1] - 0.5).abs() < 1e-3, "bottom row v_pos=0.75 should have G=0.5");
+
+        // Vertical axis lookup: src=0 -> top (G=0), src=1 -> bottom (G=0.5)
+        let out_v = gradient_dynamic(&src, &pal, "v", 0.0);
+        assert!(out_v.data[0][1] < 1e-4 && (out_v.data[2][1] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_quantize_steps_bayer_dither_and_softness_continuity() {
+        let (w, h) = (64u32, 64u32);
+        let mut ramp = ScalarBuf::new(w, h, 0.0);
+        for y in 0..h {
+            for x in 0..w {
+                ramp.data[(y * w + x) as usize] = x as f32 / (w - 1) as f32;
+            }
+        }
+        // Hard 4-step quantize -> exactly 4 unique discrete levels {0, 1/3, 2/3, 1}
+        let q4 = quantize(&NodeBuf::Scalar(ramp.clone()), 4, 0.0, 0.0).as_scalar();
+        let mut uniq: Vec<i32> = q4.data.iter().map(|&v| (v * 1000.0).round() as i32).collect();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq, vec![0, 333, 667, 1000]);
+
+        // Ordered Bayer dither stays strictly in [0, 1], keeps 0->0 and 1->1, and introduces 4x4 variation near boundary
+        let qd = quantize(&NodeBuf::Scalar(ramp.clone()), 4, 1.0, 0.0).as_scalar();
+        assert!(qd.data.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        assert_eq!(qd.get_wrap(0, 0), 0.0);
+        assert_eq!(qd.get_wrap(63, 0), 1.0);
+        let boundary_col: Vec<f32> = (0..4).map(|y| qd.get_wrap(16, y)).collect();
+        let has_dither_spread = boundary_col.iter().any(|&v| v < 0.1) && boundary_col.iter().any(|&v| v > 0.25);
+        assert!(has_dither_spread, "Bayer dither should alternate across step boundary: {boundary_col:?}");
+
+        // Softness continuity: max step jump between adjacent ramp columns drops dramatically vs hard steps
+        let qs = quantize(&NodeBuf::Scalar(ramp.clone()), 4, 0.0, 0.85).as_scalar();
+        let max_jump_hard = (0..63).map(|x| (q4.get_wrap(x + 1, 0) - q4.get_wrap(x, 0)).abs()).fold(0.0f32, f32::max);
+        let max_jump_soft = (0..63).map(|x| (qs.get_wrap(x + 1, 0) - qs.get_wrap(x, 0)).abs()).fold(0.0f32, f32::max);
+        assert!(max_jump_soft < max_jump_hard * 0.35, "softness must smooth transitions: soft={max_jump_soft} vs hard={max_jump_hard}");
+        // Strictly monotonic along increasing ramp
+        for x in 0..63 {
+            assert!(qs.get_wrap(x + 1, 0) + 1e-6 >= qs.get_wrap(x, 0));
+        }
     }
 }

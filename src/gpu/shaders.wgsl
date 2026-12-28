@@ -1922,3 +1922,83 @@ fn op_rd_finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     let b = bitcast<f32>(in_c0[idx].y);
     out_s[idx] = clamp(b * 2.5, 0.0, 1.0);
 }
+
+// ---------- Substance-Grade 2D Color Palette Lookup (gradient_dynamic) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_gradient_dynamic(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let t = clamp(in_s0[idx], 0.0, 1.0);
+    let v_pos = P.p0.x;
+    var uv: vec2<f32>;
+    if (P.dims.w == 1u) {
+        let sc_y = f32(max(P.dims.y, 1u) - 1u) / f32(max(P.dims.y, 1u));
+        uv = vec2<f32>(v_pos, t * sc_y);
+    } else {
+        let sc_x = f32(max(P.dims.x, 1u) - 1u) / f32(max(P.dims.x, 1u));
+        uv = vec2<f32>(t * sc_x, v_pos);
+    }
+    let c = c0_bilerp(uv.x, uv.y);
+    out_c[idx] = pack_rgba(vec4<f32>(clamp(c.xyz, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+}
+
+// ---------- Posterize / Quantize + 4x4 Ordered Bayer Dither ----------
+
+fn bayer4(x: u32, y: u32) -> f32 {
+    let idx = ((y & 3u) << 2u) | (x & 3u);
+    var m: f32 = 0.0;
+    switch (idx) {
+        case 0u: { m = 0.0; }
+        case 1u: { m = 8.0; }
+        case 2u: { m = 2.0; }
+        case 3u: { m = 10.0; }
+        case 4u: { m = 12.0; }
+        case 5u: { m = 4.0; }
+        case 6u: { m = 14.0; }
+        case 7u: { m = 6.0; }
+        case 8u: { m = 3.0; }
+        case 9u: { m = 11.0; }
+        case 10u: { m = 1.0; }
+        case 11u: { m = 9.0; }
+        case 12u: { m = 15.0; }
+        case 13u: { m = 7.0; }
+        case 14u: { m = 13.0; }
+        default: { m = 5.0; }
+    }
+    return (m + 0.5) / 16.0 - 0.5;
+}
+
+fn quantize_val(v: f32, s: f32, dith: f32, hw: f32, b: f32) -> f32 {
+    let n_m1 = max(s - 1.0, 1.0);
+    let vd = clamp(v + b * dith / s, 0.0, 1.0);
+    let p = clamp(vd * s - 0.5, 0.0, n_m1);
+    let i = floor(p);
+    let f = p - i;
+    var blend_v: f32;
+    if (hw < 1e-5) {
+        blend_v = select(0.0, 1.0, f >= 0.5);
+    } else {
+        blend_v = smoothstep(0.5 - hw, 0.5 + hw, f);
+    }
+    return clamp((i + blend_v) / n_m1, 0.0, 1.0);
+}
+
+@compute @workgroup_size(16, 16)
+fn op_quantize(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let s = f32(clamp(P.u_extra.x, 2u, 256u));
+    let dith = clamp(P.p0.x, 0.0, 1.0);
+    let hw = 0.5 * clamp(P.p0.y, 0.0, 1.0);
+    let b = bayer4(gid.x, gid.y);
+    if (P.dims.w == 1u) {
+        let c = unpack_rgba(in_c0[idx]);
+        let r = quantize_val(c.x, s, dith, hw, b);
+        let g = quantize_val(c.y, s, dith, hw, b);
+        let bl = quantize_val(c.z, s, dith, hw, b);
+        out_c[idx] = pack_rgba(vec4<f32>(r, g, bl, 1.0));
+    } else {
+        out_s[idx] = quantize_val(in_s0[idx], s, dith, hw, b);
+    }
+}

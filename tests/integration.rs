@@ -1540,3 +1540,74 @@ fn test_wasm_api_in_memory_and_damascus_preset_cpu_gpu_parity() {
     let png_bytes = rugor::wasm_api::render_preview_png_bytes(preset.dsl, 128, 128).unwrap();
     assert_eq!(&png_bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
 }
+
+#[test]
+fn test_gradient_dynamic_and_quantize_cpu_gpu_parity() {
+    let dsl = r#"material "terraced_patina_50ops" {
+  res: 128
+  normal_format: opengl
+  seed: 505
+
+  base_n = fbm(mode=simplex, scale=4, octaves=4, gain=0.55)
+  terraced = quantize(src=base_n, steps=6, dither=0.0, softness=0.45)
+  dithered = quantize(src=base_n, steps=5, dither=0.6, softness=0.0)
+  height = blend(a=terraced, b=dithered, mode=mix, opacity=0.25)
+
+  // 2D procedural patina palette driven by gradient_dynamic (both u and v axis!)
+  pal_driver = gradient(mode=linear, scale=1)
+  pal_raw = color_ramp(src=pal_driver, stops=[0.0:#3b5249, 0.5:#588172, 1.0:#b38452])
+  pal_2d = dir_warp(src=pal_raw, warp_map=base_n, intensity=0.04, angle=30)
+  col_u = gradient_dynamic(src=terraced, gradient=pal_2d, axis=u, v_pos=0.35)
+  col_v = gradient_dynamic(src=terraced, gradient=pal_2d, axis=v, v_pos=0.65)
+  col_mix = blend(a=col_u, b=col_v, mode=mix, opacity=0.35)
+  albedo = quantize(src=col_mix, steps=12, dither=0.5, softness=0.2)
+
+  normal = height_to_normal(src=height, strength=3.4, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.03, directions=8, steps=6, strength=1.1)
+  roughness = levels(src=terraced, in_low=0.0, in_high=1.0, out_low=0.78, out_high=0.36)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#;
+
+    let g = parse_rgm(dsl).expect("parse terraced_patina_50ops");
+    let g_rt = parse_rgm(&g.to_dsl()).expect("roundtrip 50ops DSL");
+    let cpu = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu eval 50ops");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(
+        audit.passed && audit.score == 100,
+        "terraced_patina_50ops audit failed: {}/100 {:?}",
+        audit.score,
+        audit.issues
+    );
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g_rt, Some(128), EvalBackend::Gpu).expect("gpu eval 50ops");
+        let h_mae = cpu
+            .height
+            .data
+            .iter()
+            .zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let alb_mae = cpu
+            .albedo
+            .data
+            .iter()
+            .zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>()
+            / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "quantize CPU/GPU height drift: {h_mae:.5}");
+        assert!(alb_mae < 0.015, "gradient_dynamic+quantize CPU/GPU albedo drift: {alb_mae:.5}");
+    }
+}

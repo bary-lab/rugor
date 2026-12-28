@@ -160,6 +160,7 @@ impl NodeDef {
                     | "normal"
                     | "base"
                     | "detail"
+                    | "gradient"
             ) && let ArgVal::Ident(id) = v
             {
                 refs.push(id.as_str());
@@ -621,6 +622,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "histogram_range"
             | "levels"
             | "curve"
+            | "quantize"
             | "bevel"
             | "blur"
             | "morphology"
@@ -633,6 +635,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "weathering"
             | "blend"
             | "color_ramp"
+            | "gradient_dynamic"
             | "hsl_adjust"
             | "transform"
             | "invert"
@@ -674,6 +677,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("histogram_range", "filter", "src, range, position"),
         ("levels", "filter", "src, in_low, in_high, gamma, out_low, out_high"),
         ("curve", "filter", "src, points([(x:y,...)] cubic Hermite)"),
+        ("quantize", "filter", "src, steps(2..256), dither(0..1 Bayer 4x4), softness(0..1)"),
         ("bevel", "filter", "src, distance, smoothness, profile(linear|round|step)"),
         ("blur", "filter", "src, radius"),
         ("morphology", "filter", "src, mode(dilate|erode|open|close), radius(1..8 px), kernel(disk|box)"),
@@ -686,6 +690,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("weathering", "pbr", "kind(moss|rust|water|dust), height, ao, curv, amount, seed"),
         ("blend", "composite", "a, b, mask, opacity, mode(mix|add|sub|mul|screen|overlay|min|max|height_blend|soft_light), contrast"),
         ("color_ramp", "color", "src, stops([pos:#RRGGBB,...]), hue_shift, sat, val"),
+        ("gradient_dynamic", "color", "src, gradient(Color), axis(u|v), v_pos(0..1) (2D palette lookup)"),
         ("hsl_adjust", "color", "src, hue(-360..360), sat(0..3), light(-1..1), contrast(0..4), exposure(-4..4)"),
         ("transform", "filter", "src, offset_x, offset_y, tile_x, tile_y, rot_90"),
         ("invert", "math", "src"),
@@ -1534,7 +1539,9 @@ mod tests {
         assert!(is_known_op("morphology"));
         assert!(is_known_op("dir_blur"));
         assert!(is_known_op("reaction_diffusion"));
-        assert_eq!(all_op_specs().len(), 48);
+        assert!(is_known_op("gradient_dynamic"));
+        assert!(is_known_op("quantize"));
+        assert_eq!(all_op_specs().len(), 50);
 
         let g1 = parse_rgm(MINIMAL_VALID).unwrap();
         let mut g2 = g1.clone();
