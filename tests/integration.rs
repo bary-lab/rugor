@@ -4021,7 +4021,7 @@ fn test_compact_sort_by_preserves_stable_ordering() {
 #[test]
 fn test_82ops_milestone_catalog_and_cli_ops() {
     let specs = rugor::dsl::all_op_specs();
-    assert_eq!(specs.len(), 82, "v1.4.30 must expose exactly 82 periodic procedural ops");
+    assert!(specs.len() >= 82, "v1.4.30+ must expose >= 82 periodic procedural ops");
     for required in ["non_uniform_blur", "non_uniform_dir_blur", "slope_blur"] {
         assert!(
             specs.iter().any(|&(op, _, _)| op == required),
@@ -4036,7 +4036,7 @@ fn test_82ops_milestone_catalog_and_cli_ops() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     let line_cnt = stdout.lines().filter(|l| !l.trim().is_empty()).count();
-    assert_eq!(line_cnt, 82, "`rugor ops` must print all 82 ops");
+    assert!(line_cnt >= 82, "`rugor ops` must print >= 82 ops");
     assert!(stdout.contains("non_uniform_blur") && stdout.contains("non_uniform_dir_blur"));
 }
 
@@ -4196,4 +4196,177 @@ material "slope_blur_{mode}" {{
             );
         }
     }
+}
+
+#[test]
+fn test_84ops_milestone_catalog_and_cli_ops() {
+    let specs = rugor::dsl::all_op_specs();
+    assert_eq!(specs.len(), 84, "v1.4.31 must expose exactly 84 periodic procedural ops");
+    for required in ["chevron", "unsharp_mask"] {
+        assert!(
+            specs.iter().any(|&(op, _, _)| op == required),
+            "missing required op '{required}' in all_op_specs()"
+        );
+    }
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let out = std::process::Command::new(bin).arg("ops").output().expect("run rugor ops");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.lines().filter(|l| !l.trim().is_empty()).count(), 84);
+    assert!(stdout.contains("chevron") && stdout.contains("unsharp_mask"));
+}
+
+#[test]
+fn test_84ops_chevron_and_unsharp_mask_cpu_gpu_parity() {
+    let dsl = r#"
+material "french_chevron_oak_84ops" {
+  res: 128
+  seed: 314
+
+  ch_h = chevron(cols=4, rows=6, slope=1.0, grout=0.04, bevel=0.12, out=height, seed=42)
+  ch_id = chevron(cols=4, rows=6, slope=1.0, grout=0.04, bevel=0.12, out=id, seed=42)
+  ch_side = chevron(cols=4, rows=6, slope=1.0, grout=0.04, bevel=0.12, out=side, seed=42)
+  grain = fbm(mode=simplex, scale=10, octaves=3, gain=0.5, seed=7)
+  h_mix = blend(a=ch_h, b=grain, mode=mul, opacity=0.18)
+  height = unsharp_mask(src=h_mix, radius=3.0, amount=1.2, threshold=0.02)
+  col_l = color_ramp(src=ch_id, stops=[0:#6b4e35, 0.5:#8b6646, 1:#a87f5a])
+  col_r = color_ramp(src=ch_id, stops=[0:#5e442f, 0.5:#7d5b3e, 1:#9a7351])
+  col_mix = blend(a=col_l, b=col_r, mask=ch_side, mode=mix)
+  albedo = unsharp_mask(src=col_mix, radius=2.5, amount=1.0, threshold=0.015)
+  normal = height_to_normal(src=height, strength=2.6, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.02, directions=8, steps=5, strength=1.0)
+  roughness = levels(src=height, in_low=0.05, in_high=0.95, out_low=0.68, out_high=0.35)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#;
+    let g = parse_rgm(dsl).expect("parse 84ops graph");
+    let g_rt = parse_rgm(&g.to_dsl()).expect("roundtrip 84ops graph");
+    let cpu = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu eval 84ops");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(
+        audit.passed && audit.score == 100,
+        "84ops chevron+unsharp_mask audit failed: {}/100 {:?}",
+        audit.score,
+        audit.issues
+    );
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g_rt, Some(128), EvalBackend::Gpu).expect("gpu eval 84ops");
+        let h_mae = cpu
+            .height
+            .data
+            .iter()
+            .zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let alb_mae = cpu
+            .albedo
+            .data
+            .iter()
+            .zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>()
+            / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "84ops chevron+unsharp_mask CPU/GPU height MAE: {h_mae:.5}");
+        assert!(alb_mae < 0.015, "84ops chevron+unsharp_mask CPU/GPU albedo MAE: {alb_mae:.5}");
+    } else {
+        let cpu2 = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu determin 84ops");
+        assert_eq!(cpu.height.data, cpu2.height.data);
+        assert_eq!(cpu.albedo.data, cpu2.albedo.data);
+    }
+}
+
+#[test]
+fn test_all_30_presets_catalog_integrity_and_cli_list() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let out = std::process::Command::new(bin)
+        .arg("presets")
+        .output()
+        .expect("run rugor presets");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 30, "`rugor presets` must list all 30 built-in presets");
+
+    for p in rugor::presets::PRESETS {
+        assert!(stdout.contains(p.id), "CLI presets missing '{}'", p.id);
+        let g = parse_rgm(p.dsl).unwrap();
+        let (opt, rep) = rugor::dsl::optimize_graph_dne(&g).unwrap();
+        assert_eq!(rep.removed_nodes.len(), 0, "preset '{}' had dead nodes", p.id);
+        assert_eq!(opt.nodes.len(), g.nodes.len());
+    }
+}
+
+#[test]
+fn test_multi_preset_mix_atlas_sweep_boundary_workflows() {
+    // 1. Mix 2 distinct presets with noise mask & verify 100/100 audit
+    let ga = parse_rgm(find_preset("geodesic_tri_armor").unwrap().dsl).unwrap();
+    let gb = parse_rgm(find_preset("zen_raked_sand_garden").unwrap().dsl).unwrap();
+    let ma = evaluate(&ga, Some(64), EvalBackend::Cpu).unwrap();
+    let mb = evaluate(&gb, Some(64), EvalBackend::Cpu).unwrap();
+    let mixed = rugor::mix::mix_pbr_materials(
+        &ma,
+        &mb,
+        &rugor::mix::MixOptions {
+            mask_mode: rugor::mix::MixMaskMode::Noise,
+            amount: 0.45,
+            contrast: 3.5,
+            seed: 99,
+        },
+    )
+    .unwrap();
+    let m_audit = audit_pbr_maps(&mixed);
+    assert!(m_audit.passed && m_audit.score >= 95, "mixed audit failed: {:?}", m_audit.issues);
+
+    // 2. Pack a 3-item horizontal 3x1 trim-sheet strip (192x64)
+    let gc = parse_rgm(find_preset("lunar_basalt_regolith").unwrap().dsl).unwrap();
+    let mc = evaluate(&gc, Some(64), EvalBackend::Cpu).unwrap();
+    let strip = rugor::mix::pack_material_atlas(
+        &[
+            ("armor".to_string(), ma),
+            ("sand".to_string(), mb),
+            ("lunar".to_string(), mc),
+        ],
+        Some(3),
+    )
+    .unwrap();
+    assert_eq!((strip.cols, strip.rows, strip.maps.width, strip.maps.height_px), (3, 1, 192, 64));
+    assert_eq!(strip.tiles.len(), 3);
+
+    // 3. Sweep chevron slope across 2 values and verify strip PNG dimensions
+    let ch_dsl = r#"
+material "chevron_sweep" {
+  res: 64
+  seed: 1
+  ch = chevron(cols=3, rows=4, slope=1.0, grout=0.05, bevel=0.12, out=height, seed=1)
+  albedo = color_ramp(src=ch, stops=[0:#443322, 1:#aa8866])
+  normal = height_to_normal(src=ch, strength=2.0)
+  ao = height_to_ao(src=ch, radius=0.02, directions=6, steps=4, strength=1.0)
+  roughness = constant(0.55)
+  metallic = constant(0.0)
+  output { albedo: albedo normal: normal roughness: roughness metallic: metallic height: ch ao: ao }
+}
+"#;
+    let cg = parse_rgm(ch_dsl).unwrap();
+    let sw = rugor::export::run_param_sweep(
+        &cg,
+        "ch.slope",
+        &["0.5".to_string(), "1.8".to_string()],
+        64,
+        EvalBackend::Cpu,
+    )
+    .unwrap();
+    assert_eq!(sw.entries.len(), 2);
+    assert_eq!(sw.strip_width, 64 * 2 + 2);
+    assert_eq!(sw.strip_height, 64);
 }

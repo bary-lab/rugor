@@ -2232,6 +2232,63 @@ pub fn eval_tri_tile(
     (prof * rand_h).clamp(0.0, 1.0)
 }
 
+/// Seamless French mitered chevron parquet/tile layout (`chevron`):
+/// Uses exact integer period `cols` (V-pairs) along U and `rows` along V so all 4 torus seams
+/// wrap identically. Supports `out_mode`: `0 = height`, `1 = id`, `2 = side` (0.0 left / 1.0 right).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_chevron(
+    u: f32,
+    v: f32,
+    cols: u32,
+    rows: u32,
+    slope: f32,
+    grout: f32,
+    bevel: f32,
+    out_mode: u32,
+    seed: u32,
+) -> f32 {
+    let c = cols.clamp(1, 32) as i32;
+    let r = rows.clamp(1, 64) as i32;
+    let sl = slope.clamp(0.1, 4.0);
+    let uu = u.rem_euclid(1.0);
+    let vv = v.rem_euclid(1.0);
+
+    let gx = uu * (2 * c) as f32;
+    let col_raw = gx.floor() as i32;
+    let col = col_raw.rem_euclid(2 * c);
+    let fx = gx - col_raw as f32;
+    let side = (col & 1) as u32;
+
+    if out_mode == 2 {
+        return if side == 0 { 0.0 } else { 1.0 };
+    }
+
+    let tri_shift = if side == 0 {
+        fx * sl
+    } else {
+        (1.0 - fx) * sl
+    };
+    let gy = vv * r as f32 + tri_shift;
+    let row_raw = gy.floor() as i32;
+    let row = row_raw.rem_euclid(r);
+    let fy = gy - row_raw as f32;
+
+    let h0 = hash2(col, row, seed.wrapping_add(0x27d4_eb2d));
+    if out_mode == 1 {
+        return hash_f32(h0);
+    }
+
+    let dx = fx.min(1.0 - fx) * 2.0;
+    let dy = (fy.min(1.0 - fy) * 2.0) / (1.0 + sl * sl).sqrt().max(1.0);
+    let d_edge = dx.min(dy).clamp(0.0, 1.0);
+    let g = grout.clamp(0.0, 0.35);
+    let b = bevel.clamp(0.01, 0.45);
+    let prof = smoothstep(g, g + b, d_edge);
+    let rand_h = 0.88 + 0.12 * hash_f32(hash_u32(h0.wrapping_add(0x9e37_79b9)));
+    (prof * rand_h).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2958,5 +3015,34 @@ mod tests {
         let edge = eval_tri_tile(0.5 / 4.0, 0.0, 4, 0.06, 0.14, 2, 42);
         assert!(incenter > 0.99, "tri_tile incenter dist expected ~1.0, got {incenter}");
         assert!(edge < 0.01, "tri_tile edge dist expected ~0.0, got {edge}");
+    }
+
+    #[test]
+    fn test_chevron_three_outputs_periodic_and_exact_50_50_side() {
+        for out_mode in 0..=2u32 {
+            for i in 0..32 {
+                let t = (i as f32 + 0.5) / 32.0;
+                let u0 = eval_chevron(0.0, t, 4, 6, 1.0, 0.04, 0.12, out_mode, 42);
+                let u1 = eval_chevron(1.0, t, 4, 6, 1.0, 0.04, 0.12, out_mode, 42);
+                let v0 = eval_chevron(t, 0.0, 4, 6, 1.0, 0.04, 0.12, out_mode, 42);
+                let v1 = eval_chevron(t, 1.0, 4, 6, 1.0, 0.04, 0.12, out_mode, 42);
+                assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+                assert!((u0 - u1).abs() < 1e-5, "chevron(out={out_mode}) u seam: {u0} vs {u1}");
+                assert!((v0 - v1).abs() < 1e-5, "chevron(out={out_mode}) v seam: {v0} vs {v1}");
+            }
+        }
+        // Verify exact 50%/50% left/right side split on 64x64 grid
+        let mut right_cnt = 0usize;
+        let total = 64 * 64;
+        for y in 0..64 {
+            for x in 0..64 {
+                let u = (x as f32 + 0.5) / 64.0;
+                let v = (y as f32 + 0.5) / 64.0;
+                if eval_chevron(u, v, 4, 6, 1.0, 0.04, 0.12, 2, 42) > 0.5 {
+                    right_cnt += 1;
+                }
+            }
+        }
+        assert_eq!(right_cnt * 2, total, "chevron side mask must be exact 50%/50%: {right_cnt}/{total}");
     }
 }

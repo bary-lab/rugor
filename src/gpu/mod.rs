@@ -3198,6 +3198,38 @@ mod inner {
                 params.p0[1] = node.get_f32("bevel", 0.12);
                 Ok(push_s("op_herringbone", params, None, None, None, None, pool, dispatches))
             }
+            "chevron" => {
+                params.u_extra[0] = node.get_u32("cols", 4);
+                params.u_extra[1] = node.get_u32("rows", 6);
+                params.u_extra[2] =
+                    match node.get_str("out", "height").to_ascii_lowercase().as_str() {
+                        "id" => 1,
+                        "side" | "wing" | "dir" => 2,
+                        _ => 0,
+                    };
+                params.p0[0] = node.get_f32("slope", 1.0);
+                params.p0[1] = node.get_f32("grout", 0.04);
+                params.p0[2] = node.get_f32("bevel", 0.12);
+                Ok(push_s("op_chevron", params, None, None, None, None, pool, dispatches))
+            }
+            "unsharp_mask" => {
+                let src_id = node.get_ref("src").ok_or("unsharp_mask requires src")?;
+                let src = *slots.get(src_id).ok_or("unsharp_mask missing src")?;
+                params.p0[0] = node.get_f32("radius", 3.0);
+                params.p0[1] = node.get_f32("amount", 1.2);
+                params.p0[2] = node.get_f32("threshold", 0.02);
+                let out = match src.kind {
+                    SlotKind::Scalar => {
+                        params.dims[3] = 0;
+                        push_s("op_unsharp_mask", params, Some(src.pool_idx), None, None, None, pool, dispatches)
+                    }
+                    SlotKind::Color => {
+                        params.dims[3] = 1;
+                        push_c("op_unsharp_mask", params, None, None, None, Some(src.pool_idx), None, pool, dispatches)
+                    }
+                };
+                Ok(out)
+            }
             "dust_accumulate" => {
                 let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
                 params.p0[0] = node.get_f32("azimuth", 90.0);

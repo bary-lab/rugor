@@ -3714,3 +3714,119 @@ fn op_non_uniform_dir_blur(@builtin(global_invocation_id) gid: vec3<u32>) {
         out_s[idx] = clamp(acc / max(wsum, 1e-6), 0.0, 1.0);
     }
 }
+
+// ---------- Seamless French Chevron Parquet / Tile Generator (chevron) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_chevron(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let uu = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let vv = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let c = i32(clamp(P.u_extra.x, 1u, 32u));
+    let r = i32(clamp(P.u_extra.y, 1u, 64u));
+    let out_mode = P.u_extra.z;
+    let sl = clamp(P.p0.x, 0.1, 4.0);
+    let g = clamp(P.p0.y, 0.0, 0.35);
+    let b = clamp(P.p0.z, 0.01, 0.45);
+    let seed = P.dims.z;
+
+    let gx = uu * f32(2 * c);
+    let col_raw = i32(floor(gx));
+    let col = ((col_raw % (2 * c)) + (2 * c)) % (2 * c);
+    let fx = gx - f32(col_raw);
+    let side = u32(col & 1);
+    if (out_mode == 2u) {
+        out_s[idx] = select(0.0, 1.0, side != 0u);
+        return;
+    }
+
+    let tri_shift = select((1.0 - fx) * sl, fx * sl, side == 0u);
+    let gy = vv * f32(r) + tri_shift;
+    let row_raw = i32(floor(gy));
+    let row = ((row_raw % r) + r) % r;
+    let fy = gy - f32(row_raw);
+
+    let h0 = hash2(col, row, seed + 0x27d4eb2du);
+    if (out_mode == 1u) {
+        out_s[idx] = hash_f32(h0);
+        return;
+    }
+
+    let dx = min(fx, 1.0 - fx) * 2.0;
+    let dy = (min(fy, 1.0 - fy) * 2.0) / max(sqrt(1.0 + sl * sl), 1.0);
+    let d_edge = clamp(min(dx, dy), 0.0, 1.0);
+    let prof = smoothstep(g, g + b, d_edge);
+    let rand_h = 0.88 + 0.12 * hash_f32(hash_u32(h0 + 0x9e3779b9u));
+    out_s[idx] = clamp(prof * rand_h, 0.0, 1.0);
+}
+
+// ---------- Threshold-Gated Unsharp Mask (unsharp_mask) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_unsharp_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let r_px = clamp(P.p0.x, 0.0, 16.0);
+    let amt = clamp(P.p0.y, 0.0, 6.0);
+    let thr = clamp(P.p0.z, 0.0, 0.5);
+    let inv_w = 1.0 / f32(P.dims.x);
+    let inv_h = 1.0 / f32(P.dims.y);
+    let u = f32(gid.x) * inv_w;
+    let v = f32(gid.y) * inv_h;
+    let rx = r_px * inv_w;
+    let ry = r_px * inv_h;
+    let w0 = exp(-0.5 * (0.5 / 0.55) * (0.5 / 0.55));
+    let w1 = exp(-0.5 * (1.0 / 0.55) * (1.0 / 0.55));
+    let inv_wsum = 1.0 / (1.0 + 8.0 * (w0 + w1));
+
+    if (P.dims.w == 1u) {
+        let p0 = unpack_rgba(in_c0[idx]).xyz;
+        if (r_px <= 1e-4 || amt <= 1e-5) {
+            out_c[idx] = pack_rgba(vec4<f32>(clamp(p0, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+            return;
+        }
+        var acc = p0;
+        for (var r_idx = 0u; r_idx < 2u; r_idx = r_idx + 1u) {
+            let rr = select(1.0, 0.5, r_idx == 0u);
+            let wt = select(w1, w0, r_idx == 0u);
+            let base_a = f32(r_idx) * (PI / 8.0);
+            for (var k = 0u; k < 8u; k = k + 1u) {
+                let ang = base_a + f32(k) * (TAU / 8.0);
+                acc += c0_bilerp(u + cos(ang) * rr * rx, v + sin(ang) * rr * ry).xyz * wt;
+            }
+        }
+        let d = p0 - acc * inv_wsum;
+        let mag = max(abs(d.x), max(abs(d.y), abs(d.z)));
+        var res = p0;
+        if (mag > thr) {
+            let g = amt * ((mag - thr) / mag);
+            res = p0 + d * g;
+        }
+        out_c[idx] = pack_rgba(vec4<f32>(clamp(res, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+    } else {
+        let c = in_s0[idx];
+        if (r_px <= 1e-4 || amt <= 1e-5) {
+            out_s[idx] = clamp(c, 0.0, 1.0);
+            return;
+        }
+        var acc = c;
+        for (var r_idx = 0u; r_idx < 2u; r_idx = r_idx + 1u) {
+            let rr = select(1.0, 0.5, r_idx == 0u);
+            let wt = select(w1, w0, r_idx == 0u);
+            let base_a = f32(r_idx) * (PI / 8.0);
+            for (var k = 0u; k < 8u; k = k + 1u) {
+                let ang = base_a + f32(k) * (TAU / 8.0);
+                acc += s0_bilerp(u + cos(ang) * rr * rx, v + sin(ang) * rr * ry) * wt;
+            }
+        }
+        let diff = c - acc * inv_wsum;
+        let mag = abs(diff);
+        var res = c;
+        if (mag > thr) {
+            let excess = (mag - thr) / mag;
+            res = c + diff * amt * excess;
+        }
+        out_s[idx] = clamp(res, 0.0, 1.0);
+    }
+}

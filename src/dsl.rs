@@ -593,6 +593,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "tile_gen"
             | "scales"
             | "herringbone"
+            | "chevron"
             | "knurling"
             | "caustics"
             | "crystal_facets"
@@ -639,6 +640,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "distance"
             | "halftone"
             | "blur"
+            | "unsharp_mask"
             | "kuwahara"
             | "morphology"
             | "emboss"
@@ -680,6 +682,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("tile_gen", "generator", "pattern(brick|herringbone|hex|scales|grid), tiles_x, tiles_y, mortar, bevel, offset, rand_height, rand_rot, rand_scale, damage, out(height|id|mask), seed"),
         ("scales", "generator", "cols(2..64), rows(2..64), overlap(0..0.8), bevel(0.02..0.8), jitter(0..0.45), out(height|id), seed (overlapping periodic shingles/scales)"),
         ("herringbone", "generator", "scale(1..16), ratio(2..6), grout(0..0.35), bevel(0.01..0.45), out(height|id|orient), seed (periodic herringbone planks/bricks)"),
+        ("chevron", "generator", "cols(1..32), rows(1..64), slope(0.1..4), grout(0..0.35), bevel(0.01..0.45), out(height|id|side), seed (French mitered chevron parquet/tiles)"),
         ("hex_tile", "generator", "scale(2..64), grout(0..0.35), bevel(0.01..0.5), out(height|id|dist), seed (exact periodic hexagonal honeycomb tiles)"),
         ("tri_tile", "generator", "scale(2..64), grout(0..0.35), bevel(0.01..0.5), out(height|id|dist), seed (exact periodic equilateral triangular mosaic)"),
         ("knurling", "generator", "cells_x(2..128), cells_y(2..128), mode(diamond|straight), flat_top(0..0.85), bevel(0.02..0.95) (CNC machined knurling)"),
@@ -726,6 +729,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("distance", "filter", "src, threshold(0..1), max_dist(0.002..1), mode(outside|inside|signed) (exact periodic 2D EDT / JFA)"),
         ("halftone", "filter", "src(optional), cells(2..128), shape(circle|diamond|line), angle(deg), softness(0.005..0.35), density(0..1)"),
         ("blur", "filter", "src, radius"),
+        ("unsharp_mask", "filter", "src(Scalar|Color), radius(0..16 px), amount(0..6), threshold(0..0.5) (threshold-gated detail sharpening)"),
         ("kuwahara", "filter", "src, radius(1..8 px) (periodic 4-quadrant edge-preserving stylization)"),
         ("morphology", "filter", "src, mode(dilate|erode|open|close), radius(1..8 px), kernel(disk|box)"),
         ("emboss", "filter", "src, angle(deg), strength(0..16), bias(0..1) (directional bas-relief / embossing filter)"),
@@ -2112,11 +2116,34 @@ mod tests {
     #[test]
     fn test_dsl_70_ops_milestone_registry() {
         let specs = all_op_specs();
-        assert_eq!(specs.len(), 82);
+        assert_eq!(specs.len(), 84);
         let mut names = std::collections::HashSet::new();
         for &(op, _, _) in specs {
             assert!(is_known_op(op), "op '{op}' missing from is_known_op");
             assert!(names.insert(op), "duplicate op '{op}' in all_op_specs");
+        }
+    }
+
+    #[test]
+    fn test_all_30_presets_parse_valid_dag_zero_dead_nodes_and_unique_ids() {
+        let mut ids = std::collections::HashSet::new();
+        assert_eq!(crate::presets::PRESETS.len(), 30);
+        for p in crate::presets::PRESETS {
+            assert!(ids.insert(p.id), "duplicate preset id '{}'", p.id);
+            let g = parse_rgm(p.dsl).unwrap_or_else(|e| panic!("preset '{}' parse failed: {e}", p.id));
+            let stats = g.inspect_stats(None).unwrap_or_else(|e| panic!("preset '{}' inspect failed: {e}", p.id));
+            assert_eq!(
+                stats.dead_nodes, 0,
+                "preset '{}' should have 0 dead nodes, got {}",
+                p.id, stats.dead_nodes
+            );
+            assert!(
+                stats.estimated_tokens < 700,
+                "preset '{}' exceeds 700 token budget: {}",
+                p.id, stats.estimated_tokens
+            );
+            let rt = parse_rgm(&g.to_dsl()).unwrap_or_else(|e| panic!("preset '{}' roundtrip failed: {e}", p.id));
+            assert_eq!(rt.nodes.len(), g.nodes.len());
         }
     }
 }

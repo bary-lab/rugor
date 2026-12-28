@@ -792,4 +792,64 @@ mod tests {
         let mj = atlas.manifest_json(&["atlas_albedo.png".to_string()]);
         assert_eq!(mj.get("tiles").unwrap().as_array().unwrap().len(), 4);
     }
+
+    #[test]
+    fn test_mix_pbr_all_four_mask_modes_and_mismatch_error() {
+        let ga = parse_rgm(find_preset("weathered_brick").unwrap().dsl).unwrap();
+        let gb = parse_rgm(find_preset("brushed_titanium").unwrap().dsl).unwrap();
+        let ma = evaluate(&ga, Some(64), EvalBackend::Cpu).unwrap();
+        let mb = evaluate(&gb, Some(64), EvalBackend::Cpu).unwrap();
+        let mc = evaluate(&gb, Some(32), EvalBackend::Cpu).unwrap();
+        assert!(
+            mix_pbr_materials(&ma, &mc, &MixOptions::default()).is_err(),
+            "mismatched resolutions must return clean Err"
+        );
+        let mut means = Vec::new();
+        for mode in [
+            MixMaskMode::Height,
+            MixMaskMode::Noise,
+            MixMaskMode::Gradient,
+            MixMaskMode::Constant,
+        ] {
+            let m = mix_pbr_materials(
+                &ma,
+                &mb,
+                &MixOptions { mask_mode: mode, amount: 0.45, contrast: 4.5, seed: 13 },
+            )
+            .unwrap();
+            let mean_r: f32 = m.roughness.data.iter().sum::<f32>() / m.roughness.data.len() as f32;
+            assert!(mean_r.is_finite() && (0.04..=1.0).contains(&mean_r));
+            means.push(mean_r);
+        }
+        assert!((means[0] - means[3]).abs() > 1e-4, "height mask must differ from constant mask");
+    }
+
+    #[test]
+    fn test_pack_material_atlas_edge_cases_1_3_6_tiles_and_errors() {
+        assert!(pack_material_atlas(&[], None).is_err(), "empty items must fail cleanly");
+        let g = parse_rgm(find_preset("brushed_titanium").unwrap().dsl).unwrap();
+        let m = evaluate(&g, Some(32), EvalBackend::Cpu).unwrap();
+
+        // 1 tile -> 1x1 full [0,0,1,1] UV
+        let a1 = pack_material_atlas(&[("only".to_string(), m.clone())], None).unwrap();
+        assert_eq!((a1.cols, a1.rows, a1.maps.width, a1.maps.height_px), (1, 1, 32, 32));
+        assert_eq!(a1.tiles[0].uv_rect, [0.0, 0.0, 1.0, 1.0]);
+
+        // 3 tiles -> auto 2x2 grid with valid UV rects inside [0, 1]
+        let items3: Vec<_> = (0..3).map(|i| (format!("t{i}"), m.clone())).collect();
+        let a3 = pack_material_atlas(&items3, None).unwrap();
+        assert_eq!((a3.cols, a3.rows, a3.maps.width, a3.maps.height_px), (2, 2, 64, 64));
+        assert_eq!(a3.tiles.len(), 3);
+
+        // 6 tiles with explicit cols=3 -> 3x2 grid (96x64)
+        let items6: Vec<_> = (0..6).map(|i| (format!("t{i}"), m.clone())).collect();
+        let a6 = pack_material_atlas(&items6, Some(3)).unwrap();
+        assert_eq!((a6.cols, a6.rows, a6.maps.width, a6.maps.height_px), (3, 2, 96, 64));
+        assert!((a6.tiles[5].uv_rect[2] - 1.0).abs() < 1e-5);
+        assert!((a6.tiles[5].uv_rect[3] - 1.0).abs() < 1e-5);
+
+        // > 16 tiles -> clean error
+        let items17: Vec<_> = (0..17).map(|i| (format!("t{i}"), m.clone())).collect();
+        assert!(pack_material_atlas(&items17, None).is_err());
+    }
 }

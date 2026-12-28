@@ -3684,6 +3684,104 @@ pub fn non_uniform_dir_blur(
     }
 }
 
+/// Threshold-gated unsharp mask (`unsharp_mask`):
+/// Extracts high-frequency detail via 2-ring isotropic toroidal Gaussian low-pass subtraction and
+/// boosts contrast only where `|detail| > threshold`, preserving flat/micro-noisy areas untouched.
+pub fn unsharp_mask(src: &NodeBuf, radius: f32, amount: f32, threshold: f32) -> NodeBuf {
+    let r_px = radius.clamp(0.0, 16.0);
+    let amt = amount.clamp(0.0, 6.0);
+    let thr = threshold.clamp(0.0, 0.5);
+    if r_px <= 1e-4 || amt <= 1e-5 {
+        return src.clone();
+    }
+
+    const RINGS: [f32; 2] = [0.5, 1.0];
+    let ring_w: [f32; 2] = [
+        (-0.5 * (0.5_f32 / 0.55).powi(2)).exp(),
+        (-0.5 * (1.0_f32 / 0.55).powi(2)).exp(),
+    ];
+    let mut offsets = [(0.0_f32, 0.0_f32, 0.0_f32); 16];
+    for r_idx in 0..2 {
+        let rr = RINGS[r_idx];
+        let wt = ring_w[r_idx];
+        let base_a = r_idx as f32 * (std::f32::consts::PI / 8.0);
+        for k in 0..8 {
+            let ang = base_a + k as f32 * (std::f32::consts::TAU / 8.0);
+            offsets[r_idx * 8 + k] = (ang.cos() * rr, ang.sin() * rr, wt);
+        }
+    }
+    let wsum = 1.0 + 8.0 * (ring_w[0] + ring_w[1]);
+    let inv_wsum = 1.0 / wsum;
+
+    match src {
+        NodeBuf::Scalar(s) => {
+            let w = s.width;
+            let h = s.height;
+            let inv_w = 1.0 / w.max(1) as f32;
+            let inv_h = 1.0 / h.max(1) as f32;
+            let rx = r_px * inv_w;
+            let ry = r_px * inv_h;
+            NodeBuf::Scalar(parallel_rows_scalar(w, h, |x, y| {
+                let c = s.get_wrap(x as i32, y as i32);
+                let u = x as f32 * inv_w;
+                let v = y as f32 * inv_h;
+                let mut acc = c;
+                for &(dx, dy, wt) in &offsets {
+                    acc += s.sample_bilinear(u + dx * rx, v + dy * ry) * wt;
+                }
+                let diff = c - acc * inv_wsum;
+                let mag = diff.abs();
+                if mag <= thr {
+                    c.clamp(0.0, 1.0)
+                } else {
+                    let excess = (mag - thr) / mag;
+                    (c + diff * amt * excess).clamp(0.0, 1.0)
+                }
+            }))
+        }
+        NodeBuf::Color(c) => {
+            let w = c.width;
+            let h = c.height;
+            let inv_w = 1.0 / w.max(1) as f32;
+            let inv_h = 1.0 / h.max(1) as f32;
+            let rx = r_px * inv_w;
+            let ry = r_px * inv_h;
+            NodeBuf::Color(parallel_rows_color(w, h, |x, y| {
+                let p0 = c.get_wrap(x as i32, y as i32);
+                let u = x as f32 * inv_w;
+                let v = y as f32 * inv_h;
+                let mut acc = [p0[0], p0[1], p0[2]];
+                for &(dx, dy, wt) in &offsets {
+                    let p = c.sample_bilinear(u + dx * rx, v + dy * ry);
+                    acc[0] += p[0] * wt;
+                    acc[1] += p[1] * wt;
+                    acc[2] += p[2] * wt;
+                }
+                let d0 = p0[0] - acc[0] * inv_wsum;
+                let d1 = p0[1] - acc[1] * inv_wsum;
+                let d2 = p0[2] - acc[2] * inv_wsum;
+                let mag = d0.abs().max(d1.abs()).max(d2.abs());
+                if mag <= thr {
+                    [
+                        p0[0].clamp(0.0, 1.0),
+                        p0[1].clamp(0.0, 1.0),
+                        p0[2].clamp(0.0, 1.0),
+                        1.0,
+                    ]
+                } else {
+                    let g = amt * ((mag - thr) / mag);
+                    [
+                        (p0[0] + d0 * g).clamp(0.0, 1.0),
+                        (p0[1] + d1 * g).clamp(0.0, 1.0),
+                        (p0[2] + d2 * g).clamp(0.0, 1.0),
+                        1.0,
+                    ]
+                }
+            }))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4915,5 +5013,65 @@ mod tests {
         let h_err: f32 = bh.data.iter().zip(h_edge.data.iter()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
         assert!(v_mid >= 4, "horizontal dir blur must spread vertical edge: v_mid={v_mid}");
         assert!(h_err < 1e-4, "horizontal dir blur must preserve horizontal edge: h_err={h_err}");
+    }
+
+    #[test]
+    fn test_unsharp_mask_flat_identity_threshold_gating_and_contrast_monotonicity() {
+        let (w, h) = (48u32, 48u32);
+        // 1. Flat surface -> exact identity
+        let flat = ScalarBuf::new(w, h, 0.42);
+        let uf = match unsharp_mask(&NodeBuf::Scalar(flat.clone()), 3.0, 2.0, 0.01) {
+            NodeBuf::Scalar(s) => s,
+            _ => unreachable!(),
+        };
+        assert!(uf.data.iter().all(|&v| (v - 0.42).abs() < 1e-5));
+
+        // 2. Micro-noise below threshold -> untouched (threshold gating prevents noise amplification!)
+        let mut micro = ScalarBuf::new(w, h, 0.5);
+        for y in 0..h {
+            for x in 0..w {
+                micro.data[(y * w + x) as usize] = if (x + y) % 2 == 0 { 0.504 } else { 0.496 };
+            }
+        }
+        let gated = match unsharp_mask(&NodeBuf::Scalar(micro.clone()), 2.0, 3.0, 0.02) {
+            NodeBuf::Scalar(s) => s,
+            _ => unreachable!(),
+        };
+        let max_micro_err = gated
+            .data
+            .iter()
+            .zip(micro.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_micro_err < 1e-5, "threshold must suppress micro-noise amplification: {max_micro_err}");
+
+        // 3. Step edge (0.3 -> 0.7): edge contrast strictly increases with amount on Scalar & Color!
+        let mut step = ScalarBuf::new(w, h, 0.3);
+        let mut step_c = ColorBuf::new(w, h, [0.3, 0.35, 0.4, 1.0]);
+        for y in 0..h {
+            for x in (w / 2)..w {
+                step.data[(y * w + x) as usize] = 0.7;
+                step_c.data[(y * w + x) as usize] = [0.7, 0.65, 0.6, 1.0];
+            }
+        }
+        let edge_jump = |amt: f32| -> f32 {
+            let s = match unsharp_mask(&NodeBuf::Scalar(step.clone()), 3.0, amt, 0.01) {
+                NodeBuf::Scalar(v) => v,
+                _ => unreachable!(),
+            };
+            s.get_wrap((w / 2) as i32, (h / 2) as i32) - s.get_wrap((w / 2 - 1) as i32, (h / 2) as i32)
+        };
+        let j0 = edge_jump(0.0);
+        let j1 = edge_jump(1.0);
+        let j2 = edge_jump(2.5);
+        assert!(j1 > j0 + 0.05 && j2 > j1 + 0.05, "edge contrast must increase with amount: {j0} < {j1} < {j2}");
+
+        let uc = match unsharp_mask(&NodeBuf::Color(step_c), 3.0, 1.5, 0.01) {
+            NodeBuf::Color(c) => c,
+            _ => unreachable!(),
+        };
+        let cj = uc.get_wrap((w / 2) as i32, (h / 2) as i32)[0]
+            - uc.get_wrap((w / 2 - 1) as i32, (h / 2) as i32)[0];
+        assert!(cj > 0.50, "color unsharp_mask must boost RGB edge jump (>0.40): {cj}");
     }
 }

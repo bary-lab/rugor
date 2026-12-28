@@ -530,6 +530,21 @@ fn eval_node(
                 eval_herringbone_op(u, v, scale, ratio, grout, bevel, out_mode, seed)
             })))
         }
+        "chevron" => {
+            let cols = node.get_u32("cols", 4);
+            let rows = node.get_u32("rows", 6);
+            let slope = node.get_f32("slope", 1.0);
+            let grout = node.get_f32("grout", 0.04);
+            let bevel = node.get_f32("bevel", 0.12);
+            let out_mode: u32 = match node.get_str("out", "height").to_ascii_lowercase().as_str() {
+                "id" => 1,
+                "side" | "wing" | "dir" => 2,
+                _ => 0,
+            };
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                patterns::eval_chevron(u, v, cols, rows, slope, grout, bevel, out_mode, seed)
+            })))
+        }
         "ripple" => {
             let sources = node.get_u32("sources", 4);
             let freq = node.get_f32("freq", 8.0);
@@ -869,6 +884,13 @@ fn eval_node(
             let src = req_scalar(node, "src", bufs)?;
             let radius = node.get_f32("radius", 0.006);
             Ok(NodeBuf::Scalar(filters::gaussian_blur(&src, radius)))
+        }
+        "unsharp_mask" => {
+            let src = req_node(node, "src", bufs)?;
+            let radius = node.get_f32("radius", 3.0);
+            let amount = node.get_f32("amount", 1.2);
+            let threshold = node.get_f32("threshold", 0.02);
+            Ok(filters::unsharp_mask(src, radius, amount, threshold))
         }
         "kuwahara" => {
             let src = req_node(node, "src", bufs)?;
