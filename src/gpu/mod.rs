@@ -1732,8 +1732,10 @@ mod inner {
                 Ok(out)
             }
             "slope_blur" => {
-                let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
-                let (s1, t1) = get_scalar_input(node, "slope", slots, pool, dispatches, w, h)?;
+                let src_id = node.get_ref("src").ok_or("slope_blur requires src")?;
+                let src = *slots.get(src_id).ok_or("slope_blur missing src")?;
+                let slope_port = if node.get_ref("slope").is_some() { "slope" } else { "guide" };
+                let (s1, t1) = get_scalar_input(node, slope_port, slots, pool, dispatches, w, h)?;
                 params.p0[0] = node.get_f32("intensity", 0.02);
                 params.u_extra[0] = node.get_u32("samples", 10);
                 params.dims[3] = match node.get_str("mode", "min").to_ascii_lowercase().as_str() {
@@ -1741,8 +1743,54 @@ mod inner {
                     "blur" | "avg" => 2,
                     _ => 0,
                 };
-                let out = push_s("op_slope_blur", params, Some(s0), Some(s1), None, None, pool, dispatches);
-                if let Some(t) = t0 { pool.free_s(t); }
+                let out = match src.kind {
+                    SlotKind::Scalar => {
+                        push_s("op_slope_blur", params, Some(src.pool_idx), Some(s1), None, None, pool, dispatches)
+                    }
+                    SlotKind::Color => {
+                        push_c("op_slope_blur_color", params, None, Some(s1), None, Some(src.pool_idx), None, pool, dispatches)
+                    }
+                };
+                if let Some(t) = t1 { pool.free_s(t); }
+                Ok(out)
+            }
+            "non_uniform_blur" => {
+                let src_id = node.get_ref("src").ok_or("non_uniform_blur requires src")?;
+                let src = *slots.get(src_id).ok_or("non_uniform_blur missing src")?;
+                let map_port = if node.get_ref("blur_map").is_some() { "blur_map" } else { "mask" };
+                let (s1, t1) = get_scalar_input(node, map_port, slots, pool, dispatches, w, h)?;
+                params.p0[0] = node.get_f32("radius", 6.0);
+                let out = match src.kind {
+                    SlotKind::Scalar => {
+                        params.dims[3] = 0;
+                        push_s("op_non_uniform_blur", params, Some(src.pool_idx), Some(s1), None, None, pool, dispatches)
+                    }
+                    SlotKind::Color => {
+                        params.dims[3] = 1;
+                        push_c("op_non_uniform_blur", params, None, Some(s1), None, Some(src.pool_idx), None, pool, dispatches)
+                    }
+                };
+                if let Some(t) = t1 { pool.free_s(t); }
+                Ok(out)
+            }
+            "non_uniform_dir_blur" => {
+                let src_id = node.get_ref("src").ok_or("non_uniform_dir_blur requires src")?;
+                let src = *slots.get(src_id).ok_or("non_uniform_dir_blur missing src")?;
+                let map_port = if node.get_ref("blur_map").is_some() { "blur_map" } else { "mask" };
+                let (s1, t1) = get_scalar_input(node, map_port, slots, pool, dispatches, w, h)?;
+                params.p0[0] = node.get_f32("angle", 0.0);
+                params.p0[1] = node.get_f32("length", 0.05);
+                params.u_extra[0] = node.get_u32("samples", 12);
+                let out = match src.kind {
+                    SlotKind::Scalar => {
+                        params.dims[3] = 0;
+                        push_s("op_non_uniform_dir_blur", params, Some(src.pool_idx), Some(s1), None, None, pool, dispatches)
+                    }
+                    SlotKind::Color => {
+                        params.dims[3] = 1;
+                        push_c("op_non_uniform_dir_blur", params, None, Some(s1), None, Some(src.pool_idx), None, pool, dispatches)
+                    }
+                };
                 if let Some(t) = t1 { pool.free_s(t); }
                 Ok(out)
             }

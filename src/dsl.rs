@@ -619,6 +619,8 @@ pub fn is_known_op(op: &str) -> bool {
             | "flow_warp"
             | "swirl"
             | "dir_blur"
+            | "non_uniform_blur"
+            | "non_uniform_dir_blur"
             | "stochastic_tile"
             | "tile_heal"
             | "delight"
@@ -704,10 +706,12 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("flow_warp", "filter", "src, guide, strength(0..0.25), steps(1..16), gravity(-2..2) (downhill + gravity semi-Lagrangian advection)"),
         ("swirl", "filter", "src(Scalar|Color), strength(-25..25 rad), radius(0.02..0.5), cx(0..1), cy(0..1), tiles(1..8) (toroidal vortex distortion)"),
         ("dir_blur", "filter", "src, angle(deg), length(0.001..0.25), samples(3..64), kernel(gaussian|box)"),
+        ("non_uniform_blur", "filter", "src(Scalar|Color), blur_map, radius(0..24 px) (mask-driven variable-radius isotropic blur)"),
+        ("non_uniform_dir_blur", "filter", "src(Scalar|Color), blur_map, angle(deg), length(0..0.25), samples(3..48) (mask-driven directional blur)"),
         ("stochastic_tile", "filter", "src, scale, rot_jitter, blend, seed (Deliot-Heitz hex stochastic tiling)"),
         ("tile_heal", "filter", "src, blend(0.05..0.48), mode(diamond|hex), seed (variance-preserving seamless tiling healer)"),
         ("delight", "filter", "src, radius, strength (high-pass photo shadow/highlight delighting)"),
-        ("slope_blur", "filter", "src, slope, intensity, samples, mode(min|max|blur)"),
+        ("slope_blur", "filter", "src(Scalar|Color), slope|guide, intensity, samples, mode(min|max|blur)"),
         ("edge_detect", "filter", "src, width, strength, roundness, mode(sobel|laplacian|morph)"),
         ("edge_mask", "filter", "src(Scalar|Color), width(0.5..8 px), threshold(0.001..0.99), softness(0.002..0.5), invert(0|1) (Scharr seam/edge mask)"),
         ("flood_fill_random", "filter", "src, threshold, min, max, seed (periodic torus island random ID)"),
@@ -1487,6 +1491,7 @@ fn is_input_port_for_op(op: &str, k: &str) -> bool {
             | "ha"
             | "hb"
             | "guide"
+            | "blur_map"
     )
 }
 
@@ -2107,7 +2112,7 @@ mod tests {
     #[test]
     fn test_dsl_70_ops_milestone_registry() {
         let specs = all_op_specs();
-        assert_eq!(specs.len(), 80);
+        assert_eq!(specs.len(), 82);
         let mut names = std::collections::HashSet::new();
         for &(op, _, _) in specs {
             assert!(is_known_op(op), "op '{op}' missing from is_known_op");

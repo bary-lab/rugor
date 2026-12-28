@@ -3430,6 +3430,260 @@ pub fn emboss(src: &ScalarBuf, angle_deg: f32, strength: f32, bias: f32) -> Scal
     })
 }
 
+/// Slope Blur supporting both Scalar and Color inputs along the toroidal gradient of `slope`.
+pub fn slope_blur_buf(
+    src: &NodeBuf,
+    slope: &ScalarBuf,
+    intensity: f32,
+    samples: u32,
+    mode: &str,
+) -> NodeBuf {
+    match src {
+        NodeBuf::Scalar(s) => NodeBuf::Scalar(slope_blur(s, slope, intensity, samples, mode)),
+        NodeBuf::Color(c) => {
+            let w = c.width;
+            let h = c.height;
+            let inv_w = 1.0 / w as f32;
+            let inv_h = 1.0 / h as f32;
+            let steps = samples.clamp(2, 32);
+            let step_scale = intensity / steps as f32;
+            let mode_code: u8 = match mode.to_ascii_lowercase().as_str() {
+                "max" => 1,
+                "blur" | "avg" => 2,
+                _ => 0,
+            };
+            let w_f = w as f32;
+            let h_f = h as f32;
+            NodeBuf::Color(parallel_rows_color(w, h, |x, y| {
+                let xi = x as i32;
+                let yi = y as i32;
+                let mut cur_u = (x as f32 + 0.5) * inv_w;
+                let mut cur_v = (y as f32 + 0.5) * inv_h;
+                let p0 = c.get_wrap(xi, yi);
+                let mut acc = [p0[0], p0[1], p0[2]];
+                for _ in 0..steps {
+                    let sx = (cur_u.rem_euclid(1.0) * w_f).floor() as i32;
+                    let sy = (cur_v.rem_euclid(1.0) * h_f).floor() as i32;
+                    let gx = slope.get_wrap(sx + 1, sy) - slope.get_wrap(sx - 1, sy);
+                    let gy = slope.get_wrap(sx, sy + 1) - slope.get_wrap(sx, sy - 1);
+                    cur_u += gx * step_scale * 10.0;
+                    cur_v += gy * step_scale * 10.0;
+                    let sv = c.sample_bilinear(cur_u, cur_v);
+                    match mode_code {
+                        0 => {
+                            acc[0] = acc[0].min(sv[0]);
+                            acc[1] = acc[1].min(sv[1]);
+                            acc[2] = acc[2].min(sv[2]);
+                        }
+                        1 => {
+                            acc[0] = acc[0].max(sv[0]);
+                            acc[1] = acc[1].max(sv[1]);
+                            acc[2] = acc[2].max(sv[2]);
+                        }
+                        _ => {
+                            acc[0] += sv[0];
+                            acc[1] += sv[1];
+                            acc[2] += sv[2];
+                        }
+                    }
+                }
+                if mode_code == 2 {
+                    let inv_n = 1.0 / (steps as f32 + 1.0);
+                    [
+                        (acc[0] * inv_n).clamp(0.0, 1.0),
+                        (acc[1] * inv_n).clamp(0.0, 1.0),
+                        (acc[2] * inv_n).clamp(0.0, 1.0),
+                        1.0,
+                    ]
+                } else {
+                    [
+                        acc[0].clamp(0.0, 1.0),
+                        acc[1].clamp(0.0, 1.0),
+                        acc[2].clamp(0.0, 1.0),
+                        1.0,
+                    ]
+                }
+            }))
+        }
+    }
+}
+
+/// Mask-driven variable-radius isotropic Gaussian blur (`non_uniform_blur`):
+/// Per-pixel radius `r_px = blur_map(x, y) * radius`. When `blur_map == 0`, returns exact original pixel.
+pub fn non_uniform_blur(src: &NodeBuf, blur_map: &ScalarBuf, radius: f32) -> NodeBuf {
+    let max_r = radius.clamp(0.0, 24.0);
+    const RINGS: [f32; 3] = [0.35, 0.70, 1.00];
+    let ring_w: [f32; 3] = [
+        (-0.5 * (0.35_f32 / 0.52).powi(2)).exp(),
+        (-0.5 * (0.70_f32 / 0.52).powi(2)).exp(),
+        (-0.5 * (1.00_f32 / 0.52).powi(2)).exp(),
+    ];
+    let mut offsets = [(0.0_f32, 0.0_f32, 0.0_f32); 24];
+    for r_idx in 0..3 {
+        let rr = RINGS[r_idx];
+        let wt = ring_w[r_idx];
+        let base_a = r_idx as f32 * (std::f32::consts::PI / 12.0);
+        for k in 0..8 {
+            let ang = base_a + k as f32 * (std::f32::consts::TAU / 8.0);
+            offsets[r_idx * 8 + k] = (ang.cos() * rr, ang.sin() * rr, wt);
+        }
+    }
+
+    match src {
+        NodeBuf::Scalar(s) => {
+            let w = s.width;
+            let h = s.height;
+            let inv_w = 1.0 / w.max(1) as f32;
+            let inv_h = 1.0 / h.max(1) as f32;
+            NodeBuf::Scalar(parallel_rows_scalar(w, h, |x, y| {
+                let xi = x as i32;
+                let yi = y as i32;
+                let r_px = blur_map.get_wrap(xi, yi).clamp(0.0, 1.0) * max_r;
+                let center = s.get_wrap(xi, yi);
+                if r_px <= 1e-4 {
+                    return center.clamp(0.0, 1.0);
+                }
+                let u = x as f32 * inv_w;
+                let v = y as f32 * inv_h;
+                let rx = r_px * inv_w;
+                let ry = r_px * inv_h;
+                let mut acc = center;
+                let mut wsum = 1.0_f32;
+                for &(dx, dy, wt) in &offsets {
+                    acc += s.sample_bilinear(u + dx * rx, v + dy * ry) * wt;
+                    wsum += wt;
+                }
+                (acc / wsum).clamp(0.0, 1.0)
+            }))
+        }
+        NodeBuf::Color(c) => {
+            let w = c.width;
+            let h = c.height;
+            let inv_w = 1.0 / w.max(1) as f32;
+            let inv_h = 1.0 / h.max(1) as f32;
+            NodeBuf::Color(parallel_rows_color(w, h, |x, y| {
+                let xi = x as i32;
+                let yi = y as i32;
+                let r_px = blur_map.get_wrap(xi, yi).clamp(0.0, 1.0) * max_r;
+                let center = c.get_wrap(xi, yi);
+                if r_px <= 1e-4 {
+                    return [
+                        center[0].clamp(0.0, 1.0),
+                        center[1].clamp(0.0, 1.0),
+                        center[2].clamp(0.0, 1.0),
+                        1.0,
+                    ];
+                }
+                let u = x as f32 * inv_w;
+                let v = y as f32 * inv_h;
+                let rx = r_px * inv_w;
+                let ry = r_px * inv_h;
+                let mut acc = [center[0], center[1], center[2]];
+                let mut wsum = 1.0_f32;
+                for &(dx, dy, wt) in &offsets {
+                    let p = c.sample_bilinear(u + dx * rx, v + dy * ry);
+                    acc[0] += p[0] * wt;
+                    acc[1] += p[1] * wt;
+                    acc[2] += p[2] * wt;
+                    wsum += wt;
+                }
+                let inv = 1.0 / wsum;
+                [
+                    (acc[0] * inv).clamp(0.0, 1.0),
+                    (acc[1] * inv).clamp(0.0, 1.0),
+                    (acc[2] * inv).clamp(0.0, 1.0),
+                    1.0,
+                ]
+            }))
+        }
+    }
+}
+
+/// Mask-driven variable-length oriented Gaussian blur (`non_uniform_dir_blur`):
+/// Modulates directional streak blur length per pixel via `blur_map in [0, 1]`.
+pub fn non_uniform_dir_blur(
+    src: &NodeBuf,
+    blur_map: &ScalarBuf,
+    angle_deg: f32,
+    length: f32,
+    samples: u32,
+) -> NodeBuf {
+    let max_len = length.clamp(0.0, 0.25);
+    let n = samples.clamp(3, 48);
+    let rad = angle_deg.to_radians();
+    let dir_u = rad.cos();
+    let dir_v = rad.sin();
+    let inv_nm1 = 1.0 / (n - 1) as f32;
+
+    match src {
+        NodeBuf::Scalar(s) => {
+            let w = s.width;
+            let h = s.height;
+            let inv_w = 1.0 / w.max(1) as f32;
+            let inv_h = 1.0 / h.max(1) as f32;
+            NodeBuf::Scalar(parallel_rows_scalar(w, h, |x, y| {
+                let xi = x as i32;
+                let yi = y as i32;
+                let eff_len = blur_map.get_wrap(xi, yi).clamp(0.0, 1.0) * max_len;
+                if eff_len <= 1e-6 {
+                    return s.get_wrap(xi, yi).clamp(0.0, 1.0);
+                }
+                let u = x as f32 * inv_w;
+                let v = y as f32 * inv_h;
+                let mut acc = 0.0_f32;
+                let mut wsum = 0.0_f32;
+                for i in 0..n {
+                    let t = i as f32 * inv_nm1 * 2.0 - 1.0;
+                    let wt = (-2.0 * t * t).exp();
+                    acc += s.sample_bilinear(u + dir_u * eff_len * t, v + dir_v * eff_len * t) * wt;
+                    wsum += wt;
+                }
+                (acc / wsum.max(1e-6)).clamp(0.0, 1.0)
+            }))
+        }
+        NodeBuf::Color(c) => {
+            let w = c.width;
+            let h = c.height;
+            let inv_w = 1.0 / w.max(1) as f32;
+            let inv_h = 1.0 / h.max(1) as f32;
+            NodeBuf::Color(parallel_rows_color(w, h, |x, y| {
+                let xi = x as i32;
+                let yi = y as i32;
+                let eff_len = blur_map.get_wrap(xi, yi).clamp(0.0, 1.0) * max_len;
+                if eff_len <= 1e-6 {
+                    let p = c.get_wrap(xi, yi);
+                    return [
+                        p[0].clamp(0.0, 1.0),
+                        p[1].clamp(0.0, 1.0),
+                        p[2].clamp(0.0, 1.0),
+                        1.0,
+                    ];
+                }
+                let u = x as f32 * inv_w;
+                let v = y as f32 * inv_h;
+                let mut acc = [0.0_f32; 3];
+                let mut wsum = 0.0_f32;
+                for i in 0..n {
+                    let t = i as f32 * inv_nm1 * 2.0 - 1.0;
+                    let wt = (-2.0 * t * t).exp();
+                    let p = c.sample_bilinear(u + dir_u * eff_len * t, v + dir_v * eff_len * t);
+                    acc[0] += p[0] * wt;
+                    acc[1] += p[1] * wt;
+                    acc[2] += p[2] * wt;
+                    wsum += wt;
+                }
+                let inv = 1.0 / wsum.max(1e-6);
+                [
+                    (acc[0] * inv).clamp(0.0, 1.0),
+                    (acc[1] * inv).clamp(0.0, 1.0),
+                    (acc[2] * inv).clamp(0.0, 1.0),
+                    1.0,
+                ]
+            }))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4469,5 +4723,197 @@ mod tests {
             ((e0.get_wrap(12, 16) + e180.get_wrap(12, 16)) - 1.0).abs() < 1e-4,
             "emboss 0 vs 180 must be exact mirror around 0.5"
         );
+    }
+
+    #[test]
+    fn test_non_uniform_blur_zero_map_identity_and_radius_monotonicity() {
+        let (w, h) = (64u32, 64u32);
+        let mut step = ScalarBuf::new(w, h, 0.0);
+        let mut col = ColorBuf::new(w, h, [0.1, 0.2, 0.8, 1.0]);
+        for y in 0..h {
+            for x in (w / 2)..w {
+                step.data[(y * w + x) as usize] = 1.0;
+                col.data[(y * w + x) as usize] = [0.9, 0.6, 0.2, 1.0];
+            }
+        }
+        let zero_map = ScalarBuf::new(w, h, 0.0);
+        let full_map = ScalarBuf::new(w, h, 1.0);
+
+        // 1. blur_map == 0 must be exact identity (< 1e-5) for both Scalar and Color
+        let id_s = match non_uniform_blur(&NodeBuf::Scalar(step.clone()), &zero_map, 10.0) {
+            NodeBuf::Scalar(s) => s,
+            _ => unreachable!(),
+        };
+        let max_err_s = id_s
+            .data
+            .iter()
+            .zip(step.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err_s < 1e-5, "blur_map=0 scalar identity failed: {max_err_s}");
+
+        let id_c = match non_uniform_blur(&NodeBuf::Color(col.clone()), &zero_map, 10.0) {
+            NodeBuf::Color(c) => c,
+            _ => unreachable!(),
+        };
+        let max_err_c = id_c
+            .data
+            .iter()
+            .zip(col.data.iter())
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(max_err_c < 1e-5, "blur_map=0 color identity failed: {max_err_c}");
+
+        // 2. blur_map == 1: transition width across step edge strictly widens as radius increases
+        let band_width = |r: f32| -> usize {
+            let b = match non_uniform_blur(&NodeBuf::Scalar(step.clone()), &full_map, r) {
+                NodeBuf::Scalar(s) => s,
+                _ => unreachable!(),
+            };
+            (0..w)
+                .filter(|&x| {
+                    let v = b.get_wrap(x as i32, (h / 2) as i32);
+                    v > 0.05 && v < 0.95
+                })
+                .count()
+        };
+        let w2 = band_width(2.0);
+        let w6 = band_width(6.0);
+        let w12 = band_width(12.0);
+        assert!(
+            w2 > 0 && w6 > w2 && w12 > w6,
+            "transition band must widen strictly with radius: r2={w2}, r6={w6}, r12={w12}"
+        );
+    }
+
+    #[test]
+    fn test_non_uniform_blur_spatially_selective_mask() {
+        let (w, h) = (64u32, 64u32);
+        let mut checker = ScalarBuf::new(w, h, 0.0);
+        let mut mask = ScalarBuf::new(w, h, 0.0);
+        for y in 0..h {
+            for x in 0..w {
+                checker.data[(y * w + x) as usize] = if ((x / 2) + (y / 2)) % 2 == 0 { 0.9 } else { 0.1 };
+                // Top half unblurred (0.0), bottom half fully blurred (1.0)
+                mask.data[(y * w + x) as usize] = if y < h / 2 { 0.0 } else { 1.0 };
+            }
+        }
+        let out = match non_uniform_blur(&NodeBuf::Scalar(checker.clone()), &mask, 8.0) {
+            NodeBuf::Scalar(s) => s,
+            _ => unreachable!(),
+        };
+        // Top half stays pixel-exact
+        for y in 0..(h / 2) {
+            for x in 0..w {
+                assert!(
+                    (out.get_wrap(x as i32, y as i32) - checker.get_wrap(x as i32, y as i32)).abs() < 1e-5
+                );
+            }
+        }
+        // Bottom half interior collapses near mean ~0.5
+        let mut bot_sum = 0.0f32;
+        for y in (h / 2 + 8)..(h - 8) {
+            for x in 0..w {
+                bot_sum += (out.get_wrap(x as i32, y as i32) - 0.5).abs();
+            }
+        }
+        let bot_var = bot_sum / (((h / 2 - 16) * w) as f32);
+        assert!(bot_var < 0.12, "masked bottom half must blur heavily: avg dev={bot_var}");
+    }
+
+    #[test]
+    fn test_slope_blur_three_modes_strict_monotonicity_scalar_and_color() {
+        let (w, h) = (48u32, 48u32);
+        let src_s = synthetic_square_buf(w, h);
+        let mut src_c = ColorBuf::new(w, h, [0.15, 0.25, 0.35, 1.0]);
+        for i in 0..src_s.data.len() {
+            if src_s.data[i] > 0.5 {
+                src_c.data[i] = [0.85, 0.70, 0.55, 1.0];
+            }
+        }
+        let guide = crate::cpu::noise::run_parallel_scalar(w, h, |_, _, u, v| {
+            crate::cpu::noise::perlin_periodic_2d(u, v, 4, 4, 77)
+        });
+
+        let min_s = slope_blur(&src_s, &guide, 0.04, 6, "min");
+        let blur_s = slope_blur(&src_s, &guide, 0.04, 6, "blur");
+        let max_s = slope_blur(&src_s, &guide, 0.04, 6, "max");
+        let mut spread_s = 0.0f32;
+        for i in 0..src_s.data.len() {
+            assert!(
+                min_s.data[i] <= blur_s.data[i] + 1e-5 && blur_s.data[i] <= max_s.data[i] + 1e-5,
+                "scalar slope_blur monotonicity violated at {i}: min={} blur={} max={}",
+                min_s.data[i],
+                blur_s.data[i],
+                max_s.data[i]
+            );
+            spread_s = spread_s.max(max_s.data[i] - min_s.data[i]);
+        }
+        assert!(spread_s > 0.25, "scalar slope_blur must erode/dilate edges: spread={spread_s}");
+
+        let min_c = match slope_blur_buf(&NodeBuf::Color(src_c.clone()), &guide, 0.04, 6, "min") {
+            NodeBuf::Color(c) => c,
+            _ => unreachable!(),
+        };
+        let blur_c = match slope_blur_buf(&NodeBuf::Color(src_c.clone()), &guide, 0.04, 6, "blur") {
+            NodeBuf::Color(c) => c,
+            _ => unreachable!(),
+        };
+        let max_c = match slope_blur_buf(&NodeBuf::Color(src_c), &guide, 0.04, 6, "max") {
+            NodeBuf::Color(c) => c,
+            _ => unreachable!(),
+        };
+        let mut spread_c = 0.0f32;
+        for i in 0..min_c.data.len() {
+            for ch in 0..3 {
+                assert!(
+                    min_c.data[i][ch] <= blur_c.data[i][ch] + 1e-5
+                        && blur_c.data[i][ch] <= max_c.data[i][ch] + 1e-5,
+                    "color slope_blur monotonicity violated at {i}[{ch}]"
+                );
+                spread_c = spread_c.max(max_c.data[i][ch] - min_c.data[i][ch]);
+            }
+        }
+        assert!(spread_c > 0.20, "color slope_blur must erode/dilate RGB edges: spread={spread_c}");
+    }
+
+    #[test]
+    fn test_non_uniform_dir_blur_identity_and_anisotropy() {
+        let (w, h) = (64u32, 64u32);
+        let mut v_edge = ScalarBuf::new(w, h, 0.0);
+        let mut h_edge = ScalarBuf::new(w, h, 0.0);
+        for y in 0..h {
+            for x in 0..w {
+                if x >= w / 2 {
+                    v_edge.data[(y * w + x) as usize] = 1.0;
+                }
+                if y >= h / 2 {
+                    h_edge.data[(y * w + x) as usize] = 1.0;
+                }
+            }
+        }
+        let zero = ScalarBuf::new(w, h, 0.0);
+        let one = ScalarBuf::new(w, h, 1.0);
+        let id = match non_uniform_dir_blur(&NodeBuf::Scalar(v_edge.clone()), &zero, 0.0, 0.08, 12) {
+            NodeBuf::Scalar(s) => s,
+            _ => unreachable!(),
+        };
+        assert!(
+            id.data.iter().zip(v_edge.data.iter()).all(|(a, b)| (a - b).abs() < 1e-5),
+            "blur_map=0 dir_blur must be exact identity"
+        );
+        // Horizontal blur (angle=0) softens vertical edge while preserving horizontal edge sharp
+        let bv = match non_uniform_dir_blur(&NodeBuf::Scalar(v_edge), &one, 0.0, 0.08, 12) {
+            NodeBuf::Scalar(s) => s,
+            _ => unreachable!(),
+        };
+        let bh = match non_uniform_dir_blur(&NodeBuf::Scalar(h_edge.clone()), &one, 0.0, 0.08, 12) {
+            NodeBuf::Scalar(s) => s,
+            _ => unreachable!(),
+        };
+        let v_mid = (0..w).filter(|&x| { let v = bv.get_wrap(x as i32, 32); v > 0.05 && v < 0.95 }).count();
+        let h_err: f32 = bh.data.iter().zip(h_edge.data.iter()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(v_mid >= 4, "horizontal dir blur must spread vertical edge: v_mid={v_mid}");
+        assert!(h_err < 1e-4, "horizontal dir blur must preserve horizontal edge: h_err={h_err}");
     }
 }

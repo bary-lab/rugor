@@ -3570,3 +3570,147 @@ fn op_emboss(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hb = s0_bilerp(u - du, v - dv);
     out_s[gid.y * P.dims.x + gid.x] = clamp(b + (hf - hb) * st, 0.0, 1.0);
 }
+
+// ---------- Color Slope Blur (slope_blur Color path) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_slope_blur_color(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let w_f = f32(P.dims.x);
+    let h_f = f32(P.dims.y);
+    let inv_w = 1.0 / w_f;
+    let inv_h = 1.0 / h_f;
+    let steps = clamp(P.u_extra.x, 2u, 32u);
+    let step_scale = (P.p0.x / f32(steps)) * 10.0;
+    let mode = P.dims.w;
+    var cur_u = (f32(gid.x) + 0.5) * inv_w;
+    var cur_v = (f32(gid.y) + 0.5) * inv_h;
+    let idx = gid.y * P.dims.x + gid.x;
+    var acc = unpack_rgba(in_c0[idx]).xyz;
+
+    for (var s = 0u; s < steps; s = s + 1u) {
+        let sx = i32(floor(fract1(cur_u) * w_f));
+        let sy = i32(floor(fract1(cur_v) * h_f));
+        let gx = s1_wrap(sx + 1, sy) - s1_wrap(sx - 1, sy);
+        let gy = s1_wrap(sx, sy + 1) - s1_wrap(sx, sy - 1);
+        cur_u += gx * step_scale;
+        cur_v += gy * step_scale;
+        let sv = c0_bilerp(cur_u, cur_v).xyz;
+        if (mode == 0u) { acc = min(acc, sv); }
+        else if (mode == 1u) { acc = max(acc, sv); }
+        else { acc += sv; }
+    }
+    if (mode == 2u) { acc /= f32(steps + 1u); }
+    out_c[idx] = pack_rgba(vec4<f32>(clamp(acc, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+}
+
+// ---------- Mask-Driven Variable-Radius Isotropic Blur (non_uniform_blur) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_non_uniform_blur(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let max_r = clamp(P.p0.x, 0.0, 24.0);
+    let r_px = clamp(in_s1[idx], 0.0, 1.0) * max_r;
+    let inv_w = 1.0 / f32(P.dims.x);
+    let inv_h = 1.0 / f32(P.dims.y);
+    let u = f32(gid.x) * inv_w;
+    let v = f32(gid.y) * inv_h;
+    let rx = r_px * inv_w;
+    let ry = r_px * inv_h;
+
+    if (P.dims.w == 1u) {
+        let center = unpack_rgba(in_c0[idx]).xyz;
+        if (r_px <= 1e-4) {
+            out_c[idx] = pack_rgba(vec4<f32>(clamp(center, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+            return;
+        }
+        var acc = center;
+        var wsum = 1.0;
+        for (var r_idx = 0u; r_idx < 3u; r_idx = r_idx + 1u) {
+            var rr = 0.35;
+            if (r_idx == 1u) { rr = 0.70; } else if (r_idx == 2u) { rr = 1.00; }
+            let t = rr / 0.52;
+            let wt = exp(-0.5 * t * t);
+            let base_a = f32(r_idx) * (PI / 12.0);
+            for (var k = 0u; k < 8u; k = k + 1u) {
+                let ang = base_a + f32(k) * (TAU / 8.0);
+                let du = cos(ang) * rr * rx;
+                let dv = sin(ang) * rr * ry;
+                acc += c0_bilerp(u + du, v + dv).xyz * wt;
+                wsum += wt;
+            }
+        }
+        out_c[idx] = pack_rgba(vec4<f32>(clamp(acc / wsum, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+    } else {
+        let center = in_s0[idx];
+        if (r_px <= 1e-4) {
+            out_s[idx] = clamp(center, 0.0, 1.0);
+            return;
+        }
+        var acc = center;
+        var wsum = 1.0;
+        for (var r_idx = 0u; r_idx < 3u; r_idx = r_idx + 1u) {
+            var rr = 0.35;
+            if (r_idx == 1u) { rr = 0.70; } else if (r_idx == 2u) { rr = 1.00; }
+            let t = rr / 0.52;
+            let wt = exp(-0.5 * t * t);
+            let base_a = f32(r_idx) * (PI / 12.0);
+            for (var k = 0u; k < 8u; k = k + 1u) {
+                let ang = base_a + f32(k) * (TAU / 8.0);
+                let du = cos(ang) * rr * rx;
+                let dv = sin(ang) * rr * ry;
+                acc += s0_bilerp(u + du, v + dv) * wt;
+                wsum += wt;
+            }
+        }
+        out_s[idx] = clamp(acc / wsum, 0.0, 1.0);
+    }
+}
+
+// ---------- Mask-Driven Variable-Length Directional Blur (non_uniform_dir_blur) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_non_uniform_dir_blur(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let rad = P.p0.x * (PI / 180.0);
+    let dir_u = cos(rad);
+    let dir_v = sin(rad);
+    let eff_len = clamp(in_s1[idx], 0.0, 1.0) * clamp(P.p0.y, 0.0, 0.25);
+    let n = clamp(P.u_extra.x, 3u, 48u);
+    let inv_nm1 = 1.0 / f32(n - 1u);
+    let u = f32(gid.x) / f32(P.dims.x);
+    let v = f32(gid.y) / f32(P.dims.y);
+
+    if (P.dims.w == 1u) {
+        if (eff_len <= 1e-6) {
+            let p = unpack_rgba(in_c0[idx]).xyz;
+            out_c[idx] = pack_rgba(vec4<f32>(clamp(p, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+            return;
+        }
+        var acc = vec3<f32>(0.0);
+        var wsum = 0.0;
+        for (var i = 0u; i < n; i = i + 1u) {
+            let t = f32(i) * inv_nm1 * 2.0 - 1.0;
+            let wt = exp(-2.0 * t * t);
+            acc += c0_bilerp(u + dir_u * eff_len * t, v + dir_v * eff_len * t).xyz * wt;
+            wsum += wt;
+        }
+        out_c[idx] = pack_rgba(vec4<f32>(clamp(acc / max(wsum, 1e-6), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+    } else {
+        if (eff_len <= 1e-6) {
+            out_s[idx] = clamp(in_s0[idx], 0.0, 1.0);
+            return;
+        }
+        var acc = 0.0;
+        var wsum = 0.0;
+        for (var i = 0u; i < n; i = i + 1u) {
+            let t = f32(i) * inv_nm1 * 2.0 - 1.0;
+            let wt = exp(-2.0 * t * t);
+            acc += s0_bilerp(u + dir_u * eff_len * t, v + dir_v * eff_len * t) * wt;
+            wsum += wt;
+        }
+        out_s[idx] = clamp(acc / max(wsum, 1e-6), 0.0, 1.0);
+    }
+}

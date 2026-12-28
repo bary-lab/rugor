@@ -3709,7 +3709,7 @@ fn test_preset_28_hex_ceramic_mosaic_cpu_gpu_parity() {
 
 #[test]
 fn test_80ops_milestone_swirl_and_emboss_cpu_gpu_parity() {
-    assert_eq!(rugor::dsl::all_op_specs().len(), 80);
+    assert!(rugor::dsl::all_op_specs().len() >= 80);
 
     let dsl = r#"material "embossed_vortex_coin_80ops" {
   res: 128
@@ -3760,7 +3760,7 @@ fn test_80ops_milestone_swirl_and_emboss_cpu_gpu_parity() {
     let ops_out = std::process::Command::new(bin).args(["ops"]).output().expect("rugor ops");
     assert!(ops_out.status.success());
     let ops_lines: Vec<&str> = std::str::from_utf8(&ops_out.stdout).unwrap().lines().collect();
-    assert_eq!(ops_lines.len(), 80, "CLI `rugor ops` must list exact 80 ops");
+    assert!(ops_lines.len() >= 80, "CLI `rugor ops` must list >= 80 ops");
     assert!(ops_lines.iter().any(|l| l.starts_with("swirl")));
     assert!(ops_lines.iter().any(|l| l.starts_with("emboss")));
 }
@@ -4016,4 +4016,184 @@ fn test_compact_sort_by_preserves_stable_ordering() {
         pairs,
         vec![(0, "f"), (1, "b"), (1, "d"), (2, "c"), (3, "a"), (3, "e")]
     );
+}
+
+#[test]
+fn test_82ops_milestone_catalog_and_cli_ops() {
+    let specs = rugor::dsl::all_op_specs();
+    assert_eq!(specs.len(), 82, "v1.4.30 must expose exactly 82 periodic procedural ops");
+    for required in ["non_uniform_blur", "non_uniform_dir_blur", "slope_blur"] {
+        assert!(
+            specs.iter().any(|&(op, _, _)| op == required),
+            "missing required op '{required}' in all_op_specs()"
+        );
+    }
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let out = std::process::Command::new(bin)
+        .arg("ops")
+        .output()
+        .expect("run rugor ops");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line_cnt = stdout.lines().filter(|l| !l.trim().is_empty()).count();
+    assert_eq!(line_cnt, 82, "`rugor ops` must print all 82 ops");
+    assert!(stdout.contains("non_uniform_blur") && stdout.contains("non_uniform_dir_blur"));
+}
+
+#[test]
+fn test_82ops_non_uniform_blur_and_dir_blur_cpu_gpu_parity() {
+    let dsl = r#"
+material "weathered_blur_82ops" {
+  res: 128
+  seed: 307
+
+  tiles = tile_gen(pattern=brick, tiles_x=4, tiles_y=8, mortar=0.05, bevel=0.04, rand_height=0.25, seed=11)
+  bmask = fbm(mode=simplex, scale=3, octaves=3, gain=0.5, seed=29)
+  soft_h = non_uniform_blur(src=tiles, blur_map=bmask, radius=6.0)
+  dir_h = non_uniform_dir_blur(src=soft_h, blur_map=bmask, angle=30, length=0.04, samples=12)
+  base_col = color_ramp(src=tiles, stops=[0:#48423d, 0.5:#7d5240, 1:#a66e54])
+  alb_soft = non_uniform_blur(src=base_col, blur_map=bmask, radius=5.0)
+  albedo = non_uniform_dir_blur(src=alb_soft, blur_map=bmask, angle=25, length=0.03, samples=10)
+  normal = height_to_normal(src=dir_h, strength=2.6, kernel=scharr)
+  ao = height_to_ao(src=dir_h, radius=0.02, directions=8, steps=5, strength=1.0)
+  roughness = levels(src=dir_h, in_low=0.05, in_high=0.95, out_low=0.82, out_high=0.42)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: dir_h
+    ao: ao
+  }
+}
+"#;
+    let g = parse_rgm(dsl).expect("parse 82ops blur graph");
+    let g_rt = parse_rgm(&g.to_dsl()).expect("roundtrip 82ops blur graph");
+    let cpu = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu eval 82ops");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(
+        audit.passed && audit.score == 100,
+        "82ops blur graph audit failed: {}/100 {:?}",
+        audit.score,
+        audit.issues
+    );
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g_rt, Some(128), EvalBackend::Gpu).expect("gpu eval 82ops");
+        let h_mae = cpu
+            .height
+            .data
+            .iter()
+            .zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let alb_mae = cpu
+            .albedo
+            .data
+            .iter()
+            .zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>()
+            / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "82ops non_uniform_blur+dir_blur CPU/GPU height MAE: {h_mae:.5}");
+        assert!(alb_mae < 0.015, "82ops non_uniform_blur+dir_blur CPU/GPU albedo MAE: {alb_mae:.5}");
+    } else {
+        let cpu2 = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu determin 82ops");
+        assert_eq!(cpu.height.data, cpu2.height.data);
+        assert_eq!(cpu.albedo.data, cpu2.albedo.data);
+    }
+}
+
+#[test]
+fn test_slope_blur_guide_alias_scalar_color_monotonicity_and_gpu_parity() {
+    let make_dsl = |mode: &str| {
+        format!(
+            r#"
+material "slope_blur_{mode}" {{
+  res: 128
+  seed: 55
+
+  tiles = tile_gen(pattern=brick, tiles_x=4, tiles_y=8, mortar=0.06, bevel=0.03, rand_height=0.2, seed=7)
+  guide_n = fbm(mode=perlin, scale=5, octaves=3, gain=0.5, seed=19)
+  h = slope_blur(src=tiles, guide=guide_n, intensity=0.04, samples=6, mode={mode})
+  col0 = color_ramp(src=tiles, stops=[0:#3e3a36, 0.5:#7c5646, 1:#b07e64])
+  albedo = slope_blur(src=col0, guide=guide_n, intensity=0.04, samples=6, mode={mode})
+  normal = height_to_normal(src=h, strength=2.4, kernel=scharr)
+  ao = height_to_ao(src=h, radius=0.02, directions=8, steps=5, strength=1.0)
+  roughness = levels(src=h, in_low=0.05, in_high=0.95, out_low=0.80, out_high=0.45)
+  metallic = constant(0.0)
+
+  output {{
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: h
+    ao: ao
+  }}
+}}
+"#
+        )
+    };
+
+    let g_min = parse_rgm(&make_dsl("min")).unwrap();
+    let g_blur = parse_rgm(&make_dsl("blur")).unwrap();
+    let g_max = parse_rgm(&make_dsl("max")).unwrap();
+
+    let c_min = evaluate(&g_min, Some(128), EvalBackend::Cpu).unwrap();
+    let c_blur = evaluate(&g_blur, Some(128), EvalBackend::Cpu).unwrap();
+    let c_max = evaluate(&g_max, Some(128), EvalBackend::Cpu).unwrap();
+
+    // Verify 100% pixel monotonicity min <= blur <= max on CPU (Scalar height & Color albedo)
+    for i in 0..c_min.height.data.len() {
+        assert!(
+            c_min.height.data[i] <= c_blur.height.data[i] + 1e-5
+                && c_blur.height.data[i] <= c_max.height.data[i] + 1e-5,
+            "CPU slope_blur height monotonicity failed at {i}"
+        );
+        for ch in 0..3 {
+            assert!(
+                c_min.albedo.data[i][ch] <= c_blur.albedo.data[i][ch] + 1e-5
+                    && c_blur.albedo.data[i][ch] <= c_max.albedo.data[i][ch] + 1e-5,
+                "CPU slope_blur color monotonicity failed at {i}[{ch}]"
+            );
+        }
+    }
+
+    if rugor::gpu::is_available() {
+        let g_min_m = evaluate(&g_min, Some(128), EvalBackend::Gpu).unwrap();
+        let g_blur_m = evaluate(&g_blur, Some(128), EvalBackend::Gpu).unwrap();
+        let g_max_m = evaluate(&g_max, Some(128), EvalBackend::Gpu).unwrap();
+
+        for (label, c, g) in [("min", &c_min, &g_min_m), ("blur", &c_blur, &g_blur_m), ("max", &c_max, &g_max_m)] {
+            let h_mae = c
+                .height
+                .data
+                .iter()
+                .zip(g.height.data.iter())
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f32>()
+                / c.height.data.len() as f32;
+            let alb_mae = c
+                .albedo
+                .data
+                .iter()
+                .zip(g.albedo.data.iter())
+                .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+                .sum::<f32>()
+                / c.albedo.data.len() as f32;
+            assert!(h_mae < 0.015, "slope_blur({label}) CPU/GPU height MAE: {h_mae:.5}");
+            assert!(alb_mae < 0.015, "slope_blur({label}) CPU/GPU color MAE: {alb_mae:.5}");
+        }
+        for i in 0..g_min_m.height.data.len() {
+            assert!(
+                g_min_m.height.data[i] <= g_blur_m.height.data[i] + 2e-3
+                    && g_blur_m.height.data[i] <= g_max_m.height.data[i] + 2e-3,
+                "GPU slope_blur height monotonicity failed at {i}"
+            );
+        }
+    }
 }

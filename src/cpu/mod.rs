@@ -763,14 +763,33 @@ fn eval_node(
             Ok(filters::delight(src, radius, strength))
         }
         "slope_blur" => {
-            let src = req_scalar(node, "src", bufs)?;
-            let slope = req_scalar(node, "slope", bufs)?;
+            let src = req_node(node, "src", bufs)?;
+            let slope = req_scalar(node, "slope", bufs)
+                .or_else(|_| req_scalar(node, "guide", bufs))?;
             let intensity = node.get_f32("intensity", 0.02);
             let samples = node.get_u32("samples", 10);
             let mode = node.get_str("mode", "min");
-            Ok(NodeBuf::Scalar(filters::slope_blur(
-                &src, &slope, intensity, samples, mode,
-            )))
+            Ok(filters::slope_blur_buf(
+                src, &slope, intensity, samples, mode,
+            ))
+        }
+        "non_uniform_blur" => {
+            let src = req_node(node, "src", bufs)?;
+            let blur_map = req_scalar(node, "blur_map", bufs)
+                .or_else(|_| req_scalar(node, "mask", bufs))?;
+            let radius = node.get_f32("radius", 6.0);
+            Ok(filters::non_uniform_blur(src, &blur_map, radius))
+        }
+        "non_uniform_dir_blur" => {
+            let src = req_node(node, "src", bufs)?;
+            let blur_map = req_scalar(node, "blur_map", bufs)
+                .or_else(|_| req_scalar(node, "mask", bufs))?;
+            let angle = node.get_f32("angle", 0.0);
+            let length = node.get_f32("length", 0.05);
+            let samples = node.get_u32("samples", 12);
+            Ok(filters::non_uniform_dir_blur(
+                src, &blur_map, angle, length, samples,
+            ))
         }
         "histogram_scan" => {
             let src = req_scalar(node, "src", bufs)?;
