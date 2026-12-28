@@ -4,17 +4,18 @@
 >
 > **[English](./README.md)** | **简体中文**
 
-用 **2.45 MiB**（`wgpu` Metal/Vulkan/DX12 计算管线）/ **881 KB**（`lite` 零 GPU 多核 CPU SIMD，支持 **`wasm32-unknown-unknown` 纯内存 `wasm_api`**）**100% 内存安全（`#![forbid(unsafe_code)]`）、生产零 panic** 纯 Rust 二进制，替代动辄数 GB、订阅制锁定的 Adobe Substance 3D Designer——内置 **80 个 Substance 级四方连续节点算子**（含 **环面无缝漩涡扭曲 `swirl`**、**定向浅浮雕压花 `emboss`**、**精确周期正三角形马赛克/折面装甲 `tri_tile(height|id|dist)`**、**环面亚像素色散偏移 `chromatic_shift`**、**环形陨坑/铸铁气孔 `crater`**、**精确周期六边形蜂窝瓷砖 `hex_tile(height|id|dist)`**、**多源环面干涉波纹 `ripple`**、**彩色通道重排与混合 `channel_mix`**、**无缝人字拼铺装 `herringbone(height|id|orient)`**、**定向法线与缝隙积尘/积雪遮罩 `dust_accumulate`**、**Voronoi 晶体切面/锤纹 `crystal_facets`**、**可控线宽标量/彩色 Scharr 边缘遮罩 `edge_mask`**、**工业 CNC 滚花 `knurling(diamond|straight)`**、**多倍频折射焦散网 `caustics`**、**顺坡重力平流 `flow_warp`**、**环面叠压瓦片/鳞片 `scales`**、**自由环面形状散布 `shape_splatter(circle|square|diamond|pebble)`**、**三段式影视调色 `color_balance`**、**方差保持无缝自愈 `tile_heal(diamond|hex)`**、**域扭曲周期性大理石矿脉 `marble_veins`**、**SIGGRAPH 各向异性带限 `gabor_noise`**、**环面精确欧氏距离场 EDT/JFA `distance`**、**周期性穿孔网点 `halftone`**、**物理高度混合 `height_blend`**、**各向异性弯曲微划痕 `scratches`**、**周期性年轮木纹与木节 `wood_grain`**、**工业级织物编织 `fabric_weave` 与 3/1 斜纹**、**保边 Kuwahara 风格化滤波 `kuwahara`**、**多尺度 Voronoi 断裂裂纹网络 `cracks`**、**4 尺度各向同性曲率烘焙 `curvature_ms`**、**`gradient_dynamic` 2D 调色盘映射**、**`quantize` 4×4 Bayer 有序抖动**、**Gray-Scott 反应扩散 `reaction_diffusion`**、**定向运动模糊 `dir_blur`**、**周期性形态学滤波 `morphology`**、**HSL 调色 `hsl_adjust`**、**RNM 法线重定向混合 `normal_blend`**）与 **30 套 AAA 旗舰预设**（含 `geodesic_tri_armor`、`zen_raked_sand_garden`、`lunar_basalt_regolith`、`hex_ceramic_mosaic`、`herringbone_dusted_oak`、`hammered_copper_patina`、`pool_caustics_mosaic`、`knurled_anodized_titanium`、`slate_roof_shingles`、`rain_streaked_concrete`、`venetian_terrazzo_stone`、`corrugated_rusted_iron`、`calacatta_gold_marble`、`perforated_brushed_aluminum`、`mossy_cobblestone_paving`、`walnut_parquet_wood`、`denim_twill_fabric`、`kintsugi_cracked_porcelain` 与 `damascus_forged_steel`），既支持由紧凑 `.rgm` 节点图谱亚秒级合成 **4K/8K 多达 11 通道 PBR 贴图**（含 **Quixel Mixer 级全通道物理多材质混合器 `rugor mix` / `mix_pbr_materials`**、**大地形平铺重复感自相关与接缝梯度审计 `rugor inspect`**、**工作室 CI 批量构建流水线 `rugor batch <dir> --out <out> -> catalog.json`**、**Look-Dev 参数扫描横向对比图工具 `rugor sweep --param node.key=v1,v2,...`**、**美术质检 `--tile-check`（`tile_2x2.png`）与 `--contact-sheet`（2×3 `contact_sheet.png`）**、**物理正确 PBR `--mipmaps` 金字塔（线性光 sRGB + 单位法线 + Toksvig 粗糙度抗闪烁）**、**8/16-bit `--normal-format gl|dx` 法线坐标系精确切换**、多随机种子 **`--variants`** 批量合成、`emissive`、`clearcoat`、`bent_normal`、`anisotropy` 与 `subsurface` 厚度），也支持通过 **`rugor from-image --tileable`** 将**任意非无缝 PNG 照片**一键提取为 100% 四方连续 PBR 材质，内置 **比特级 CSE+DNE 组合图优化器（`optimize_graph`）、技术美术逐节点剖析器（`rugor bench --res 512`）与 Mermaid/Graphviz DOT 节点图导出（`rugor graph --optimize`）**、**`rugor diff`** 语义+视觉 PSNR 对比，原生导出 **Khronos glTF 2.0 `.glb`（`KHR_materials_clearcoat` + `KHR_materials_anisotropy` + `emissiveTexture`）**、**OpenUSD `#usda 1.0` `UsdPreviewSurface`（`--usda` / `--usd`）**、**ASWF MaterialX v1.38 `.mtlx`（`--mtlx`）**、多选游戏引擎通道打包（`--pack orm|rma|unity|godot|all`）、零 CDN 交互式 HTML5 PBR 检视器（`--html`）与精简 5 工具 MCP 服务器。
+用 **2.42 MiB**（`wgpu` Metal/Vulkan/DX12 计算管线）/ **832 KB**（`lite` 零 GPU 多核 CPU SIMD，支持 **`wasm32-unknown-unknown` 纯内存 `wasm_api`**）**100% 内存安全（`#![forbid(unsafe_code)]`）、生产零 panic** 纯 Rust 二进制，替代动辄数 GB、订阅制锁定的 Adobe Substance 3D Designer——内置 **80 个 Substance 级四方连续节点算子**（含 **环面无缝漩涡扭曲 `swirl`**、**定向浅浮雕压花 `emboss`**、**精确周期正三角形马赛克/折面装甲 `tri_tile(height|id|dist)`**、**环面亚像素色散偏移 `chromatic_shift`**、**环形陨坑/铸铁气孔 `crater`**、**精确周期六边形蜂窝瓷砖 `hex_tile(height|id|dist)`**、**多源环面干涉波纹 `ripple`**、**彩色通道重排与混合 `channel_mix`**、**无缝人字拼铺装 `herringbone(height|id|orient)`**、**定向法线与缝隙积尘/积雪遮罩 `dust_accumulate`**、**Voronoi 晶体切面/锤纹 `crystal_facets`**、**可控线宽标量/彩色 Scharr 边缘遮罩 `edge_mask`**、**工业 CNC 滚花 `knurling(diamond|straight)`**、**多倍频折射焦散网 `caustics`**、**顺坡重力平流 `flow_warp`**、**环面叠压瓦片/鳞片 `scales`**、**自由环面形状散布 `shape_splatter(circle|square|diamond|pebble)`**、**三段式影视调色 `color_balance`**、**方差保持无缝自愈 `tile_heal(diamond|hex)`**、**域扭曲周期性大理石矿脉 `marble_veins`**、**SIGGRAPH 各向异性带限 `gabor_noise`**、**环面精确欧氏距离场 EDT/JFA `distance`**、**周期性穿孔网点 `halftone`**、**物理高度混合 `height_blend`**、**各向异性弯曲微划痕 `scratches`**、**周期性年轮木纹与木节 `wood_grain`**、**工业级织物编织 `fabric_weave` 与 3/1 斜纹**、**保边 Kuwahara 风格化滤波 `kuwahara`**、**多尺度 Voronoi 断裂裂纹网络 `cracks`**、**4 尺度各向同性曲率烘焙 `curvature_ms`**、**`gradient_dynamic` 2D 调色盘映射**、**`quantize` 4×4 Bayer 有序抖动**、**Gray-Scott 反应扩散 `reaction_diffusion`**、**定向运动模糊 `dir_blur`**、**周期性形态学滤波 `morphology`**、**HSL 调色 `hsl_adjust`**、**RNM 法线重定向混合 `normal_blend`**）与 **30 套 AAA 旗舰预设**（含 `geodesic_tri_armor`、`zen_raked_sand_garden`、`lunar_basalt_regolith`、`hex_ceramic_mosaic`、`herringbone_dusted_oak`、`hammered_copper_patina`、`pool_caustics_mosaic`、`knurled_anodized_titanium`、`slate_roof_shingles`、`rain_streaked_concrete`、`venetian_terrazzo_stone`、`corrugated_rusted_iron`、`calacatta_gold_marble`、`perforated_brushed_aluminum`、`mossy_cobblestone_paving`、`walnut_parquet_wood`、`denim_twill_fabric`、`kintsugi_cracked_porcelain` 与 `damascus_forged_steel`），既支持由紧凑 `.rgm` 节点图谱亚秒级合成 **4K/8K 多达 11 通道 PBR 贴图**（含 **游戏场景 4 合 1 PBR 材质图集/Trim-Sheet 打包器 `rugor atlas --items ... -> atlas_manifest.json`**、**Quixel Mixer 级全通道物理多材质混合器 `rugor mix` / `mix_pbr_materials`**、**大地形平铺重复感自相关与接缝梯度审计 `rugor inspect`**、**工作室 CI 批量构建流水线 `rugor batch <dir> --out <out> -> catalog.json`**、**Look-Dev 参数扫描横向对比图工具 `rugor sweep --param node.key=v1,v2,...`**、**美术质检 `--tile-check`（`tile_2x2.png`）与 `--contact-sheet`（2×3 `contact_sheet.png`）**、**物理正确 PBR `--mipmaps` 金字塔（线性光 sRGB + 单位法线 + Toksvig 粗糙度抗闪烁）**、**8/16-bit `--normal-format gl|dx` 法线坐标系精确切换**、多随机种子 **`--variants`** 批量合成、`emissive`、`clearcoat`、`bent_normal`、`anisotropy` 与 `subsurface` 厚度），也支持通过 **`rugor from-image --tileable`** 将**任意非无缝 PNG 照片**一键提取为 100% 四方连续 PBR 材质，内置 **比特级 CSE+DNE 组合图优化器（`optimize_graph`）、技术美术逐节点剖析器（`rugor bench --res 512`）与 Mermaid/Graphviz DOT 节点图导出（`rugor graph --optimize`）**、**`rugor diff`** 语义+视觉 PSNR 对比，原生导出 **Khronos glTF 2.0 `.glb`（`KHR_materials_clearcoat` + `KHR_materials_anisotropy` + `emissiveTexture`）**、**OpenUSD `#usda 1.0` `UsdPreviewSurface`（`--usda` / `--usd`）**、**ASWF MaterialX v1.38 `.mtlx`（`--mtlx`）**、多选游戏引擎通道打包（`--pack orm|rma|unity|godot|all`）、零 CDN 交互式 HTML5 PBR 检视器（`--html`）与精简 5 工具 MCP 服务器。
 
 ---
 
-## 核心亮点与实测指标（`v1.4.28` — Apple M1，8 核 GPU / 8 核 CPU）
+## 核心亮点与实测指标（`v1.4.29` — Apple M1，8 核 GPU / 8 核 CPU）
 
-| 能力维度 | 目标预算 | **实测结果（`rugor v1.4.28`）** |
+| 能力维度 | 目标预算 | **实测结果（`rugor v1.4.29`）** |
 |---|---|---|
-| **`lite` 二进制（`release-lite`，零 GPU，多核 CPU SIMD）** | `<= 895 KB` | **`881 KB`**（`902,416 bytes`） |
-| **完整 GPU 二进制（`release-lite`，`wgpu 31` Metal/Vulkan/DX12）** | `<= 2.65 MiB` | **`2.45 MiB`**（`2,570,336 bytes`，较 `v1.4.27` 仅增 **`+80 B`**） |
-| **全通道物理材质混合器（`rugor mix`）与大地形重复感自相关审计** | 180+ 测试里程碑 | 高度优先 `mix_pbr_materials`（单位法线重归一化 `\|‖n‖-1\| < 0.02`，支持 CLI/`wasm_api`）+ `rugor inspect` `periodicity_index` 自相关与四边接缝梯度审计 |
+| **`lite` 二进制（`release-lite`，零 GPU，多核 CPU SIMD）** | `<= 835 KB`（挑战目标） | **`832 KB`**（`852,400 bytes`，较 `v1.4.28` 深度瘦身 **`-48.8 KB`**！） |
+| **完整 GPU 二进制（`release-lite`，`wgpu 31` Metal/Vulkan/DX12）** | `<= 2.65 MiB` | **`2.42 MiB`**（`2,536,768 bytes`，较 `v1.4.28` 同步缩减 **`-32.8 KB`**！） |
+| **多材质 PBR 图集 / Trim-Sheet 打包器（`rugor atlas`）** | 零偏差打包 + UV 清单 | 将 1–16 套 `.rgm`/预设拼合为全通道共享图集（`pack_material_atlas`、CLI `--items/--cols/--pack/--usda`、`wasm_api`）并输出 `atlas_manifest.json`（每象限逐像素 0 偏差 + 精确 `[0,1]²` UV） |
+| **全通道物理材质混合器（`rugor mix`）与大地形重复感自相关审计** | 185 项双模式测试 | 高度优先 `mix_pbr_materials`（单位法线重归一化 `\|‖n‖-1\| < 0.02`，支持 CLI/`wasm_api`）+ `rugor inspect` `periodicity_index` 自相关与四边接缝梯度审计 |
 | **80 算子与 30 预设双里程碑（`swirl`、`emboss`、176 测试）** | 80 算子 / 30 预设 / 175+ 测试 | 环面漩涡 `swirl`（标量\|彩色）+ 定向压花 `emboss`（`< 0.015` MAE）+ 测地线钛装甲（`381 tok`）与枯山水沙海（`267 tok`）双 `100/100` |
 | **78 算子、28 套预设与 170+ 测试里程碑（`tri_tile`、`chromatic_shift`）** | 78 算子 / 28 预设 / 170+ 测试 | 正三角晶格 `tri_tile(height\|id\|dist)` + 亚像素色散 `chromatic_shift`（`< 0.015` MAE）+ 月壤玄武岩（`345 tok`）与窑变六角瓷砖（`365 tok`）双 `100/100` |
 | **76 算子与工作室 CI `rugor batch`（`crater`、`hex_tile`、`catalog.json`）** | 76 算子 / 165+ 测试 | 环面溅射唇缘陨坑 `crater` + 精确周期六角砖 `hex_tile(height\|id\|dist)`（`< 0.015` MAE）+ `rugor batch` 目录级批量烘焙与 `catalog.json` 清单 |
@@ -55,7 +56,7 @@
 | **ASWF MaterialX v1.38 `.mtlx` 导出（`--mtlx`）** | 影视 / USD 标准 | `<open_pbr_surface>` + `<standard_surface>` + `<displacement>` + `<tiledimage>`（含 `subsurface_weight` 与 `specular_roughness_anisotropy`） |
 | **过程化节点算子库（CPU↔GPU 数值一致性 `< 0.015` MAE）** | 80 算子里程碑 | **80 个 100% 四方连续节点**（含 `swirl`、`emboss`、`tri_tile`、`chromatic_shift`、`crater`、`hex_tile`、`ripple`、`channel_mix`、`herringbone`、`dust_accumulate`、`crystal_facets`、`edge_mask`、`knurling`、`caustics`、`flow_warp`、`scales`、`shape_splatter`、`color_balance`、`tile_heal`、`marble_veins`、`gabor_noise`、`distance`、`halftone`、`height_blend`、`scratches`、`wood_grain`、`fabric_weave`、`weave`、`kuwahara`、`cracks`、`curvature_ms`、`gradient_dynamic`、`quantize`、`reaction_diffusion`、`dir_blur`、`morphology`、`hsl_adjust`、`normal_blend`、`height_to_thickness`、`spline_stroke`、`stochastic_tile`、`delight`、`height_to_bent_normal`、`multi_dir_warp`、`flood_fill_*` 等） |
 | **声明式 `.rgm` DSL Token 占用** | `< 1,000` tokens | **30 套旗舰 AAA 预设均在 `202 – 627` tokens** |
-| **跨平台 CI 与自动化测试（零警告）** | 180+ 测试 | **181/181 测试全绿**（124 项单元 + 57 项集成；Linux + macOS + Windows + `wasm32` CI + 自动化 Release 二进制） |
+| **跨平台 CI 与自动化测试（零警告）** | 185+ 测试 | **185/185 测试全绿**（126 项单元 + 59 项集成；Linux + macOS + Windows + `wasm32` CI + 自动化 Release 二进制） |
 | **MCP 协议集成** | 精简 5 工具 stdio | `rugor_describe`, `rugor_generate`（支持 DSL/预设/`image_path` 与 `usd`/`mtlx`/`html`/`normal_16bit`）, `rugor_eval`, `rugor_preview`, `rugor_patch` |
 
 ---
@@ -79,10 +80,10 @@
 ### 1. 编译双档极简二进制
 
 ```bash
-# 完整 GPU 计算版（wgpu Metal/Vulkan/DX12，100% 安全 Rust）-> ~2.45 MiB
+# 完整 GPU 计算版（wgpu Metal/Vulkan/DX12，100% 安全 Rust）-> ~2.42 MiB
 cargo build --profile release-lite --features gpu
 
-# 零 GPU 纯 CPU 多核 SIMD 轻量版 -> ~881 KB
+# 零 GPU 纯 CPU 多核 SIMD 轻量版 -> ~832 KB
 cargo build --profile release-lite --no-default-features
 ```
 
@@ -193,7 +194,7 @@ material "lacquered_carbon_emissive" {
 ```
 
 同时支持 LSP `Content-Length` 帧封装与 NDJSON JSON-RPC 2.0：
-1. `rugor_describe` — 查询全部 60 个过程化节点算子（含 `gabor_noise`、`distance`、`halftone`、`height_blend`、`scratches`、`wood_grain`、`fabric_weave`、`kuwahara`、`cracks`、`curvature_ms`、`gradient_dynamic`、`quantize`、`reaction_diffusion`、`dir_blur`、`morphology`、`hsl_adjust`、`normal_blend`、`height_to_thickness`、`spline_stroke`、`stochastic_tile`、`delight`、`height_to_bent_normal`、`multi_dir_warp`、`flood_fill_*` 与 `image_input`）、参数规格、后端状态与 17 套 AAA 预设
+1. `rugor_describe` — 查询全部 80 个过程化节点算子、参数规格、后端状态与 30 套 AAA 旗舰预设
 2. `rugor_generate` — 支持由 `.rgm` DSL、内置预设或原始 PNG 照片（`image_path` 一键 Photo-to-PBR）生成正方形与非正方形多达 11 通道 PBR 贴图、OpenUSD `.usda`、MaterialX `.mtlx`、引擎打包（`pack`）、EXR/`.glb` 及 `--html` 检视器导出
 3. `rugor_eval` — 确定性无缝与 PBR 物理审计，支持 `autofix: true` 自动修复并返回补丁后的 `.rgm` DSL
 4. `rugor_preview` — 渲染 GGX 材质球（含清漆高光与自发光）、2×2 无缝平铺图与 6/8 通道联系表

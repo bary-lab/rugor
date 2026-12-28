@@ -416,25 +416,9 @@ pub fn render_material_ball_png(maps: &PbrMaps, size: u32) -> Vec<u8> {
                 }
     };
 
-    #[cfg(target_arch = "wasm32")]
-    {
-        render_slice(0, &mut rgb);
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(h.max(1));
-        let chunk_rows = h.div_ceil(threads);
-        std::thread::scope(|scope| {
-            for (ci, slice) in rgb.chunks_mut(chunk_rows * w * 3).enumerate() {
-                let y0 = ci * chunk_rows;
-                let rf = &render_slice;
-                scope.spawn(move || rf(y0, slice));
-            }
-        });
-    }
+    crate::cpu::noise::dispatch_parallel_rows(w * 3, h, &mut rgb, &|y, row| {
+        render_slice(y as usize, row);
+    });
 
     encode_rgb8(size, size, &rgb)
 }

@@ -327,7 +327,7 @@ pub fn curve(src: &ScalarBuf, mut points: Vec<(f32, f32)>) -> ScalarBuf {
     if points.is_empty() {
         return src.clone();
     }
-    points.sort_by(|a, b| a.0.total_cmp(&b.0));
+    crate::compact_sort_by(&mut points, |a, b| a.0.total_cmp(&b.0));
     if let Some(&(first_x, first_y)) = points.first()
         && first_x > 0.0
     {
@@ -1313,7 +1313,7 @@ pub fn color_ramp(
     if stops.is_empty() {
         stops = vec![(0.0, [0.05, 0.05, 0.05]), (1.0, [0.75, 0.75, 0.75])];
     }
-    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    crate::compact_sort_by(&mut stops, |a, b| a.0.total_cmp(&b.0));
 
     let data = src
         .data

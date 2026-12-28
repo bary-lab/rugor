@@ -1781,7 +1781,7 @@ mod inner {
             "curve" => {
                 let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
                 let mut pts = node.get_curve("points");
-                pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+                crate::compact_sort_by(&mut pts, |a, b| a.0.total_cmp(&b.0));
                 if pts.is_empty() {
                     pts = vec![(0.0, 0.0), (1.0, 1.0)];
                 }
@@ -2524,7 +2524,7 @@ mod inner {
             "color_ramp" => {
                 let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
                 let mut stops = node.get_stops("stops");
-                stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+                crate::compact_sort_by(&mut stops, |a, b| a.0.total_cmp(&b.0));
                 let n = stops.len().clamp(1, 16);
                 params.u_extra[3] = n as u32;
                 for (i, &(pos, rgb)) in stops.iter().take(n).enumerate() {

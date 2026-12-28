@@ -3,8 +3,10 @@
 //! Anisotropy, Subsurface) via unified height-priority or mask weights while blending tangent-space
 //! Normal & Bent-Normal maps via exact renormalized vector interpolation (`|‖n‖ - 1| < 0.02`).
 
+use crate::audit::audit_pbr_maps;
 use crate::cpu::noise::{eval_fbm, FbmMode};
 use crate::image::{ColorBuf, NormalFormat, PbrMaps, ScalarBuf};
+use crate::json::JsonValue;
 use std::f32::consts::TAU;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,6 +344,287 @@ pub fn mix_pbr_materials(a: &PbrMaps, b: &PbrMaps, opts: &MixOptions) -> Result<
     })
 }
 
+/// Placement rectangle and normalized UV bounds for one material inside a packed PBR atlas.
+#[derive(Debug, Clone)]
+pub struct AtlasTileRect {
+    pub index: usize,
+    pub label: String,
+    pub material: String,
+    pub col: u32,
+    pub row: u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub uv_rect: [f64; 4],
+    pub score: u32,
+    pub passed: bool,
+}
+
+/// Combined multi-material PBR trim-sheet / atlas (`pack_material_atlas`).
+#[derive(Debug, Clone)]
+pub struct AtlasResult {
+    pub maps: PbrMaps,
+    pub cols: u32,
+    pub rows: u32,
+    pub tile_width: u32,
+    pub tile_height: u32,
+    pub tiles: Vec<AtlasTileRect>,
+}
+
+impl AtlasResult {
+    pub fn manifest_json(&self, files: &[String]) -> JsonValue {
+        let tile_arr: Vec<JsonValue> = self
+            .tiles
+            .iter()
+            .map(|t| {
+                JsonValue::obj(vec![
+                    ("index", JsonValue::u(t.index)),
+                    ("label", JsonValue::s(&t.label)),
+                    ("material", JsonValue::s(&t.material)),
+                    ("col", JsonValue::u(t.col as usize)),
+                    ("row", JsonValue::u(t.row as usize)),
+                    ("x", JsonValue::u(t.x as usize)),
+                    ("y", JsonValue::u(t.y as usize)),
+                    ("width", JsonValue::u(t.width as usize)),
+                    ("height", JsonValue::u(t.height as usize)),
+                    (
+                        "uv_rect",
+                        JsonValue::arr(t.uv_rect.iter().map(|&v| JsonValue::n(v)).collect()),
+                    ),
+                    ("score", JsonValue::u(t.score as usize)),
+                    ("passed", JsonValue::b(t.passed)),
+                ])
+            })
+            .collect();
+        let mut channels = vec!["albedo", "normal", "roughness", "metallic", "height", "ao"];
+        if self.maps.emissive.is_some() {
+            channels.push("emissive");
+        }
+        if self.maps.clearcoat.is_some() {
+            channels.push("clearcoat");
+        }
+        if self.maps.bent_normal.is_some() {
+            channels.push("bent_normal");
+        }
+        if self.maps.anisotropy.is_some() {
+            channels.push("anisotropy");
+        }
+        if self.maps.subsurface.is_some() {
+            channels.push("subsurface");
+        }
+        JsonValue::obj(vec![
+            ("name", JsonValue::s(&self.maps.name)),
+            ("width", JsonValue::u(self.maps.width as usize)),
+            ("height", JsonValue::u(self.maps.height_px as usize)),
+            ("cols", JsonValue::u(self.cols as usize)),
+            ("rows", JsonValue::u(self.rows as usize)),
+            ("tile_width", JsonValue::u(self.tile_width as usize)),
+            ("tile_height", JsonValue::u(self.tile_height as usize)),
+            ("normal_format", JsonValue::s(self.maps.normal_format.as_str())),
+            (
+                "channels",
+                JsonValue::arr(channels.into_iter().map(JsonValue::s).collect()),
+            ),
+            ("tiles", JsonValue::arr(tile_arr)),
+            (
+                "files",
+                JsonValue::arr(files.iter().map(JsonValue::s).collect()),
+            ),
+        ])
+    }
+}
+
+fn blit_scalar(dst: &mut ScalarBuf, src: &ScalarBuf, ox: u32, oy: u32) {
+    let dw = dst.width as usize;
+    let sw = src.width as usize;
+    for y in 0..src.height as usize {
+        let d_off = (oy as usize + y) * dw + ox as usize;
+        let s_off = y * sw;
+        dst.data[d_off..d_off + sw].copy_from_slice(&src.data[s_off..s_off + sw]);
+    }
+}
+
+fn blit_color(dst: &mut ColorBuf, src: &ColorBuf, ox: u32, oy: u32, flip_g: bool) {
+    let dw = dst.width as usize;
+    let sw = src.width as usize;
+    for y in 0..src.height as usize {
+        let d_off = (oy as usize + y) * dw + ox as usize;
+        let s_off = y * sw;
+        if !flip_g {
+            dst.data[d_off..d_off + sw].copy_from_slice(&src.data[s_off..s_off + sw]);
+        } else {
+            for x in 0..sw {
+                let p = src.data[s_off + x];
+                dst.data[d_off + x] = [p[0], 1.0 - p[1], p[2], p[3]];
+            }
+        }
+    }
+}
+
+/// Pack 1..=16 same-sized PBR materials into a unified full-channel trim-sheet / texture atlas
+/// with exact pixel-for-pixel preservation and normalized UV rectangles covering `[0, 1]^2`.
+pub fn pack_material_atlas(
+    items: &[(String, PbrMaps)],
+    cols_override: Option<u32>,
+) -> Result<AtlasResult, String> {
+    if items.is_empty() {
+        return Err("atlas requires at least 1 material item".to_string());
+    }
+    if items.len() > 16 {
+        return Err(format!("atlas supports at most 16 items (got {})", items.len()));
+    }
+    let tile_w = items[0].1.width;
+    let tile_h = items[0].1.height_px;
+    let base_fmt = items[0].1.normal_format;
+    for (label, m) in items.iter().skip(1) {
+        if m.width != tile_w || m.height_px != tile_h {
+            return Err(format!(
+                "atlas item '{label}' size {}x{} does not match tile size {}x{}",
+                m.width, m.height_px, tile_w, tile_h
+            ));
+        }
+    }
+
+    let n = items.len() as u32;
+    let cols = match cols_override {
+        Some(c) => c.clamp(1, n),
+        None => {
+            if n <= 1 {
+                1
+            } else if n <= 4 {
+                2
+            } else if n <= 9 {
+                3
+            } else {
+                4
+            }
+        }
+    };
+    let rows = n.div_ceil(cols);
+    let aw = tile_w.checked_mul(cols).ok_or("atlas width overflow")?;
+    let ah = tile_h.checked_mul(rows).ok_or("atlas height overflow")?;
+
+    let mut albedo = ColorBuf::new(aw, ah, [0.5, 0.5, 0.5, 1.0]);
+    let mut normal = ColorBuf::new(aw, ah, [0.5, 0.5, 1.0, 1.0]);
+    let mut roughness = ScalarBuf::new(aw, ah, 0.5);
+    let mut metallic = ScalarBuf::new(aw, ah, 0.0);
+    let mut height = ScalarBuf::new(aw, ah, 0.5);
+    let mut ao = ScalarBuf::new(aw, ah, 1.0);
+
+    let mut emissive = items
+        .iter()
+        .any(|(_, m)| m.emissive.is_some())
+        .then(|| ColorBuf::new(aw, ah, [0.0, 0.0, 0.0, 1.0]));
+    let mut clearcoat = items
+        .iter()
+        .any(|(_, m)| m.clearcoat.is_some())
+        .then(|| ScalarBuf::new(aw, ah, 0.0));
+    let mut bent_normal = items
+        .iter()
+        .any(|(_, m)| m.bent_normal.is_some())
+        .then(|| ColorBuf::new(aw, ah, [0.5, 0.5, 1.0, 1.0]));
+    let mut anisotropy = items
+        .iter()
+        .any(|(_, m)| m.anisotropy.is_some())
+        .then(|| ScalarBuf::new(aw, ah, 0.0));
+    let mut subsurface = items
+        .iter()
+        .any(|(_, m)| m.subsurface.is_some())
+        .then(|| ScalarBuf::new(aw, ah, 0.0));
+
+    let mut tiles = Vec::with_capacity(items.len());
+    let mut total_compute = 0.0f64;
+    let mut total_kernel = 0.0f64;
+
+    for (idx, (label, m)) in items.iter().enumerate() {
+        let col = (idx as u32) % cols;
+        let row = (idx as u32) / cols;
+        let ox = col * tile_w;
+        let oy = row * tile_h;
+        let flip_g = m.normal_format != base_fmt;
+
+        blit_color(&mut albedo, &m.albedo, ox, oy, false);
+        blit_color(&mut normal, &m.normal, ox, oy, flip_g);
+        blit_scalar(&mut roughness, &m.roughness, ox, oy);
+        blit_scalar(&mut metallic, &m.metallic, ox, oy);
+        blit_scalar(&mut height, &m.height, ox, oy);
+        blit_scalar(&mut ao, &m.ao, ox, oy);
+
+        if let (Some(dst), Some(src)) = (emissive.as_mut(), m.emissive.as_ref()) {
+            blit_color(dst, src, ox, oy, false);
+        }
+        if let (Some(dst), Some(src)) = (clearcoat.as_mut(), m.clearcoat.as_ref()) {
+            blit_scalar(dst, src, ox, oy);
+        }
+        if let (Some(dst), Some(src)) = (bent_normal.as_mut(), m.bent_normal.as_ref()) {
+            blit_color(dst, src, ox, oy, flip_g);
+        }
+        if let (Some(dst), Some(src)) = (anisotropy.as_mut(), m.anisotropy.as_ref()) {
+            blit_scalar(dst, src, ox, oy);
+        }
+        if let (Some(dst), Some(src)) = (subsurface.as_mut(), m.subsurface.as_ref()) {
+            blit_scalar(dst, src, ox, oy);
+        }
+
+        let audit = audit_pbr_maps(m);
+        total_compute += m.compute_ms;
+        total_kernel += m.kernel_ms;
+
+        let u0 = col as f64 / cols as f64;
+        let v0 = row as f64 / rows as f64;
+        let u1 = (col + 1) as f64 / cols as f64;
+        let v1 = (row + 1) as f64 / rows as f64;
+        tiles.push(AtlasTileRect {
+            index: idx,
+            label: label.clone(),
+            material: m.name.clone(),
+            col,
+            row,
+            x: ox,
+            y: oy,
+            width: tile_w,
+            height: tile_h,
+            uv_rect: [
+                (u0 * 1_000_000.0).round() / 1_000_000.0,
+                (v0 * 1_000_000.0).round() / 1_000_000.0,
+                (u1 * 1_000_000.0).round() / 1_000_000.0,
+                (v1 * 1_000_000.0).round() / 1_000_000.0,
+            ],
+            score: audit.score,
+            passed: audit.passed,
+        });
+    }
+
+    Ok(AtlasResult {
+        maps: PbrMaps {
+            name: "atlas".to_string(),
+            width: aw,
+            height_px: ah,
+            normal_format: base_fmt,
+            albedo,
+            normal,
+            roughness,
+            metallic,
+            height,
+            ao,
+            emissive,
+            clearcoat,
+            bent_normal,
+            anisotropy,
+            subsurface,
+            backend: format!("{}+atlas", items[0].1.backend),
+            compute_ms: total_compute,
+            kernel_ms: total_kernel,
+        },
+        cols,
+        rows,
+        tile_width: tile_w,
+        tile_height: tile_h,
+        tiles,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,5 +745,51 @@ mod tests {
             .unwrap();
             assert_eq!(m2.width, w);
         }
+    }
+
+    #[test]
+    fn test_pack_material_atlas_2x2_exact_pixels_and_uv_coverage() {
+        let ids = [
+            "weathered_brick",
+            "brushed_titanium",
+            "walnut_parquet_wood",
+            "hex_ceramic_mosaic",
+        ];
+        let mut items = Vec::new();
+        for id in ids {
+            let g = parse_rgm(find_preset(id).unwrap().dsl).unwrap();
+            let m = evaluate(&g, Some(64), EvalBackend::Cpu).unwrap();
+            items.push((id.to_string(), m));
+        }
+
+        let atlas = pack_material_atlas(&items, Some(2)).unwrap();
+        assert_eq!((atlas.cols, atlas.rows), (2, 2));
+        assert_eq!((atlas.maps.width, atlas.maps.height_px), (128, 128));
+        assert_eq!(atlas.tiles.len(), 4);
+        assert_eq!(atlas.tiles[0].uv_rect, [0.0, 0.0, 0.5, 0.5]);
+        assert_eq!(atlas.tiles[1].uv_rect, [0.5, 0.0, 1.0, 0.5]);
+        assert_eq!(atlas.tiles[2].uv_rect, [0.0, 0.5, 0.5, 1.0]);
+        assert_eq!(atlas.tiles[3].uv_rect, [0.5, 0.5, 1.0, 1.0]);
+        assert!(atlas.maps.clearcoat.is_some());
+
+        // Exact 0-error per-pixel verification across all 4 quadrants & all 6 core PBR channels!
+        for (idx, (_, src)) in items.iter().enumerate() {
+            let t = &atlas.tiles[idx];
+            assert_eq!(t.score, 100);
+            for y in 0..64usize {
+                for x in 0..64usize {
+                    let si = y * 64 + x;
+                    let ai = (t.y as usize + y) * 128 + (t.x as usize + x);
+                    assert_eq!(atlas.maps.albedo.data[ai], src.albedo.data[si]);
+                    assert_eq!(atlas.maps.normal.data[ai], src.normal.data[si]);
+                    assert_eq!(atlas.maps.roughness.data[ai], src.roughness.data[si]);
+                    assert_eq!(atlas.maps.metallic.data[ai], src.metallic.data[si]);
+                    assert_eq!(atlas.maps.height.data[ai], src.height.data[si]);
+                    assert_eq!(atlas.maps.ao.data[ai], src.ao.data[si]);
+                }
+            }
+        }
+        let mj = atlas.manifest_json(&["atlas_albedo.png".to_string()]);
+        assert_eq!(mj.get("tiles").unwrap().as_array().unwrap().len(), 4);
     }
 }

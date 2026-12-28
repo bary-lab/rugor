@@ -496,7 +496,7 @@ impl MaterialGraph {
             }
         }
         let mut op_histogram: Vec<(String, usize)> = op_counts.into_iter().collect();
-        op_histogram.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        crate::compact_sort_by(&mut op_histogram, |a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         let mut channels = vec![
             "albedo".to_string(),
@@ -1318,7 +1318,7 @@ pub fn diff_graphs(old: &MaterialGraph, new: &MaterialGraph) -> GraphDiff {
         .filter(|n| !old_map.contains_key(n.id.as_str()))
         .map(|n| n.id.clone())
         .collect();
-    added_nodes.sort();
+    crate::compact_sort_by(&mut added_nodes, |a, b| a.cmp(b));
 
     let mut removed_nodes: Vec<String> = old
         .nodes
@@ -1326,7 +1326,7 @@ pub fn diff_graphs(old: &MaterialGraph, new: &MaterialGraph) -> GraphDiff {
         .filter(|n| !new_map.contains_key(n.id.as_str()))
         .map(|n| n.id.clone())
         .collect();
-    removed_nodes.sort();
+    crate::compact_sort_by(&mut removed_nodes, |a, b| a.cmp(b));
 
     let mut modified_nodes = Vec::new();
     for new_n in &new.nodes {
@@ -1354,7 +1354,7 @@ pub fn diff_graphs(old: &MaterialGraph, new: &MaterialGraph) -> GraphDiff {
                     changed_params.push(format!("-{k}={ov}"));
                 }
             }
-            changed_params.sort();
+            crate::compact_sort_by(&mut changed_params, |a, b| a.cmp(b));
             if old_n.op != new_n.op || !changed_params.is_empty() {
                 modified_nodes.push(NodeChange {
                     id: new_n.id.clone(),
@@ -1537,7 +1537,7 @@ fn canonical_cse_arg(v: &ArgVal, out: &mut String) {
 
 fn canonical_cse_signature(node: &NodeDef) -> String {
     let mut pairs: Vec<(&str, &ArgVal)> = node.args.iter().map(|(k, v)| (k.as_str(), v)).collect();
-    pairs.sort_by(|a, b| a.0.cmp(b.0));
+    crate::compact_sort_by(&mut pairs, |a, b| a.0.cmp(b.0));
     let mut sig = String::with_capacity(96);
     sig.push_str(&node.op);
     sig.push('|');

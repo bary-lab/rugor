@@ -583,264 +583,167 @@ pub fn export_pbr_maps(
     let out_normal_fmt = opts.normal_format.unwrap_or(maps.normal_format);
     let flip_normal_y = out_normal_fmt != maps.normal_format;
 
+    enum EncodeTask<'a> {
+        Srgb(&'a ColorBuf),
+        Gray8(&'a [f32]),
+        Gray16(&'a [f32]),
+        Normal(NormalFormat),
+        NormalBuf(&'a ColorBuf),
+        Orm,
+        Rma,
+        Unity,
+        ExrRgb(&'a [[f32; 4]], bool),
+        ExrScalar(&'a [f32]),
+    }
+
+    let exec_task = |task: EncodeTask<'_>| -> Vec<u8> {
+        match task {
+            EncodeTask::Srgb(buf) => {
+                let mut rgb = Vec::with_capacity(n * 3);
+                for p in &buf.data {
+                    rgb.push(f32_to_u8(linear_to_srgb(p[0])));
+                    rgb.push(f32_to_u8(linear_to_srgb(p[1])));
+                    rgb.push(f32_to_u8(linear_to_srgb(p[2])));
+                }
+                png::encode_rgb8(w, h, &rgb)
+            }
+            EncodeTask::Gray8(data) => {
+                let gray: Vec<u8> = data.iter().map(|&v| f32_to_u8(v)).collect();
+                png::encode_gray8(w, h, &gray)
+            }
+            EncodeTask::Gray16(data) => {
+                let g16: Vec<u16> = data.iter().map(|&v| f32_to_u16(v)).collect();
+                png::encode_gray16(w, h, &g16)
+            }
+            EncodeTask::Normal(fmt) => encode_normal_png(maps, fmt, opts.normal_16bit),
+            EncodeTask::NormalBuf(buf) => {
+                encode_normal_buf_png(buf, flip_normal_y, opts.normal_16bit)
+            }
+            EncodeTask::Orm => encode_packed_orm_png(maps),
+            EncodeTask::Rma => encode_packed_rma_png(maps),
+            EncodeTask::Unity => encode_packed_unity_maskmap_png(maps),
+            EncodeTask::ExrRgb(data, flip) => {
+                if flip {
+                    let flipped: Vec<[f32; 4]> = data
+                        .iter()
+                        .map(|p| [p[0], (1.0 - p[1]).clamp(0.0, 1.0), p[2], p[3]])
+                        .collect();
+                    exr::encode_exr_rgb_f32(w, h, &flipped)
+                } else {
+                    exr::encode_exr_rgb_f32(w, h, data)
+                }
+            }
+            EncodeTask::ExrScalar(data) => exr::encode_exr_scalar_f32(w, h, data),
+        }
+    };
+
+    let run_jobs = |jobs: Vec<(Vec<PathBuf>, EncodeTask<'_>)>,
+                    out_files: &mut Vec<PathBuf>|
+     -> Result<(), String> {
+        let encoded: Vec<(Vec<PathBuf>, Vec<u8>)> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(jobs.len());
+            for (paths, task) in jobs {
+                handles.push((paths, s.spawn(move || exec_task(task))));
+            }
+            let mut res = Vec::with_capacity(handles.len());
+            for (paths, h) in handles {
+                let bytes = h
+                    .join()
+                    .map_err(|_| "encoder worker thread panicked".to_string())?;
+                res.push((paths, bytes));
+            }
+            Ok::<_, String>(res)
+        })?;
+        for (paths, bytes) in encoded {
+            for p in paths {
+                fs::write(&p, &bytes)
+                    .map_err(|e| format!("write {} failed: {e}", p.display()))?;
+                out_files.push(p);
+            }
+        }
+        Ok(())
+    };
+
+    let mk_job = |suffix: &str, task| (vec![out_dir.join(format!("{prefix}_{suffix}"))], task);
+
     if opts.png {
         let want_orm = opts.orm && opts.pack.want_orm();
         let want_rma = opts.orm && opts.pack.want_rma();
         let want_unity_mask = opts.orm && opts.pack.want_unity();
         let want_godot_gl_nrm = opts.pack.want_godot_gl_normal();
 
-        // Encode PNG channels in parallel using std::thread::scope!
-        let (alb_b, nrm_b, rgh_b, met_b, hgt_b, ao_b, orm_b, rma_b, mask_b, nrm_gl_b, emi_b, cc_b, bn_b, an_b, sss_b) =
-            std::thread::scope(|s| -> Result<_, String> {
-                let t_alb = s.spawn(|| {
-                    let mut rgb = Vec::with_capacity(n * 3);
-                    for p in &maps.albedo.data {
-                        rgb.push(f32_to_u8(linear_to_srgb(p[0])));
-                        rgb.push(f32_to_u8(linear_to_srgb(p[1])));
-                        rgb.push(f32_to_u8(linear_to_srgb(p[2])));
-                    }
-                    png::encode_rgb8(w, h, &rgb)
-                });
-                let t_nrm = s.spawn(|| encode_normal_png(maps, out_normal_fmt, opts.normal_16bit));
-                let t_rgh = s.spawn(|| {
-                    let gray: Vec<u8> = maps.roughness.data.iter().map(|&v| f32_to_u8(v)).collect();
-                    png::encode_gray8(w, h, &gray)
-                });
-                let t_met = s.spawn(|| {
-                    let gray: Vec<u8> = maps.metallic.data.iter().map(|&v| f32_to_u8(v)).collect();
-                    png::encode_gray8(w, h, &gray)
-                });
-                let t_hgt = s.spawn(|| {
-                    // 16-bit PNG height map for zero stair-stepping displacement!
-                    let g16: Vec<u16> = maps.height.data.iter().map(|&v| f32_to_u16(v)).collect();
-                    png::encode_gray16(w, h, &g16)
-                });
-                let t_ao = s.spawn(|| {
-                    let gray: Vec<u8> = maps.ao.data.iter().map(|&v| f32_to_u8(v)).collect();
-                    png::encode_gray8(w, h, &gray)
-                });
-                let t_orm = s.spawn(|| {
-                    if !want_orm {
-                        return Vec::new();
-                    }
-                    encode_packed_orm_png(maps)
-                });
-                let t_rma = s.spawn(|| {
-                    if !want_rma {
-                        return Vec::new();
-                    }
-                    encode_packed_rma_png(maps)
-                });
-                let t_mask = s.spawn(|| {
-                    if !want_unity_mask {
-                        return Vec::new();
-                    }
-                    encode_packed_unity_maskmap_png(maps)
-                });
-                let t_nrm_gl = s.spawn(|| {
-                    if !want_godot_gl_nrm {
-                        return Vec::new();
-                    }
-                    encode_normal_png(maps, NormalFormat::OpenGl, opts.normal_16bit)
-                });
-                let t_emi = s.spawn(|| {
-                    maps.emissive.as_ref().map(|em| {
-                        let mut rgb = Vec::with_capacity(n * 3);
-                        for p in &em.data {
-                            rgb.push(f32_to_u8(linear_to_srgb(p[0])));
-                            rgb.push(f32_to_u8(linear_to_srgb(p[1])));
-                            rgb.push(f32_to_u8(linear_to_srgb(p[2])));
-                        }
-                        png::encode_rgb8(w, h, &rgb)
-                    })
-                });
-                let t_cc = s.spawn(|| {
-                    maps.clearcoat.as_ref().map(|cc| {
-                        let gray: Vec<u8> = cc.data.iter().map(|&v| f32_to_u8(v)).collect();
-                        png::encode_gray8(w, h, &gray)
-                    })
-                });
-                let t_bn = s.spawn(|| {
-                    maps.bent_normal
-                        .as_ref()
-                        .map(|bn| encode_normal_buf_png(bn, flip_normal_y, opts.normal_16bit))
-                });
-                let t_an = s.spawn(|| {
-                    maps.anisotropy.as_ref().map(|an| {
-                        let gray: Vec<u8> = an.data.iter().map(|&v| f32_to_u8(v)).collect();
-                        png::encode_gray8(w, h, &gray)
-                    })
-                });
-                let t_sss = s.spawn(|| {
-                    maps.subsurface.as_ref().map(|sss| {
-                        let gray: Vec<u8> = sss.data.iter().map(|&v| f32_to_u8(v)).collect();
-                        png::encode_gray8(w, h, &gray)
-                    })
-                });
-
-                let join_err = |lbl: &str| format!("PNG encoder worker '{lbl}' panicked");
-                Ok((
-                    t_alb.join().map_err(|_| join_err("albedo"))?,
-                    t_nrm.join().map_err(|_| join_err("normal"))?,
-                    t_rgh.join().map_err(|_| join_err("roughness"))?,
-                    t_met.join().map_err(|_| join_err("metallic"))?,
-                    t_hgt.join().map_err(|_| join_err("height"))?,
-                    t_ao.join().map_err(|_| join_err("ao"))?,
-                    t_orm.join().map_err(|_| join_err("orm"))?,
-                    t_rma.join().map_err(|_| join_err("rma"))?,
-                    t_mask.join().map_err(|_| join_err("maskmap"))?,
-                    t_nrm_gl.join().map_err(|_| join_err("normal_gl"))?,
-                    t_emi.join().map_err(|_| join_err("emissive"))?,
-                    t_cc.join().map_err(|_| join_err("clearcoat"))?,
-                    t_bn.join().map_err(|_| join_err("bent_normal"))?,
-                    t_an.join().map_err(|_| join_err("anisotropy"))?,
-                    t_sss.join().map_err(|_| join_err("subsurface"))?,
-                ))
-            })?;
-
-        let mut write_named = |fname: String, bytes: &[u8]| -> Result<(), String> {
-            let p = out_dir.join(fname);
-            fs::write(&p, bytes).map_err(|e| format!("write {} failed: {e}", p.display()))?;
-            files.push(p);
-            Ok(())
-        };
-
-        write_named(format!("{prefix}_albedo.png"), &alb_b)?;
-        write_named(format!("{prefix}_normal.png"), &nrm_b)?;
-        write_named(format!("{prefix}_roughness.png"), &rgh_b)?;
-        write_named(format!("{prefix}_metallic.png"), &met_b)?;
-        write_named(format!("{prefix}_height.png"), &hgt_b)?;
-        write_named(format!("{prefix}_ao.png"), &ao_b)?;
+        let mut jobs: Vec<(Vec<PathBuf>, EncodeTask<'_>)> = vec![
+            mk_job("albedo.png", EncodeTask::Srgb(&maps.albedo)),
+            mk_job("normal.png", EncodeTask::Normal(out_normal_fmt)),
+            mk_job("roughness.png", EncodeTask::Gray8(&maps.roughness.data)),
+            mk_job("metallic.png", EncodeTask::Gray8(&maps.metallic.data)),
+            mk_job("height.png", EncodeTask::Gray16(&maps.height.data)),
+            mk_job("ao.png", EncodeTask::Gray8(&maps.ao.data)),
+        ];
         if want_orm {
-            write_named(format!("{prefix}_orm.png"), &orm_b)?;
-            write_named("packed_orm.png".to_string(), &orm_b)?;
+            jobs.push((
+                vec![out_dir.join(format!("{prefix}_orm.png")), out_dir.join("packed_orm.png")],
+                EncodeTask::Orm,
+            ));
         }
         if want_rma {
-            write_named(format!("{prefix}_rma.png"), &rma_b)?;
-            write_named("packed_rma.png".to_string(), &rma_b)?;
+            jobs.push((
+                vec![out_dir.join(format!("{prefix}_rma.png")), out_dir.join("packed_rma.png")],
+                EncodeTask::Rma,
+            ));
         }
         if want_unity_mask {
-            write_named(format!("{prefix}_maskmap.png"), &mask_b)?;
-            write_named("packed_maskmap.png".to_string(), &mask_b)?;
+            jobs.push((
+                vec![out_dir.join(format!("{prefix}_maskmap.png")), out_dir.join("packed_maskmap.png")],
+                EncodeTask::Unity,
+            ));
         }
         if want_godot_gl_nrm {
-            write_named(format!("{prefix}_normal_gl.png"), &nrm_gl_b)?;
+            jobs.push(mk_job("normal_gl.png", EncodeTask::Normal(NormalFormat::OpenGl)));
         }
-        if let Some(ref em_bytes) = emi_b {
-            write_named(format!("{prefix}_emissive.png"), em_bytes)?;
+        if let Some(ref em) = maps.emissive {
+            jobs.push(mk_job("emissive.png", EncodeTask::Srgb(em)));
         }
-        if let Some(ref cc_bytes) = cc_b {
-            write_named(format!("{prefix}_clearcoat.png"), cc_bytes)?;
+        if let Some(ref cc) = maps.clearcoat {
+            jobs.push(mk_job("clearcoat.png", EncodeTask::Gray8(&cc.data)));
         }
-        if let Some(ref bn_bytes) = bn_b {
-            write_named(format!("{prefix}_bent_normal.png"), bn_bytes)?;
+        if let Some(ref bn) = maps.bent_normal {
+            jobs.push(mk_job("bent_normal.png", EncodeTask::NormalBuf(bn)));
         }
-        if let Some(ref an_bytes) = an_b {
-            write_named(format!("{prefix}_anisotropy.png"), an_bytes)?;
+        if let Some(ref an) = maps.anisotropy {
+            jobs.push(mk_job("anisotropy.png", EncodeTask::Gray8(&an.data)));
         }
-        if let Some(ref sss_bytes) = sss_b {
-            write_named(format!("{prefix}_subsurface.png"), sss_bytes)?;
+        if let Some(ref sss) = maps.subsurface {
+            jobs.push(mk_job("subsurface.png", EncodeTask::Gray8(&sss.data)));
         }
+        run_jobs(jobs, &mut files)?;
     }
 
     if opts.exr {
-        let (alb_e, nrm_e, hgt_e, rgh_e, met_e, ao_e, emi_e, cc_e, bn_e, an_e, sss_e) =
-            std::thread::scope(|s| -> Result<_, String> {
-                let t1 = s.spawn(|| exr::encode_exr_rgb_f32(w, h, &maps.albedo.data));
-                let t2 = s.spawn(|| {
-                    if flip_normal_y {
-                        let flipped: Vec<[f32; 4]> = maps
-                            .normal
-                            .data
-                            .iter()
-                            .map(|p| [p[0], (1.0 - p[1]).clamp(0.0, 1.0), p[2], p[3]])
-                            .collect();
-                        exr::encode_exr_rgb_f32(w, h, &flipped)
-                    } else {
-                        exr::encode_exr_rgb_f32(w, h, &maps.normal.data)
-                    }
-                });
-                let t3 = s.spawn(|| exr::encode_exr_scalar_f32(w, h, &maps.height.data));
-                let t4 = s.spawn(|| exr::encode_exr_scalar_f32(w, h, &maps.roughness.data));
-                let t5 = s.spawn(|| exr::encode_exr_scalar_f32(w, h, &maps.metallic.data));
-                let t6 = s.spawn(|| exr::encode_exr_scalar_f32(w, h, &maps.ao.data));
-                let t7 = s.spawn(|| {
-                    maps.emissive
-                        .as_ref()
-                        .map(|em| exr::encode_exr_rgb_f32(w, h, &em.data))
-                });
-                let t8 = s.spawn(|| {
-                    maps.clearcoat
-                        .as_ref()
-                        .map(|cc| exr::encode_exr_scalar_f32(w, h, &cc.data))
-                });
-                let t9 = s.spawn(|| {
-                    maps.bent_normal
-                        .as_ref()
-                        .map(|bn| exr::encode_exr_rgb_f32(w, h, &bn.data))
-                });
-                let t10 = s.spawn(|| {
-                    maps.anisotropy
-                        .as_ref()
-                        .map(|an| exr::encode_exr_scalar_f32(w, h, &an.data))
-                });
-                let t11 = s.spawn(|| {
-                    maps.subsurface
-                        .as_ref()
-                        .map(|sss| exr::encode_exr_scalar_f32(w, h, &sss.data))
-                });
-                let join_err = |lbl: &str| format!("EXR encoder worker '{lbl}' panicked");
-                Ok((
-                    t1.join().map_err(|_| join_err("albedo"))?,
-                    t2.join().map_err(|_| join_err("normal"))?,
-                    t3.join().map_err(|_| join_err("height"))?,
-                    t4.join().map_err(|_| join_err("roughness"))?,
-                    t5.join().map_err(|_| join_err("metallic"))?,
-                    t6.join().map_err(|_| join_err("ao"))?,
-                    t7.join().map_err(|_| join_err("emissive"))?,
-                    t8.join().map_err(|_| join_err("clearcoat"))?,
-                    t9.join().map_err(|_| join_err("bent_normal"))?,
-                    t10.join().map_err(|_| join_err("anisotropy"))?,
-                    t11.join().map_err(|_| join_err("subsurface"))?,
-                ))
-            })?;
-        for (suffix, bytes) in [
-            ("albedo.exr", alb_e),
-            ("normal.exr", nrm_e),
-            ("height.exr", hgt_e),
-            ("roughness.exr", rgh_e),
-            ("metallic.exr", met_e),
-            ("ao.exr", ao_e),
-        ] {
-            let p = out_dir.join(format!("{prefix}_{suffix}"));
-            fs::write(&p, &bytes).map_err(|e| format!("write {} failed: {e}", p.display()))?;
-            files.push(p);
+        let mut jobs: Vec<(Vec<PathBuf>, EncodeTask<'_>)> = vec![
+            mk_job("albedo.exr", EncodeTask::ExrRgb(&maps.albedo.data, false)),
+            mk_job("normal.exr", EncodeTask::ExrRgb(&maps.normal.data, flip_normal_y)),
+            mk_job("height.exr", EncodeTask::ExrScalar(&maps.height.data)),
+            mk_job("roughness.exr", EncodeTask::ExrScalar(&maps.roughness.data)),
+            mk_job("metallic.exr", EncodeTask::ExrScalar(&maps.metallic.data)),
+            mk_job("ao.exr", EncodeTask::ExrScalar(&maps.ao.data)),
+        ];
+        if let Some(ref em) = maps.emissive {
+            jobs.push(mk_job("emissive.exr", EncodeTask::ExrRgb(&em.data, false)));
         }
-        if let Some(bytes) = emi_e {
-            let p = out_dir.join(format!("{prefix}_emissive.exr"));
-            fs::write(&p, &bytes).map_err(|e| format!("write {} failed: {e}", p.display()))?;
-            files.push(p);
+        if let Some(ref cc) = maps.clearcoat {
+            jobs.push(mk_job("clearcoat.exr", EncodeTask::ExrScalar(&cc.data)));
         }
-        if let Some(bytes) = cc_e {
-            let p = out_dir.join(format!("{prefix}_clearcoat.exr"));
-            fs::write(&p, &bytes).map_err(|e| format!("write {} failed: {e}", p.display()))?;
-            files.push(p);
+        if let Some(ref bn) = maps.bent_normal {
+            jobs.push(mk_job("bent_normal.exr", EncodeTask::ExrRgb(&bn.data, false)));
         }
-        if let Some(bytes) = bn_e {
-            let p = out_dir.join(format!("{prefix}_bent_normal.exr"));
-            fs::write(&p, &bytes).map_err(|e| format!("write {} failed: {e}", p.display()))?;
-            files.push(p);
+        if let Some(ref an) = maps.anisotropy {
+            jobs.push(mk_job("anisotropy.exr", EncodeTask::ExrScalar(&an.data)));
         }
-        if let Some(bytes) = an_e {
-            let p = out_dir.join(format!("{prefix}_anisotropy.exr"));
-            fs::write(&p, &bytes).map_err(|e| format!("write {} failed: {e}", p.display()))?;
-            files.push(p);
+        if let Some(ref sss) = maps.subsurface {
+            jobs.push(mk_job("subsurface.exr", EncodeTask::ExrScalar(&sss.data)));
         }
-        if let Some(bytes) = sss_e {
-            let p = out_dir.join(format!("{prefix}_subsurface.exr"));
-            fs::write(&p, &bytes).map_err(|e| format!("write {} failed: {e}", p.display()))?;
-            files.push(p);
-        }
+        run_jobs(jobs, &mut files)?;
     }
 
     if opts.glb {
@@ -1088,7 +991,7 @@ pub fn run_batch_dir(
             rgm_files.push(p);
         }
     }
-    rgm_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    crate::compact_sort_by(&mut rgm_files, |a, b| a.file_name().cmp(&b.file_name()));
     if rgm_files.is_empty() {
         return Err(format!("no .rgm files found in '{}'", input_dir.display()));
     }

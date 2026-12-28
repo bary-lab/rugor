@@ -177,94 +177,104 @@ fn err_resp(id: JsonValue, code: i64, msg: &str) -> JsonValue {
 }
 
 fn tool_schemas() -> JsonValue {
-    let schema_obj = |props: Vec<(&str, &str, &str)>, required: Vec<&str>| {
-        let prop_entries = props
-            .into_iter()
-            .map(|(k, ty, desc)| {
-                (
+    // Compact static spec format (zero static pointer tables in __DATA_CONST):
+    // `@name|required_csv|description` followed by `key|type|description` lines.
+    const SPEC: &str = "\
+@rugor_describe||List procedural ops, parameters, backend, and built-in AAA PBR presets.
+preset|string|Optional preset id to return full .rgm DSL
+@rugor_generate||Synthesize .rgm DSL, preset, or PNG photo (`image_path`) into seamless PBR maps + .glb/.mtlx/.usda/.html.
+dsl|string|Declarative .rgm DSL
+preset|string|Built-in preset id
+image_path|string|PNG photo for seamless Photo-to-PBR
+tile|boolean|Enable hex stochastic tiling for image_path (default true)
+res|integer|Target square resolution (64..8192) or WxH
+width|integer|Explicit width (64..8192)
+height|integer|Explicit height (64..8192)
+out_dir|string|Output directory
+pack|string|Channel packing: unreal|orm|rma|unity|godot|all
+exr|boolean|Export 32-bit OpenEXR
+glb|boolean|Export glTF 2.0 .glb
+html|boolean|Export offline HTML5 PBR viewer
+mtlx|boolean|Export MaterialX v1.38 .mtlx
+usd|boolean|Export OpenUSD #usda 1.0 (.usda)
+usda|boolean|Alias for usd
+normal_16bit|boolean|Export 16-bit RGB normal PNG
+normal_format|string|Normal convention: gl (+Y) or dx (-Y)
+mipmaps|boolean|Export PBR mipmap pyramid (Toksvig AA)
+tile_check|boolean|Export 2x2 seamless QA tile_2x2.png
+contact_sheet|boolean|Export 2x3 PBR QA contact_sheet.png
+@rugor_eval||Run deterministic PBR physics & seamlessness audit (autofix=true repairs DSL).
+dsl|string|Declarative .rgm DSL
+preset|string|Built-in preset id
+res|integer|Audit resolution (default 512)
+autofix|boolean|Repair issues and return fixed DSL + patches
+@rugor_preview|out_dir|Render Cook-Torrance GGX studio material ball PNG + optional 2x2 & contact sheets.
+dsl|string|Declarative .rgm DSL
+preset|string|Built-in preset id
+res|integer|Synthesis resolution (default 1024)
+size|integer|Preview size in px (default 512)
+out_dir|string|Output directory
+sheets|boolean|Also write 2x2 tiled & contact sheets
+@rugor_patch|patches|Semantically patch <node>.<param> in a .rgm graph and return updated DSL + audit.
+dsl|string|Input .rgm DSL
+preset|string|Built-in preset id
+patches|object|Map of <node>.<param> -> value
+audit|boolean|Run PBR audit after patching (default true)";
+
+    struct ToolAcc<'a> {
+        name: &'a str,
+        req_csv: &'a str,
+        desc: &'a str,
+        props: Vec<(&'a str, JsonValue)>,
+    }
+    let mut tools = Vec::new();
+    let mut cur: Option<ToolAcc<'_>> = None;
+    let flush = |tools: &mut Vec<JsonValue>, c: ToolAcc<'_>| {
+        let reqs: Vec<JsonValue> = c
+            .req_csv
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(JsonValue::s)
+            .collect();
+        tools.push(JsonValue::obj(vec![
+            ("name", JsonValue::s(c.name)),
+            ("description", JsonValue::s(c.desc)),
+            (
+                "inputSchema",
+                JsonValue::obj(vec![
+                    ("type", JsonValue::s("object")),
+                    ("properties", JsonValue::obj(c.props)),
+                    ("required", JsonValue::arr(reqs)),
+                ]),
+            ),
+        ]));
+    };
+    for line in SPEC.lines() {
+        if let Some(rest) = line.strip_prefix('@') {
+            if let Some(prev) = cur.take() {
+                flush(&mut tools, prev);
+            }
+            let mut it = rest.splitn(3, '|');
+            if let (Some(name), Some(req_csv), Some(desc)) = (it.next(), it.next(), it.next()) {
+                cur = Some(ToolAcc { name, req_csv, desc, props: Vec::new() });
+            }
+        } else if let Some(ref mut acc) = cur {
+            let mut it = line.splitn(3, '|');
+            if let (Some(k), Some(ty), Some(d)) = (it.next(), it.next(), it.next()) {
+                acc.props.push((
                     k,
                     JsonValue::obj(vec![
                         ("type", JsonValue::s(ty)),
-                        ("description", JsonValue::s(desc)),
+                        ("description", JsonValue::s(d)),
                     ]),
-                )
-            })
-            .collect();
-        JsonValue::obj(vec![
-            ("type", JsonValue::s("object")),
-            ("properties", JsonValue::obj(prop_entries)),
-            (
-                "required",
-                JsonValue::arr(required.into_iter().map(JsonValue::s).collect()),
-            ),
-        ])
-    };
-
-    JsonValue::arr(vec![
-        JsonValue::obj(vec![
-            ("name", JsonValue::s("rugor_describe")),
-            ("description", JsonValue::s("List procedural node ops, parameters, backend capability, and built-in AAA PBR presets (optionally returning full .rgm DSL for a named preset).")),
-            ("inputSchema", schema_obj(vec![("preset", "string", "Optional preset id to return full .rgm DSL")], vec![])),
-        ]),
-        JsonValue::obj(vec![
-            ("name", JsonValue::s("rugor_generate")),
-            ("description", JsonValue::s("Evaluate a .rgm DSL material graph, built-in preset, or external PNG photo (`image_path` -> Photo-to-PBR via Deliot-Heitz stochastic tiling + delighting) at 64..8192 square or trim-sheet resolution on GPU/CPU and export 6-to-9-channel PNG/EXR, ORM/MaskMap, MaterialX .mtlx, HTML5 inspector, and glTF .glb.")),
-            ("inputSchema", schema_obj(vec![
-                ("dsl", "string", "Declarative .rgm material DSL"),
-                ("preset", "string", "Built-in preset id (if dsl omitted)"),
-                ("image_path", "string", "External PNG photo path for automatic seamless Photo-to-PBR extraction"),
-                ("tile", "boolean", "Enable Deliot-Heitz hex stochastic tiling when image_path is set (default true)"),
-                ("res", "integer", "Target square resolution (e.g. 1024, 2048, 4096) or WxH string"),
-                ("width", "integer", "Optional explicit width for non-square trim sheets (64..8192)"),
-                ("height", "integer", "Optional explicit height for non-square trim sheets (64..8192)"),
-                ("out_dir", "string", "Output directory for exported maps"),
-                ("pack", "string", "Target engine channel packing: unreal (ORM), unity (MaskMap), godot, all"),
-                ("exr", "boolean", "Also export 32-bit float OpenEXR channels"),
-                ("glb", "boolean", "Also export Khronos glTF 2.0 material sphere .glb"),
-                ("html", "boolean", "Also export zero-CDN interactive HTML5 PBR inspector (*_viewer.html)"),
-                ("mtlx", "boolean", "Also export ASWF MaterialX v1.38 .mtlx XML (OpenPBR + Standard Surface)"),
-                ("usd", "boolean", "Also export OpenUSD #usda 1.0 UsdPreviewSurface material + ShaderBall (.usda; alias: usda)"),
-                ("usda", "boolean", "Alias for usd: export OpenUSD #usda 1.0 UsdPreviewSurface material (.usda)"),
-                ("normal_16bit", "boolean", "Export 16-bit RGB PNG tangent-space normals to eliminate specular banding"),
-                ("normal_format", "string", "Optional normal map green-channel convention: gl (+Y OpenGL/glTF) or dx (-Y DirectX/Unreal)"),
-                ("mipmaps", "boolean", "Also export physically-based PBR mipmap pyramid (linear sRGB + unit normals + Toksvig roughness) into mipmaps/"),
-                ("tile_check", "boolean", "Also export exact 2x2 seamless tiling QA image (tile_2x2.png)"),
-                ("contact_sheet", "boolean", "Also export 2x3 6-channel PBR QA overview (contact_sheet.png)"),
-            ], vec![])),
-        ]),
-        JsonValue::obj(vec![
-            ("name", JsonValue::s("rugor_eval")),
-            ("description", JsonValue::s("Run deterministic PBR physics & seamlessness audit (seam MSE, normal unit length & +Z, albedo range, GGX roughness floor). Set autofix=true to repair DSL and verify 100/100 score.")),
-            ("inputSchema", schema_obj(vec![
-                ("dsl", "string", "Declarative .rgm material DSL"),
-                ("preset", "string", "Built-in preset id (if dsl omitted)"),
-                ("res", "integer", "Audit resolution (default 512)"),
-                ("autofix", "boolean", "Repair detected issues and return fixed .rgm DSL + patches"),
-            ], vec![])),
-        ]),
-        JsonValue::obj(vec![
-            ("name", JsonValue::s("rugor_preview")),
-            ("description", JsonValue::s("Render Cook-Torrance GGX raytraced studio material ball PNG, plus optional 2x2 seamless tiling sheet and 6-channel contact sheet.")),
-            ("inputSchema", schema_obj(vec![
-                ("dsl", "string", "Declarative .rgm material DSL"),
-                ("preset", "string", "Built-in preset id (if dsl omitted)"),
-                ("res", "integer", "Texture synthesis resolution (default 1024)"),
-                ("size", "integer", "Preview image size in pixels (default 512)"),
-                ("out_dir", "string", "Output directory for preview PNGs"),
-                ("sheets", "boolean", "Also write 2x2 tiled sheet & 6-channel contact sheet"),
-            ], vec!["out_dir"])),
-        ]),
-        JsonValue::obj(vec![
-            ("name", JsonValue::s("rugor_patch")),
-            ("description", JsonValue::s("Semantically patch node parameters, colors, resolution, or seed in a .rgm graph (e.g. {\"bricks.damage\":\"0.35\", \"seed\":\"99\"}) and return updated DSL + audit score.")),
-            ("inputSchema", schema_obj(vec![
-                ("dsl", "string", "Input .rgm DSL (or use preset)"),
-                ("preset", "string", "Built-in preset id (if dsl omitted)"),
-                ("patches", "object", "Key-value map of <node>.<param> -> value"),
-                ("audit", "boolean", "Run PBR audit after patching (default true)"),
-            ], vec!["patches"])),
-        ]),
-    ])
+                ));
+            }
+        }
+    }
+    if let Some(prev) = cur {
+        flush(&mut tools, prev);
+    }
+    JsonValue::arr(tools)
 }
 
 fn load_dsl_from_args(args: &JsonValue) -> Result<String, String> {

@@ -132,7 +132,7 @@ pub fn profile_cpu_dims(
         })
         .collect();
     let mut hotspots = nodes.clone();
-    hotspots.sort_by(|a, b| b.ms.total_cmp(&a.ms));
+    crate::compact_sort_by(&mut hotspots, |a, b| b.ms.total_cmp(&a.ms));
     hotspots.truncate(5);
 
     let mpix = (w as f64 * h as f64) / 1_000_000.0;

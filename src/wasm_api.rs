@@ -17,7 +17,7 @@ use crate::export::{
 use crate::image::{f32_to_u16, f32_to_u8, linear_to_srgb, NormalFormat};
 use crate::json::JsonValue;
 use crate::mipmap::generate_pbr_mipmaps;
-use crate::mix::{mix_pbr_materials, MixMaskMode, MixOptions};
+use crate::mix::{mix_pbr_materials, pack_material_atlas, MixMaskMode, MixOptions};
 use crate::preview::render_material_ball_png;
 use crate::{evaluate, EvalBackend};
 
@@ -455,6 +455,78 @@ pub fn mix_dsl_preview_png_bytes(
     Ok(render_material_ball_png(&mixed, preview_size.clamp(64, 1024)))
 }
 
+/// Pack 1..=16 `.rgm` DSL materials in memory into a PBR trim-sheet / atlas and return the JSON
+/// manifest containing pixel rects, normalized UV bounds, channels, and per-tile audit scores.
+pub fn pack_atlas_manifest_json(
+    dsls: &[&str],
+    res: u32,
+    cols: Option<u32>,
+) -> Result<String, String> {
+    let r = res.clamp(64, 1024);
+    let mut items = Vec::with_capacity(dsls.len());
+    for (idx, dsl) in dsls.iter().enumerate() {
+        let g = parse_rgm(dsl)?;
+        let m = evaluate(&g, Some(r), EvalBackend::Auto)?;
+        items.push((format!("tile_{idx}"), m));
+    }
+    let atlas = pack_material_atlas(&items, cols)?;
+    Ok(atlas.manifest_json(&[]).to_json_pretty())
+}
+
+/// Pack 1..=16 `.rgm` DSL materials in memory into a PBR atlas and encode one channel
+/// (`albedo|normal|roughness|metallic|height|ao`) as PNG bytes.
+pub fn pack_atlas_channel_png_bytes(
+    dsls: &[&str],
+    res: u32,
+    cols: Option<u32>,
+    channel: &str,
+) -> Result<Vec<u8>, String> {
+    let r = res.clamp(64, 1024);
+    let mut items = Vec::with_capacity(dsls.len());
+    for (idx, dsl) in dsls.iter().enumerate() {
+        let g = parse_rgm(dsl)?;
+        let m = evaluate(&g, Some(r), EvalBackend::Auto)?;
+        items.push((format!("tile_{idx}"), m));
+    }
+    let atlas = pack_material_atlas(&items, cols)?;
+    let (w, h) = (atlas.maps.width, atlas.maps.height_px);
+    match channel.trim().to_ascii_lowercase().as_str() {
+        "albedo" => {
+            let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+            for p in &atlas.maps.albedo.data {
+                rgb.push(f32_to_u8(linear_to_srgb(p[0])));
+                rgb.push(f32_to_u8(linear_to_srgb(p[1])));
+                rgb.push(f32_to_u8(linear_to_srgb(p[2])));
+            }
+            Ok(png::encode_rgb8(w, h, &rgb))
+        }
+        "normal" => Ok(encode_normal_png(&atlas.maps, atlas.maps.normal_format, false)),
+        "roughness" => Ok(png::encode_gray8(
+            w,
+            h,
+            &atlas.maps.roughness.data.iter().map(|&v| f32_to_u8(v)).collect::<Vec<u8>>(),
+        )),
+        "metallic" => Ok(png::encode_gray8(
+            w,
+            h,
+            &atlas.maps.metallic.data.iter().map(|&v| f32_to_u8(v)).collect::<Vec<u8>>(),
+        )),
+        "height" => Ok(png::encode_gray16(
+            w,
+            h,
+            &atlas.maps.height.data.iter().map(|&v| f32_to_u16(v)).collect::<Vec<u16>>(),
+        )),
+        "ao" => Ok(png::encode_gray8(
+            w,
+            h,
+            &atlas.maps.ao.data.iter().map(|&v| f32_to_u8(v)).collect::<Vec<u8>>(),
+        )),
+        other => Err(format!(
+            "unknown atlas channel '{other}' (expected albedo|normal|roughness|metallic|height|ao)"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -579,5 +651,22 @@ mod tests {
         assert!(mix_j.get("audit").is_some() && mix_j.get("tiling").is_some());
         let mix_p = mix_dsl_preview_png_bytes(dsl, dsl_b, "noise", 0.4, 3.0, 64, 64).unwrap();
         assert_eq!(&mix_p[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    }
+
+    #[test]
+    fn test_wasm_api_pack_atlas_2x2_and_channels() {
+        let a = find_preset("brushed_titanium").unwrap().dsl;
+        let b = find_preset("weathered_brick").unwrap().dsl;
+        let c = find_preset("walnut_parquet_wood").unwrap().dsl;
+        let d = find_preset("hex_ceramic_mosaic").unwrap().dsl;
+        let mj = parse_json(&pack_atlas_manifest_json(&[a, b, c, d], 64, Some(2)).unwrap()).unwrap();
+        assert_eq!(mj.get("width").unwrap().as_u64(), Some(128));
+        assert_eq!(mj.get("height").unwrap().as_u64(), Some(128));
+        assert_eq!(mj.get("tiles").unwrap().as_array().unwrap().len(), 4);
+        for ch in ["albedo", "normal", "roughness", "metallic", "height", "ao"] {
+            let bytes = pack_atlas_channel_png_bytes(&[a, b, c, d], 64, Some(2), ch).unwrap();
+            assert_eq!(&bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        }
+        assert!(pack_atlas_channel_png_bytes(&[a, b], 64, Some(2), "bogus").is_err());
     }
 }

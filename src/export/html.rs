@@ -3,7 +3,7 @@
 //! with real-time interactive relighting (3D sphere & tiled plane), 1x1/2x2 tiling toggle, and channel inspector.
 
 use crate::export::png::{encode_gray8, encode_rgb8};
-use crate::image::{f32_to_u8, linear_to_srgb, NormalFormat, PbrMaps};
+use crate::image::{f32_to_u8, linear_to_srgb, ColorBuf, NormalFormat, PbrMaps};
 
 fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -49,30 +49,66 @@ fn downsample_dims(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
     }
 }
 
-fn rgb_data_uri(src_w: u32, src_h: u32, max_dim: u32, f: impl Fn(usize) -> [u8; 3]) -> String {
-    let (ow, oh) = downsample_dims(src_w, src_h, max_dim);
-    let mut buf = Vec::with_capacity((ow as usize) * (oh as usize) * 3);
-    for y in 0..oh {
-        let sy = ((y as u64 * src_h as u64) / oh as u64) as usize;
-        for x in 0..ow {
-            let sx = ((x as u64 * src_w as u64) / ow as u64) as usize;
-            buf.extend_from_slice(&f(sy * src_w as usize + sx));
-        }
-    }
-    format!("data:image/png;base64,{}", base64_encode(&encode_rgb8(ow, oh, &buf)))
+enum UriSrc<'a> {
+    Srgb(&'a ColorBuf),
+    Normal(&'a ColorBuf, bool),
+    Gray(&'a [f32]),
+    Orm(&'a PbrMaps),
+    SolidRgb([u8; 3]),
+    SolidGray(u8),
 }
 
-fn gray_data_uri(src_w: u32, src_h: u32, max_dim: u32, f: impl Fn(usize) -> u8) -> String {
+fn encode_data_uri(src_w: u32, src_h: u32, max_dim: u32, src: UriSrc<'_>) -> String {
     let (ow, oh) = downsample_dims(src_w, src_h, max_dim);
-    let mut buf = Vec::with_capacity((ow as usize) * (oh as usize));
-    for y in 0..oh {
-        let sy = ((y as u64 * src_h as u64) / oh as u64) as usize;
-        for x in 0..ow {
-            let sx = ((x as u64 * src_w as u64) / ow as u64) as usize;
-            buf.push(f(sy * src_w as usize + sx));
+    let bytes = match src {
+        UriSrc::Gray(data) => {
+            let mut buf = Vec::with_capacity((ow as usize) * (oh as usize));
+            for y in 0..oh {
+                let sy = ((y as u64 * src_h as u64) / oh as u64) as usize;
+                for x in 0..ow {
+                    let sx = ((x as u64 * src_w as u64) / ow as u64) as usize;
+                    buf.push(f32_to_u8(data[sy * src_w as usize + sx]));
+                }
+            }
+            encode_gray8(ow, oh, &buf)
         }
-    }
-    format!("data:image/png;base64,{}", base64_encode(&encode_gray8(ow, oh, &buf)))
+        UriSrc::SolidGray(v) => encode_gray8(ow, oh, &vec![v; (ow * oh) as usize]),
+        other => {
+            let mut buf = Vec::with_capacity((ow as usize) * (oh as usize) * 3);
+            for y in 0..oh {
+                let sy = ((y as u64 * src_h as u64) / oh as u64) as usize;
+                for x in 0..ow {
+                    let sx = ((x as u64 * src_w as u64) / ow as u64) as usize;
+                    let i = sy * src_w as usize + sx;
+                    let px = match other {
+                        UriSrc::Srgb(c) => {
+                            let p = c.data[i];
+                            [
+                                f32_to_u8(linear_to_srgb(p[0])),
+                                f32_to_u8(linear_to_srgb(p[1])),
+                                f32_to_u8(linear_to_srgb(p[2])),
+                            ]
+                        }
+                        UriSrc::Normal(c, flip_y) => {
+                            let p = c.data[i];
+                            let g = if flip_y { 1.0 - p[1] } else { p[1] };
+                            [f32_to_u8(p[0]), f32_to_u8(g), f32_to_u8(p[2])]
+                        }
+                        UriSrc::Orm(m) => [
+                            f32_to_u8(m.ao.data[i]),
+                            f32_to_u8(m.roughness.data[i]),
+                            f32_to_u8(m.metallic.data[i]),
+                        ],
+                        UriSrc::SolidRgb(rgb) => rgb,
+                        _ => [0, 0, 0],
+                    };
+                    buf.extend_from_slice(&px);
+                }
+            }
+            encode_rgb8(ow, oh, &buf)
+        }
+    };
+    format!("data:image/png;base64,{}", base64_encode(&bytes))
 }
 
 /// Generate a completely self-contained zero-CDN HTML5 interactive PBR material viewer.
@@ -81,51 +117,23 @@ pub fn encode_html_viewer(maps: &PbrMaps, max_tex_res: u32) -> String {
     let h = maps.height_px;
     let flip_y = maps.normal_format == NormalFormat::DirectX;
 
-    let alb_uri = rgb_data_uri(w, h, max_tex_res, |i| {
-        let c = maps.albedo.data[i];
-        [
-            f32_to_u8(linear_to_srgb(c[0])),
-            f32_to_u8(linear_to_srgb(c[1])),
-            f32_to_u8(linear_to_srgb(c[2])),
-        ]
-    });
-    let nrm_uri = rgb_data_uri(w, h, max_tex_res, |i| {
-        let c = maps.normal.data[i];
-        let g = if flip_y { 1.0 - c[1] } else { c[1] };
-        [f32_to_u8(c[0]), f32_to_u8(g), f32_to_u8(c[2])]
-    });
-    let rgh_uri = gray_data_uri(w, h, max_tex_res, |i| f32_to_u8(maps.roughness.data[i]));
-    let met_uri = gray_data_uri(w, h, max_tex_res, |i| f32_to_u8(maps.metallic.data[i]));
-    let hgt_uri = gray_data_uri(w, h, max_tex_res, |i| f32_to_u8(maps.height.data[i]));
-    let ao_uri = gray_data_uri(w, h, max_tex_res, |i| f32_to_u8(maps.ao.data[i]));
-    let orm_uri = rgb_data_uri(w, h, max_tex_res, |i| {
-        [
-            f32_to_u8(maps.ao.data[i]),
-            f32_to_u8(maps.roughness.data[i]),
-            f32_to_u8(maps.metallic.data[i]),
-        ]
-    });
-
+    let alb_uri = encode_data_uri(w, h, max_tex_res, UriSrc::Srgb(&maps.albedo));
+    let nrm_uri = encode_data_uri(w, h, max_tex_res, UriSrc::Normal(&maps.normal, flip_y));
+    let rgh_uri = encode_data_uri(w, h, max_tex_res, UriSrc::Gray(&maps.roughness.data));
+    let met_uri = encode_data_uri(w, h, max_tex_res, UriSrc::Gray(&maps.metallic.data));
+    let hgt_uri = encode_data_uri(w, h, max_tex_res, UriSrc::Gray(&maps.height.data));
+    let ao_uri = encode_data_uri(w, h, max_tex_res, UriSrc::Gray(&maps.ao.data));
+    let orm_uri = encode_data_uri(w, h, max_tex_res, UriSrc::Orm(maps));
     let emi_uri = maps
         .emissive
         .as_ref()
-        .map(|em| {
-            rgb_data_uri(w, h, max_tex_res, |i| {
-                let c = em.data[i];
-                [
-                    f32_to_u8(linear_to_srgb(c[0])),
-                    f32_to_u8(linear_to_srgb(c[1])),
-                    f32_to_u8(linear_to_srgb(c[2])),
-                ]
-            })
-        })
-        .unwrap_or_else(|| rgb_data_uri(2, 2, 2, |_| [0, 0, 0]));
-
+        .map(|em| encode_data_uri(w, h, max_tex_res, UriSrc::Srgb(em)))
+        .unwrap_or_else(|| encode_data_uri(2, 2, 2, UriSrc::SolidRgb([0, 0, 0])));
     let cc_uri = maps
         .clearcoat
         .as_ref()
-        .map(|cc| gray_data_uri(w, h, max_tex_res, |i| f32_to_u8(cc.data[i])))
-        .unwrap_or_else(|| gray_data_uri(2, 2, 2, |_| 0));
+        .map(|cc| encode_data_uri(w, h, max_tex_res, UriSrc::Gray(&cc.data)))
+        .unwrap_or_else(|| encode_data_uri(2, 2, 2, UriSrc::SolidGray(0)));
 
     let title = html_escape(&maps.name);
     let has_em = if maps.emissive.is_some() { "true" } else { "false" };
@@ -163,54 +171,54 @@ input[type=range]{{width:100%;accent-color:var(--accent)}}
 </head>
 <body>
 <aside>
-  <div>
-    <h1>{title}</h1>
-    <div class="meta">Rugor {ver} · {w}×{h} · {nf} · {backend}</div>
-  </div>
-  <div class="grp">
-    <div class="lbl">Geometry</div>
-    <div class="btns">
-      <button id="g-sphere" class="on" onclick="setGeom(0)">3D Sphere</button>
-      <button id="g-plane" onclick="setGeom(1)">Tiled Plane</button>
-    </div>
-  </div>
-  <div class="grp">
-    <div class="lbl">Channel View</div>
-    <div class="btns">
-      <button id="c-0" class="on" onclick="setCh(0)">PBR Lit</button>
-      <button id="c-1" onclick="setCh(1)">Albedo</button>
-      <button id="c-2" onclick="setCh(2)">Normal</button>
-      <button id="c-3" onclick="setCh(3)">Roughness</button>
-      <button id="c-4" onclick="setCh(4)">Metallic</button>
-      <button id="c-5" onclick="setCh(5)">Height</button>
-      <button id="c-6" onclick="setCh(6)">AO</button>
-      <button id="c-7" onclick="setCh(7)">Emissive</button>
-      <button id="c-8" onclick="setCh(8)">Clearcoat</button>
-    </div>
-  </div>
-  <div class="grp">
-    <div class="lbl">Tiling</div>
-    <div class="btns">
-      <button id="t-1" class="on" onclick="setTile(1)">1×1</button>
-      <button id="t-2" onclick="setTile(2)">2×2 Seamless</button>
-    </div>
-  </div>
-  <div class="grp">
-    <div class="lbl">Lighting &amp; Material</div>
-    <label class="sl"><span>Light Azimuth<b id="v-az">38°</b></span><input id="az" type="range" min="-180" max="180" value="38"/></label>
-    <label class="sl"><span>Light Elevation<b id="v-el">42°</b></span><input id="el" type="range" min="5" max="88" value="42"/></label>
-    <label class="sl"><span>Exposure<b id="v-ex">1.15</b></span><input id="ex" type="range" min="0.4" max="2.4" step="0.05" value="1.15"/></label>
-    <label class="sl"><span>Normal Scale<b id="v-ns">1.00</b></span><input id="ns" type="range" min="0.0" max="2.5" step="0.05" value="1.00"/></label>
-  </div>
+<div>
+<h1>{title}</h1>
+<div class="meta">Rugor {ver} · {w}×{h} · {nf} · {backend}</div>
+</div>
+<div class="grp">
+<div class="lbl">Geometry</div>
+<div class="btns">
+<button id="g-sphere" class="on" onclick="setGeom(0)">3D Sphere</button>
+<button id="g-plane" onclick="setGeom(1)">Tiled Plane</button>
+</div>
+</div>
+<div class="grp">
+<div class="lbl">Channel View</div>
+<div class="btns">
+<button id="c-0" class="on" onclick="setCh(0)">PBR Lit</button>
+<button id="c-1" onclick="setCh(1)">Albedo</button>
+<button id="c-2" onclick="setCh(2)">Normal</button>
+<button id="c-3" onclick="setCh(3)">Roughness</button>
+<button id="c-4" onclick="setCh(4)">Metallic</button>
+<button id="c-5" onclick="setCh(5)">Height</button>
+<button id="c-6" onclick="setCh(6)">AO</button>
+<button id="c-7" onclick="setCh(7)">Emissive</button>
+<button id="c-8" onclick="setCh(8)">Clearcoat</button>
+</div>
+</div>
+<div class="grp">
+<div class="lbl">Tiling</div>
+<div class="btns">
+<button id="t-1" class="on" onclick="setTile(1)">1×1</button>
+<button id="t-2" onclick="setTile(2)">2×2 Seamless</button>
+</div>
+</div>
+<div class="grp">
+<div class="lbl">Lighting &amp; Material</div>
+<label class="sl"><span>Light Azimuth<b id="v-az">38°</b></span><input id="az" type="range" min="-180" max="180" value="38"/></label>
+<label class="sl"><span>Light Elevation<b id="v-el">42°</b></span><input id="el" type="range" min="5" max="88" value="42"/></label>
+<label class="sl"><span>Exposure<b id="v-ex">1.15</b></span><input id="ex" type="range" min="0.4" max="2.4" step="0.05" value="1.15"/></label>
+<label class="sl"><span>Normal Scale<b id="v-ns">1.00</b></span><input id="ns" type="range" min="0.0" max="2.5" step="0.05" value="1.00"/></label>
+</div>
 </aside>
 <main>
-  <canvas id="cv"></canvas>
-  <div class="hud">Drag canvas to orbit light/view · Zero-CDN offline WebGL2 GGX PBR Inspector</div>
+<canvas id="cv"></canvas>
+<div class="hud">Drag canvas to orbit light/view · Zero-CDN offline WebGL2 GGX PBR Inspector</div>
 </main>
 <script>
 const MAPS={{
-  albedo:"{alb_uri}",normal:"{nrm_uri}",roughness:"{rgh_uri}",metallic:"{met_uri}",
-  height:"{hgt_uri}",ao:"{ao_uri}",orm:"{orm_uri}",emissive:"{emi_uri}",clearcoat:"{cc_uri}"
+albedo:"{alb_uri}",normal:"{nrm_uri}",roughness:"{rgh_uri}",metallic:"{met_uri}",
+height:"{hgt_uri}",ao:"{ao_uri}",orm:"{orm_uri}",emissive:"{emi_uri}",clearcoat:"{cc_uri}"
 }};
 const HAS_EM={has_em},HAS_CC={has_cc};
 const S={{geom:0,ch:0,tile:1,az:38,el:42,ex:1.15,ns:1.0,rotX:0.0,rotY:0.0}};
@@ -218,22 +226,22 @@ function setGeom(g){{S.geom=g;['g-sphere','g-plane'].forEach((id,i)=>document.ge
 function setCh(c){{S.ch=c;for(let i=0;i<=8;i++)document.getElementById('c-'+i).classList.toggle('on',i===c);draw();}}
 function setTile(t){{S.tile=t;document.getElementById('t-1').classList.toggle('on',t===1);document.getElementById('t-2').classList.toggle('on',t===2);draw();}}
 ['az','el','ex','ns'].forEach(k=>{{
-  const el=document.getElementById(k);
-  el.addEventListener('input',()=>{{
-    S[k]=parseFloat(el.value);
-    document.getElementById('v-'+k).textContent=(k==='az'||k==='el')?S[k].toFixed(0)+'°':S[k].toFixed(2);
-    draw();
-  }});
+const el=document.getElementById(k);
+el.addEventListener('input',()=>{{
+S[k]=parseFloat(el.value);
+document.getElementById('v-'+k).textContent=(k==='az'||k==='el')?S[k].toFixed(0)+'°':S[k].toFixed(2);
+draw();
+}});
 }});
 const cv=document.getElementById('cv');
 let dragging=false,lx=0,ly=0;
 cv.addEventListener('pointerdown',e=>{{dragging=true;lx=e.clientX;ly=e.clientY;cv.setPointerCapture(e.pointerId);}});
 cv.addEventListener('pointerup',()=>{{dragging=false;}});
 cv.addEventListener('pointermove',e=>{{
-  if(!dragging)return;
-  const dx=e.clientX-lx,dy=e.clientY-ly;lx=e.clientX;ly=e.clientY;
-  S.rotY+=dx*0.008;S.rotX=Math.max(-1.2,Math.min(1.2,S.rotX+dy*0.008));
-  draw();
+if(!dragging)return;
+const dx=e.clientX-lx,dy=e.clientY-ly;lx=e.clientX;ly=e.clientY;
+S.rotY+=dx*0.008;S.rotX=Math.max(-1.2,Math.min(1.2,S.rotX+dy*0.008));
+draw();
 }});
 const gl=cv.getContext('webgl2')||cv.getContext('webgl');
 let prog,tex={{}},ready=0;
@@ -249,132 +257,131 @@ vec3 srgb2lin(vec3 c){{return pow(max(c,vec3(0.0)),vec3(2.2));}}
 vec3 lin2srgb(vec3 c){{return pow(clamp(c,0.0,1.0),vec3(1.0/2.2));}}
 vec3 aces(vec3 x){{return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}}
 vec3 envLight(vec3 d,float r){{
-  float st=clamp(d.y*0.5+0.5,0.0,1.0);
-  vec3 e=mix(vec3(0.06,0.065,0.075),vec3(0.28,0.31,0.36),st);
-  float sh=clamp(1.0-r,0.05,1.0);
-  float pw=4.0+sh*sh*48.0;
-  e+=vec3(3.0,2.85,2.6)*pow(max(dot(d,normalize(vec3(0.6,0.65,0.45))),0.0),pw)*(0.35+0.65*sh);
-  e+=vec3(1.1,1.3,1.6)*pow(max(dot(d,normalize(vec3(-0.75,0.4,0.5))),0.0),pw*0.6)*(0.3+0.7*sh);
-  e+=vec3(2.0,2.05,2.2)*pow(max(dot(d,normalize(vec3(0.0,0.95,0.3))),0.0),pw*0.8)*(0.25+0.75*sh);
-  return e;
+float st=clamp(d.y*0.5+0.5,0.0,1.0);
+vec3 e=mix(vec3(0.06,0.065,0.075),vec3(0.28,0.31,0.36),st);
+float sh=clamp(1.0-r,0.05,1.0);
+float pw=4.0+sh*sh*48.0;
+e+=vec3(3.0,2.85,2.6)*pow(max(dot(d,normalize(vec3(0.6,0.65,0.45))),0.0),pw)*(0.35+0.65*sh);
+e+=vec3(1.1,1.3,1.6)*pow(max(dot(d,normalize(vec3(-0.75,0.4,0.5))),0.0),pw*0.6)*(0.3+0.7*sh);
+e+=vec3(2.0,2.05,2.2)*pow(max(dot(d,normalize(vec3(0.0,0.95,0.3))),0.0),pw*0.8)*(0.25+0.75*sh);
+return e;
 }}
 vec3 ggx(vec3 N,vec3 V,vec3 L,vec3 lc,vec3 alb,float r,float m){{
-  float ndl=max(dot(N,L),0.0);if(ndl<=1e-4)return vec3(0.0);
-  float ndv=max(dot(N,V),1e-4);vec3 H=normalize(V+L);
-  float ndh=max(dot(N,H),0.0);float hdv=max(dot(H,V),0.0);
-  float a=r*r;float a2=a*a;float d=ndh*ndh*(a2-1.0)+1.0;
-  float D=a2/max(PI*d*d,1e-5);
-  float k=(r+1.0)*(r+1.0)*0.125;
-  float G=(ndv/(ndv*(1.0-k)+k))*(ndl/(ndl*(1.0-k)+k));
-  vec3 F0=mix(vec3(0.04),alb,m);
-  vec3 F=F0+(1.0-F0)*pow(1.0-hdv,5.0);
-  vec3 spec=F*(D*G/max(4.0*ndv*ndl,1e-5));
-  vec3 diff=(1.0-F)*(1.0-m)*alb/PI;
-  return (diff+spec)*lc*ndl;
+float ndl=max(dot(N,L),0.0);if(ndl<=1e-4)return vec3(0.0);
+float ndv=max(dot(N,V),1e-4);vec3 H=normalize(V+L);
+float ndh=max(dot(N,H),0.0);float hdv=max(dot(H,V),0.0);
+float a=r*r;float a2=a*a;float d=ndh*ndh*(a2-1.0)+1.0;
+float D=a2/max(PI*d*d,1e-5);
+float k=(r+1.0)*(r+1.0)*0.125;
+float G=(ndv/(ndv*(1.0-k)+k))*(ndl/(ndl*(1.0-k)+k));
+vec3 F0=mix(vec3(0.04),alb,m);
+vec3 F=F0+(1.0-F0)*pow(1.0-hdv,5.0);
+vec3 spec=F*(D*G/max(4.0*ndv*ndl,1e-5));
+vec3 diff=(1.0-F)*(1.0-m)*alb/PI;
+return (diff+spec)*lc*ndl;
 }}
 void main(){{
-  vec2 p=(v_uv*2.0-1.0);p.x*=u_res.x/max(u_res.y,1.0);
-  vec2 uv;vec3 Ngeo,T,B,V;
-  if(u_geom==0){{
-    float r2=dot(p,p);
-    if(r2>0.72){{gl_FragColor=vec4(mix(vec3(0.06,0.07,0.09),vec3(0.12,0.14,0.18),v_uv.y),1.0);return;}}
-    vec3 sp=vec3(p/sqrt(0.72),sqrt(max(0.0,1.0-r2/0.72)));
-    float cy=cos(u_ry),sy=sin(u_ry),cx=cos(u_rx),sx=sin(u_rx);
-    vec3 s1=vec3(sp.x*cy+sp.z*sy,sp.y,-sp.x*sy+sp.z*cy);
-    vec3 s2=vec3(s1.x,s1.y*cx-s1.z*sx,s1.y*sx+s1.z*cx);
-    Ngeo=normalize(sp);V=vec3(0.0,0.0,1.0);
-    uv=vec2((atan(s2.z,s2.x)/(2.0*PI)+0.5)*2.0,acos(clamp(s2.y,-1.0,1.0))/PI)*u_tile;
-    vec3 rt=vec3(-sp.z,0.0,sp.x);T=length(rt)>1e-3?normalize(rt):vec3(1.0,0.0,0.0);B=normalize(cross(Ngeo,T));
-  }}else{{
-    uv=(p*0.5+0.5)*u_tile;Ngeo=vec3(0.0,0.0,1.0);T=vec3(1.0,0.0,0.0);B=vec3(0.0,1.0,0.0);V=vec3(0.0,0.0,1.0);
-  }}
-  vec3 albS=texture2D(u_alb,uv).rgb;
-  vec3 nrmS=texture2D(u_nrm,uv).rgb;
-  vec3 orm=texture2D(u_orm,uv).rgb;
-  float hgt=texture2D(u_hgt,uv).r;
-  vec3 emiS=texture2D(u_emi,uv).rgb;
-  float cc=texture2D(u_cc,uv).r;
-  if(u_ch==1){{gl_FragColor=vec4(albS,1.0);return;}}
-  if(u_ch==2){{gl_FragColor=vec4(nrmS,1.0);return;}}
-  if(u_ch==3){{gl_FragColor=vec4(vec3(orm.g),1.0);return;}}
-  if(u_ch==4){{gl_FragColor=vec4(vec3(orm.b),1.0);return;}}
-  if(u_ch==5){{gl_FragColor=vec4(vec3(hgt),1.0);return;}}
-  if(u_ch==6){{gl_FragColor=vec4(vec3(orm.r),1.0);return;}}
-  if(u_ch==7){{gl_FragColor=vec4(emiS,1.0);return;}}
-  if(u_ch==8){{gl_FragColor=vec4(vec3(cc),1.0);return;}}
-  vec3 alb=srgb2lin(albS);vec3 emi=srgb2lin(emiS);
-  float ao=max(orm.r,0.08),rgh=clamp(orm.g,0.045,1.0),met=clamp(orm.b,0.0,1.0);
-  vec3 tn=nrmS*2.0-1.0;tn.xy*=u_ns;
-  vec3 N=normalize(T*tn.x+B*tn.y+Ngeo*max(tn.z,0.1));
-  float az=radians(u_az),el=radians(u_el);
-  vec3 L1=normalize(vec3(cos(el)*sin(az),sin(el),cos(el)*cos(az)));
-  vec3 L2=normalize(vec3(-0.7,0.35,0.55));
-  vec3 col=ggx(N,V,L1,vec3(2.9,2.75,2.55),alb,rgh,met)+ggx(N,V,L2,vec3(0.85,0.95,1.15),alb,rgh,met);
-  float ndv=max(dot(N,V),1e-4);vec3 R=reflect(-V,N);
-  vec3 F0=mix(vec3(0.04),alb,met);
-  vec3 Fibl=F0+(max(vec3(1.0-rgh),F0)-F0)*pow(1.0-ndv,5.0);
-  col+=((1.0-Fibl)*(1.0-met)*alb*envLight(N,0.92)*ao+Fibl*envLight(R,rgh)*(ao*0.65+0.35));
-  if(cc>0.01){{
-    vec3 Ncc=normalize(mix(Ngeo,N,0.22));float ndvc=max(dot(Ncc,V),1e-4);
-    float fcc=0.04+0.96*pow(1.0-ndvc,5.0);
-    col=col*(1.0-cc*fcc*0.85)+envLight(reflect(-V,Ncc),0.06)*(fcc*cc*1.15)+ggx(Ncc,V,L1,vec3(2.9,2.75,2.55),vec3(0.04),0.06,0.0)*cc;
-  }}
-  col+=emi*2.4;
-  gl_FragColor=vec4(lin2srgb(aces(col*u_ex)),1.0);
+vec2 p=(v_uv*2.0-1.0);p.x*=u_res.x/max(u_res.y,1.0);
+vec2 uv;vec3 Ngeo,T,B,V;
+if(u_geom==0){{
+float r2=dot(p,p);
+if(r2>0.72){{gl_FragColor=vec4(mix(vec3(0.06,0.07,0.09),vec3(0.12,0.14,0.18),v_uv.y),1.0);return;}}
+vec3 sp=vec3(p/sqrt(0.72),sqrt(max(0.0,1.0-r2/0.72)));
+float cy=cos(u_ry),sy=sin(u_ry),cx=cos(u_rx),sx=sin(u_rx);
+vec3 s1=vec3(sp.x*cy+sp.z*sy,sp.y,-sp.x*sy+sp.z*cy);
+vec3 s2=vec3(s1.x,s1.y*cx-s1.z*sx,s1.y*sx+s1.z*cx);
+Ngeo=normalize(sp);V=vec3(0.0,0.0,1.0);
+uv=vec2((atan(s2.z,s2.x)/(2.0*PI)+0.5)*2.0,acos(clamp(s2.y,-1.0,1.0))/PI)*u_tile;
+vec3 rt=vec3(-sp.z,0.0,sp.x);T=length(rt)>1e-3?normalize(rt):vec3(1.0,0.0,0.0);B=normalize(cross(Ngeo,T));
+}}else{{
+uv=(p*0.5+0.5)*u_tile;Ngeo=vec3(0.0,0.0,1.0);T=vec3(1.0,0.0,0.0);B=vec3(0.0,1.0,0.0);V=vec3(0.0,0.0,1.0);
+}}
+vec3 albS=texture2D(u_alb,uv).rgb;
+vec3 nrmS=texture2D(u_nrm,uv).rgb;
+vec3 orm=texture2D(u_orm,uv).rgb;
+float hgt=texture2D(u_hgt,uv).r;
+vec3 emiS=texture2D(u_emi,uv).rgb;
+float cc=texture2D(u_cc,uv).r;
+if(u_ch==1){{gl_FragColor=vec4(albS,1.0);return;}}
+if(u_ch==2){{gl_FragColor=vec4(nrmS,1.0);return;}}
+if(u_ch==3){{gl_FragColor=vec4(vec3(orm.g),1.0);return;}}
+if(u_ch==4){{gl_FragColor=vec4(vec3(orm.b),1.0);return;}}
+if(u_ch==5){{gl_FragColor=vec4(vec3(hgt),1.0);return;}}
+if(u_ch==6){{gl_FragColor=vec4(vec3(orm.r),1.0);return;}}
+if(u_ch==7){{gl_FragColor=vec4(emiS,1.0);return;}}
+if(u_ch==8){{gl_FragColor=vec4(vec3(cc),1.0);return;}}
+vec3 alb=srgb2lin(albS);vec3 emi=srgb2lin(emiS);
+float ao=max(orm.r,0.08),rgh=clamp(orm.g,0.045,1.0),met=clamp(orm.b,0.0,1.0);
+vec3 tn=nrmS*2.0-1.0;tn.xy*=u_ns;
+vec3 N=normalize(T*tn.x+B*tn.y+Ngeo*max(tn.z,0.1));
+float az=radians(u_az),el=radians(u_el);
+vec3 L1=normalize(vec3(cos(el)*sin(az),sin(el),cos(el)*cos(az)));
+vec3 L2=normalize(vec3(-0.7,0.35,0.55));
+vec3 col=ggx(N,V,L1,vec3(2.9,2.75,2.55),alb,rgh,met)+ggx(N,V,L2,vec3(0.85,0.95,1.15),alb,rgh,met);
+float ndv=max(dot(N,V),1e-4);vec3 R=reflect(-V,N);
+vec3 F0=mix(vec3(0.04),alb,met);
+vec3 Fibl=F0+(max(vec3(1.0-rgh),F0)-F0)*pow(1.0-ndv,5.0);
+col+=((1.0-Fibl)*(1.0-met)*alb*envLight(N,0.92)*ao+Fibl*envLight(R,rgh)*(ao*0.65+0.35));
+if(cc>0.01){{
+vec3 Ncc=normalize(mix(Ngeo,N,0.22));float ndvc=max(dot(Ncc,V),1e-4);
+float fcc=0.04+0.96*pow(1.0-ndvc,5.0);
+col=col*(1.0-cc*fcc*0.85)+envLight(reflect(-V,Ncc),0.06)*(fcc*cc*1.15)+ggx(Ncc,V,L1,vec3(2.9,2.75,2.55),vec3(0.04),0.06,0.0)*cc;
+}}
+col+=emi*2.4;
+gl_FragColor=vec4(lin2srgb(aces(col*u_ex)),1.0);
 }}`;
 function initGL(){{
-  if(!gl)return;
-  const sh=(ty,src)=>{{const s=gl.createShader(ty);gl.shaderSource(s,src);gl.compileShader(s);return s;}};
-  prog=gl.createProgram();
-  gl.attachShader(prog,sh(gl.VERTEX_SHADER,VS));gl.attachShader(prog,sh(gl.FRAGMENT_SHADER,FS));
-  gl.linkProgram(prog);gl.useProgram(prog);
-  const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
-  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
-  const loc=gl.getAttribLocation(prog,'a_p');gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
-  const names=['albedo','normal','orm','height','emissive','clearcoat'];
-  names.forEach((n,i)=>{{
-    const img=new Image();
-    img.onload=()=>{{
-      const t=gl.createTexture();gl.activeTexture(gl.TEXTURE0+i);gl.bindTexture(gl.TEXTURE_2D,t);
-      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);
-      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.REPEAT);
-      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
-      gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);
-      tex[n]=i;ready++;if(ready===names.length)draw();
-    }};
-    img.src=MAPS[n];
-  }});
+if(!gl)return;
+const sh=(ty,src)=>{{const s=gl.createShader(ty);gl.shaderSource(s,src);gl.compileShader(s);return s;}};
+prog=gl.createProgram();
+gl.attachShader(prog,sh(gl.VERTEX_SHADER,VS));gl.attachShader(prog,sh(gl.FRAGMENT_SHADER,FS));
+gl.linkProgram(prog);gl.useProgram(prog);
+const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+const loc=gl.getAttribLocation(prog,'a_p');gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+const names=['albedo','normal','orm','height','emissive','clearcoat'];
+names.forEach((n,i)=>{{
+const img=new Image();
+img.onload=()=>{{
+const t=gl.createTexture();gl.activeTexture(gl.TEXTURE0+i);gl.bindTexture(gl.TEXTURE_2D,t);
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.REPEAT);
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);
+tex[n]=i;ready++;if(ready===names.length)draw();
+}};
+img.src=MAPS[n];
+}});
 }}
 function draw(){{
-  if(!gl||ready<6)return;
-  const dpr=window.devicePixelRatio||1,w=Math.floor(cv.clientWidth*dpr),h=Math.floor(cv.clientHeight*dpr);
-  if(cv.width!==w||cv.height!==h){{cv.width=w;cv.height=h;}}
-  gl.viewport(0,0,w,h);gl.useProgram(prog);
-  gl.uniform1i(gl.getUniformLocation(prog,'u_alb'),0);
-  gl.uniform1i(gl.getUniformLocation(prog,'u_nrm'),1);
-  gl.uniform1i(gl.getUniformLocation(prog,'u_orm'),2);
-  gl.uniform1i(gl.getUniformLocation(prog,'u_hgt'),3);
-  gl.uniform1i(gl.getUniformLocation(prog,'u_emi'),4);
-  gl.uniform1i(gl.getUniformLocation(prog,'u_cc'),5);
-  gl.uniform2f(gl.getUniformLocation(prog,'u_res'),w,h);
-  gl.uniform1i(gl.getUniformLocation(prog,'u_geom'),S.geom);
-  gl.uniform1i(gl.getUniformLocation(prog,'u_ch'),S.ch);
-  gl.uniform1f(gl.getUniformLocation(prog,'u_tile'),S.tile);
-  gl.uniform1f(gl.getUniformLocation(prog,'u_az'),S.az);
-  gl.uniform1f(gl.getUniformLocation(prog,'u_el'),S.el);
-  gl.uniform1f(gl.getUniformLocation(prog,'u_ex'),S.ex);
-  gl.uniform1f(gl.getUniformLocation(prog,'u_ns'),S.ns);
-  gl.uniform1f(gl.getUniformLocation(prog,'u_rx'),S.rotX);
-  gl.uniform1f(gl.getUniformLocation(prog,'u_ry'),S.rotY);
-  gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+if(!gl||ready<6)return;
+const dpr=window.devicePixelRatio||1,w=Math.floor(cv.clientWidth*dpr),h=Math.floor(cv.clientHeight*dpr);
+if(cv.width!==w||cv.height!==h){{cv.width=w;cv.height=h;}}
+gl.viewport(0,0,w,h);gl.useProgram(prog);
+gl.uniform1i(gl.getUniformLocation(prog,'u_alb'),0);
+gl.uniform1i(gl.getUniformLocation(prog,'u_nrm'),1);
+gl.uniform1i(gl.getUniformLocation(prog,'u_orm'),2);
+gl.uniform1i(gl.getUniformLocation(prog,'u_hgt'),3);
+gl.uniform1i(gl.getUniformLocation(prog,'u_emi'),4);
+gl.uniform1i(gl.getUniformLocation(prog,'u_cc'),5);
+gl.uniform2f(gl.getUniformLocation(prog,'u_res'),w,h);
+gl.uniform1i(gl.getUniformLocation(prog,'u_geom'),S.geom);
+gl.uniform1i(gl.getUniformLocation(prog,'u_ch'),S.ch);
+gl.uniform1f(gl.getUniformLocation(prog,'u_tile'),S.tile);
+gl.uniform1f(gl.getUniformLocation(prog,'u_az'),S.az);
+gl.uniform1f(gl.getUniformLocation(prog,'u_el'),S.el);
+gl.uniform1f(gl.getUniformLocation(prog,'u_ex'),S.ex);
+gl.uniform1f(gl.getUniformLocation(prog,'u_ns'),S.ns);
+gl.uniform1f(gl.getUniformLocation(prog,'u_rx'),S.rotX);
+gl.uniform1f(gl.getUniformLocation(prog,'u_ry'),S.rotY);
+gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
 }}
 window.addEventListener('resize',draw);
 initGL();
 </script>
 </body>
-</html>
-"##,
+</html>"##,
         nf = maps.normal_format.as_str(),
         backend = html_escape(&maps.backend),
     )

@@ -16,7 +16,21 @@ pub mod presets;
 pub mod preview;
 pub mod wasm_api;
 
-pub use crate::mix::{mix_pbr_materials, MixMaskMode, MixOptions};
+pub use crate::mix::{
+    mix_pbr_materials, pack_material_atlas, AtlasResult, AtlasTileRect, MixMaskMode, MixOptions,
+};
+
+/// Compact stable insertion sort replacing `slice::sort` on small metadata/control-point vectors
+/// (eliminating ~50 KB of Rust `driftsort`/`ipnsort` monomorphization bloat in `release-lite`).
+pub fn compact_sort_by<T>(slice: &mut [T], mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering) {
+    for i in 1..slice.len() {
+        let mut j = i;
+        while j > 0 && cmp(&slice[j - 1], &slice[j]) == std::cmp::Ordering::Greater {
+            slice.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+}
 
 use crate::dsl::MaterialGraph;
 use crate::image::PbrMaps;

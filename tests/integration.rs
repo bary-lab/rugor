@@ -3937,3 +3937,83 @@ fn test_cli_inspect_tiling_repetition_audit_checkerboard_vs_organic() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_cli_atlas_2x2_mixed_rgm_and_presets_exact_pixels_and_manifest() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let base = std::env::temp_dir().join(format!("rugor_atlas_v1429_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    // Mix a file .rgm item + `preset:<id>` + bare preset IDs into a 2x2 128x128 atlas!
+    let custom_rgm = base.join("custom_brick.rgm");
+    fs::write(&custom_rgm, find_preset("weathered_brick").unwrap().dsl).unwrap();
+    let items_arg = format!(
+        "{},preset:brushed_titanium,walnut_parquet_wood,hex_ceramic_mosaic",
+        custom_rgm.display()
+    );
+    let out_dir = base.join("atlas_out");
+
+    let out = std::process::Command::new(bin)
+        .args([
+            "atlas",
+            "--items",
+            &items_arg,
+            "--res",
+            "64",
+            "--cols",
+            "2",
+            "--pack",
+            "orm",
+            "--usda",
+            "--backend",
+            "cpu",
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run rugor atlas");
+    assert!(out.status.success(), "rugor atlas failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    let j = parse_json(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert_eq!(j.get("width").unwrap().as_u64(), Some(128));
+    assert_eq!(j.get("height").unwrap().as_u64(), Some(128));
+    assert_eq!(j.get("cols").unwrap().as_u64(), Some(2));
+    assert_eq!(j.get("rows").unwrap().as_u64(), Some(2));
+    let tiles = j.get("tiles").unwrap().as_array().unwrap();
+    assert_eq!(tiles.len(), 4);
+    assert!(out_dir.join("atlas_manifest.json").exists());
+    assert!(out_dir.join("atlas_albedo.png").exists());
+    assert!(out_dir.join("atlas_normal.png").exists());
+    assert!(out_dir.join("atlas_roughness.png").exists());
+    assert!(out_dir.join("atlas_metallic.png").exists());
+    assert!(out_dir.join("atlas_ao.png").exists());
+    assert!(out_dir.join("atlas_height.png").exists());
+    assert!(out_dir.join("packed_orm.png").exists());
+    assert!(out_dir.join("atlas.usda").exists());
+
+    // Decode atlas_roughness.png and verify quadrant (1,0) matches standalone brushed_titanium bit-for-bit!
+    let atlas_rgh = rugor::export::png::decode_png(&fs::read(out_dir.join("atlas_roughness.png")).unwrap()).unwrap();
+    assert_eq!((atlas_rgh.width, atlas_rgh.height), (128, 128));
+    let ti_maps = evaluate(&parse_rgm(find_preset("brushed_titanium").unwrap().dsl).unwrap(), Some(64), EvalBackend::Cpu).unwrap();
+    for y in 0..64usize {
+        for x in 0..64usize {
+            let expected = rugor::image::f32_to_u8(ti_maps.roughness.data[y * 64 + x]);
+            let got = (atlas_rgh.rgba[y * 128 + (64 + x)][0] * 255.0).round() as u8;
+            assert_eq!(got, expected, "atlas quadrant (1,0) roughness mismatch at ({x},{y})");
+        }
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_compact_sort_by_preserves_stable_ordering() {
+    let mut pairs = vec![(3, "a"), (1, "b"), (2, "c"), (1, "d"), (3, "e"), (0, "f")];
+    rugor::compact_sort_by(&mut pairs, |x, y| x.0.cmp(&y.0));
+    assert_eq!(
+        pairs,
+        vec![(0, "f"), (1, "b"), (1, "d"), (2, "c"), (3, "a"), (3, "e")]
+    );
+}
