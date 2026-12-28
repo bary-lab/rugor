@@ -1775,7 +1775,7 @@ pub fn build_flood_fill_field(src: &ScalarBuf, threshold: f32, connect_8: bool) 
     }
 
     // Pass 3: Compact root IDs to dense island indices 0..num_islands and compute circular centroids
-    let mut root_to_id: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut root_to_id = vec![u32::MAX; n];
     let mut labels = vec![u32::MAX; n];
     let mut cos_u: Vec<f64> = Vec::new();
     let mut sin_u: Vec<f64> = Vec::new();
@@ -1800,15 +1800,18 @@ pub fn build_flood_fill_field(src: &ScalarBuf, threshold: f32, connect_8: bool) 
             if !fg[idx] {
                 continue;
             }
-            let root = uf_find(&mut parent, idx as u32);
-            let id = *root_to_id.entry(root).or_insert_with(|| {
+            let root = uf_find(&mut parent, idx as u32) as usize;
+            let id = if root_to_id[root] == u32::MAX {
                 let next = cos_u.len() as u32;
+                root_to_id[root] = next;
                 cos_u.push(0.0);
                 sin_u.push(0.0);
                 cos_v.push(0.0);
                 sin_v.push(0.0);
                 next
-            });
+            } else {
+                root_to_id[root]
+            };
             labels[idx] = id;
             let iu = id as usize;
             cos_u[iu] += cu_tab[x];
@@ -3953,6 +3956,44 @@ pub fn bilateral_blur(
     }
 }
 
+/// Filmic ACES / Reinhard / Exposure tone mapping (`tonemap`):
+/// Applies linear exposure scaling, smooth highlight roll-off (`aces`, `reinhard`, or `exposure`),
+/// and pivot contrast around `0.5` on both Scalar and Color buffers.
+#[inline]
+fn tonemap_val(v: f32, mode_id: u32, exposure: f32, contrast: f32) -> f32 {
+    let x = v.max(0.0) * exposure;
+    let mapped = match mode_id {
+        1 => x / (1.0 + x),
+        2 => 1.0 - (-x).exp(),
+        _ => (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14),
+    };
+    ((mapped.clamp(0.0, 1.0) - 0.5) * contrast + 0.5).clamp(0.0, 1.0)
+}
+
+pub fn tonemap(src: &NodeBuf, mode: &str, exposure: f32, contrast: f32) -> NodeBuf {
+    let mode_id: u32 = match mode.to_ascii_lowercase().as_str() {
+        "reinhard" => 1,
+        "exposure" | "exp" => 2,
+        _ => 0,
+    };
+    let exp_mul = exposure.clamp(0.05, 16.0);
+    let con = contrast.clamp(0.1, 4.0);
+    match src {
+        NodeBuf::Scalar(s) => NodeBuf::Scalar(parallel_rows_scalar(s.width, s.height, |x, y| {
+            tonemap_val(s.get_wrap(x as i32, y as i32), mode_id, exp_mul, con)
+        })),
+        NodeBuf::Color(c) => NodeBuf::Color(parallel_rows_color(c.width, c.height, |x, y| {
+            let p = c.get_wrap(x as i32, y as i32);
+            [
+                tonemap_val(p[0], mode_id, exp_mul, con),
+                tonemap_val(p[1], mode_id, exp_mul, con),
+                tonemap_val(p[2], mode_id, exp_mul, con),
+                1.0,
+            ]
+        })),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5352,5 +5393,44 @@ mod tests {
         };
         let c_jump = bil_c.get_wrap(24, 24)[0] - bil_c.get_wrap(23, 24)[0];
         assert!(c_jump > 0.65, "color bilateral_blur must preserve sharp RGB edge: {c_jump}");
+    }
+
+    #[test]
+    fn test_tonemap_all_modes_monotonic_bounded_and_exposure_responsive() {
+        let (w, h) = (64u32, 4u32);
+        let mut ramp = ScalarBuf::new(w, h, 0.0);
+        let mut ramp_c = ColorBuf::new(w, h, [0.0, 0.0, 0.0, 1.0]);
+        for y in 0..h {
+            for x in 0..w {
+                let v = x as f32 / (w - 1) as f32;
+                ramp.data[(y * w + x) as usize] = v;
+                ramp_c.data[(y * w + x) as usize] = [v, v * 0.6, v * 0.3, 1.0];
+            }
+        }
+        for mode in ["aces", "reinhard", "exposure"] {
+            let lo = match tonemap(&NodeBuf::Scalar(ramp.clone()), mode, 0.6, 1.0) {
+                NodeBuf::Scalar(s) => s,
+                _ => unreachable!(),
+            };
+            let hi = match tonemap(&NodeBuf::Scalar(ramp.clone()), mode, 2.5, 1.0) {
+                NodeBuf::Scalar(s) => s,
+                _ => unreachable!(),
+            };
+            for x in 1..w as usize {
+                assert!(hi.data[x].is_finite() && (0.0..=1.0).contains(&hi.data[x]));
+                assert!(hi.data[x] >= hi.data[x - 1] - 1e-6, "tonemap({mode}) must be monotonic");
+            }
+            let mid = (w / 2) as usize;
+            assert!(hi.data[mid] > lo.data[mid] + 0.15, "exposure must brighten tonemap({mode})");
+            // Reinhard & exposure stay smoothly compressed below 1.0 even at x=1.0 * 2.5
+            if mode != "aces" {
+                assert!(hi.data[(w - 1) as usize] < 0.99, "soft highlight compression expected for {mode}");
+            }
+        }
+        let tc = match tonemap(&NodeBuf::Color(ramp_c), "aces", 1.5, 1.1) {
+            NodeBuf::Color(c) => c,
+            _ => unreachable!(),
+        };
+        assert!(tc.data.iter().all(|p| p[0].is_finite() && (0.0..=1.0).contains(&p[0])));
     }
 }

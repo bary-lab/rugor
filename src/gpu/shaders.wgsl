@@ -4154,3 +4154,164 @@ fn op_bilateral_blur(@builtin(global_invocation_id) gid: vec3<u32>) {
         out_s[idx] = clamp(acc / max(wsum, 1e-6), 0.0, 1.0);
     }
 }
+
+// ---------- Aerospace 2x2 Twill Carbon Fiber Weave (carbon_fiber) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_carbon_fiber(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let tw = i32(clamp(P.u_extra.y, 1u, 4u));
+    let period = 2 * tw;
+    let sc = max(i32(clamp(P.u_extra.x, 2u, 64u)) / period, 1) * period;
+    let out_mode = P.u_extra.z;
+    let g = clamp(P.p0.x, 0.0, 0.25) * 0.5;
+    let nf = clamp(P.p0.y, 2.0, 24.0);
+
+    let uu = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let vv = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let gx = uu * f32(sc);
+    let gy = vv * f32(sc);
+    let ix = i32(floor(gx));
+    let iy = i32(floor(gy));
+    let fx = gx - f32(ix);
+    let fy = gy - f32(iy);
+
+    let phase = ((ix + iy) % period + period) % period;
+    let warp_top = phase < tw;
+    if (out_mode == 1u) {
+        out_s[idx] = select(0.0, 1.0, warp_top);
+        return;
+    }
+
+    let across = select(fy, fx, warp_top);
+    let bridge_t = clamp(
+        select((f32(phase - tw) + fx) / f32(tw), (f32(phase) + fy) / f32(tw), warp_top),
+        0.0,
+        1.0
+    );
+    let edge = min(across, 1.0 - across);
+    let cross_env = smoothstep(g, g + 0.14, edge);
+    let arch = 0.72 + 0.28 * sin(PI * bridge_t);
+    let micro = 0.5 + 0.5 * cos(TAU * across * nf);
+
+    if (out_mode == 2u) {
+        let dir_gain = select(0.44, 0.92, warp_top);
+        out_s[idx] = clamp(dir_gain * cross_env * arch * (0.85 + 0.15 * micro), 0.0, 1.0);
+        return;
+    }
+    out_s[idx] = clamp(cross_env * arch * (0.90 + 0.10 * micro), 0.0, 1.0);
+}
+
+// ---------- Toroidal Manhattan/45-deg PCB Traces & Via Pads (circuit_board) ----------
+
+fn pcb_seg_dist(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let ab = b - a;
+    let ap = p - a;
+    let d2 = dot(ab, ab);
+    let t = select(0.0, clamp(dot(ap, ab) / d2, 0.0, 1.0), d2 > 1e-8);
+    return length(ap - ab * t);
+}
+
+@compute @workgroup_size(16, 16)
+fn op_circuit_board(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let sc = i32(clamp(P.u_extra.x, 2u, 48u));
+    let out_mode = P.u_extra.y;
+    let tw = clamp(P.p0.x, 0.04, 0.40) * 0.5;
+    let pr = clamp(P.p0.y, 0.08, 0.42);
+    let seed = P.dims.z;
+
+    let uu = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let vv = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let gx = uu * f32(sc);
+    let gy = vv * f32(sc);
+    let ix = i32(floor(gx));
+    let iy = i32(floor(gy));
+    let cx = ((ix % sc) + sc) % sc;
+    let cy = ((iy % sc) + sc) % sc;
+    let p = vec2<f32>(gx - f32(ix) - 0.5, gy - f32(iy) - 0.5);
+
+    let cxm = ((cx - 1) % sc + sc) % sc;
+    let cym = ((cy - 1) % sc + sc) % sc;
+    let cr = hash_f32(hash2(cx, cy, seed ^ 0x13579bdfu)) < 0.56;
+    let cl = hash_f32(hash2(cxm, cy, seed ^ 0x13579bdfu)) < 0.56;
+    let ct = hash_f32(hash2(cx, cy, seed ^ 0x2468ace0u)) < 0.56;
+    let cb = hash_f32(hash2(cx, cym, seed ^ 0x2468ace0u)) < 0.56;
+    let deg = u32(cr) + u32(cl) + u32(ct) + u32(cb);
+
+    var d_trace = 1e9;
+    let is_l = (deg == 2u) && ((cr || cl) && (ct || cb));
+    if (is_l) {
+        let sx = select(-1.0, 1.0, cr);
+        let sy = select(-1.0, 1.0, ct);
+        let ch = 0.22;
+        d_trace = min(d_trace, pcb_seg_dist(p, vec2<f32>(sx * ch, 0.0), vec2<f32>(sx * 0.5, 0.0)));
+        d_trace = min(d_trace, pcb_seg_dist(p, vec2<f32>(0.0, sy * ch), vec2<f32>(0.0, sy * 0.5)));
+        d_trace = min(d_trace, pcb_seg_dist(p, vec2<f32>(sx * ch, 0.0), vec2<f32>(0.0, sy * ch)));
+    } else {
+        if (cr) { d_trace = min(d_trace, pcb_seg_dist(p, vec2<f32>(0.0), vec2<f32>(0.5, 0.0))); }
+        if (cl) { d_trace = min(d_trace, pcb_seg_dist(p, vec2<f32>(0.0), vec2<f32>(-0.5, 0.0))); }
+        if (ct) { d_trace = min(d_trace, pcb_seg_dist(p, vec2<f32>(0.0), vec2<f32>(0.0, 0.5))); }
+        if (cb) { d_trace = min(d_trace, pcb_seg_dist(p, vec2<f32>(0.0), vec2<f32>(0.0, -0.5))); }
+    }
+
+    let trace_m = clamp(1.0 - smoothstep(tw - 0.025, tw + 0.025, d_trace), 0.0, 1.0);
+    if (out_mode == 1u) {
+        out_s[idx] = trace_m;
+        return;
+    }
+
+    let has_pad = (deg == 1u) || (deg >= 3u)
+        || ((deg == 0u) && (hash_f32(hash2(cx, cy, seed ^ 0x9e3779b9u)) < 0.45));
+    let r_c = length(p);
+    let hole_r = pr * 0.42;
+    var pad_ring = 0.0;
+    var drill_hole = 0.0;
+    if (has_pad) {
+        let outer = 1.0 - smoothstep(pr - 0.025, pr + 0.025, r_c);
+        drill_hole = 1.0 - smoothstep(hole_r - 0.02, hole_r + 0.02, r_c);
+        pad_ring = clamp(outer * (1.0 - drill_hole), 0.0, 1.0);
+    }
+    if (out_mode == 2u) {
+        out_s[idx] = pad_ring;
+        return;
+    }
+    out_s[idx] = clamp(0.15 + max(0.48 * trace_m, 0.80 * pad_ring) - 0.12 * drill_hole, 0.0, 1.0);
+}
+
+// ---------- Filmic ACES / Reinhard / Exposure Tonemap (tonemap) ----------
+
+fn tm_ch(v: f32, mode_id: u32, exp_mul: f32, con: f32) -> f32 {
+    let x = max(v, 0.0) * exp_mul;
+    var m = 0.0;
+    if (mode_id == 1u) {
+        m = x / (1.0 + x);
+    } else if (mode_id == 2u) {
+        m = 1.0 - exp(-x);
+    } else {
+        m = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+    }
+    return clamp((clamp(m, 0.0, 1.0) - 0.5) * con + 0.5, 0.0, 1.0);
+}
+
+@compute @workgroup_size(16, 16)
+fn op_tonemap(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let mode_id = P.u_extra.x;
+    let exp_mul = clamp(P.p0.x, 0.05, 16.0);
+    let con = clamp(P.p0.y, 0.1, 4.0);
+    if (P.dims.w == 1u) {
+        let p = unpack_rgba(in_c0[idx]).xyz;
+        out_c[idx] = pack_rgba(vec4<f32>(
+            tm_ch(p.x, mode_id, exp_mul, con),
+            tm_ch(p.y, mode_id, exp_mul, con),
+            tm_ch(p.z, mode_id, exp_mul, con),
+            1.0
+        ));
+    } else {
+        out_s[idx] = tm_ch(in_s0[idx], mode_id, exp_mul, con);
+    }
+}

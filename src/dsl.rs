@@ -606,6 +606,8 @@ pub fn is_known_op(op: &str) -> bool {
             | "diamond_plate"
             | "stained_glass"
             | "rivets"
+            | "carbon_fiber"
+            | "circuit_board"
             | "knurling"
             | "caustics"
             | "crystal_facets"
@@ -673,6 +675,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "color_ramp"
             | "gradient_dynamic"
             | "hsl_adjust"
+            | "tonemap"
             | "color_balance"
             | "channel_mix"
             | "chromatic_shift"
@@ -701,6 +704,8 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("diamond_plate", "generator", "scale(2..32), bars(1|3|5), length(0.15..0.92), width(0.05..0.45), bevel(0.05..0.95) (orthogonal alternating industrial tread steel)"),
         ("stained_glass", "generator", "scale(2..64), lead_width(0.005..0.25), bevel(0.01..0.45), jitter(0..1), out(height|id|lead), seed (exact-width Voronoi leaded stained glass)"),
         ("rivets", "generator", "cols(1..64), rows(1..64), radius(0.05..0.44), shape(dome|hex|slotted|phillips), recess(0..0.2), stagger(0..1) (industrial fastener & aircraft rivet array)"),
+        ("carbon_fiber", "generator", "scale(2..64), twill(1..4), gap(0..0.25), fibers(2..24), out(height|orient|sheen) (aerospace 2x2 twill carbon-fiber tow weave)"),
+        ("circuit_board", "generator", "cells(2..48), trace_width(0.04..0.4), pad_radius(0.08..0.42), out(height|traces|pads), seed (toroidal Manhattan/45-deg PCB traces & via pads)"),
         ("hex_tile", "generator", "scale(2..64), grout(0..0.35), bevel(0.01..0.5), out(height|id|dist), seed (exact periodic hexagonal honeycomb tiles)"),
         ("tri_tile", "generator", "scale(2..64), grout(0..0.35), bevel(0.01..0.5), out(height|id|dist), seed (exact periodic equilateral triangular mosaic)"),
         ("knurling", "generator", "cells_x(2..128), cells_y(2..128), mode(diamond|straight), flat_top(0..0.85), bevel(0.02..0.95) (CNC machined knurling)"),
@@ -768,6 +773,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("color_ramp", "color", "src, stops([pos:#RRGGBB,...]), hue_shift, sat, val"),
         ("gradient_dynamic", "color", "src, gradient(Color), axis(u|v), v_pos(0..1) (2D palette lookup)"),
         ("hsl_adjust", "color", "src, hue(-360..360), sat(0..3), light(-1..1), contrast(0..4), exposure(-4..4)"),
+        ("tonemap", "color", "src(Scalar|Color), mode(aces|reinhard|exposure), exposure(0.05..16), contrast(0.1..4) (filmic highlight compression)"),
         ("color_balance", "color", "src, shadow_r/g/b, mid_r/g/b, high_r/g/b (-1..1), preserve_luma(0|1) (3-way shadows/midtones/highlights color grading)"),
         ("channel_mix", "color", "src, r/g/b(r|g|b|luma|inv_r|inv_g|inv_b|inv_luma|zero|one), gain_r/g/b(0..4) (color channel swizzle & gain)"),
         ("chromatic_shift", "color", "src, offset(-0.25..0.25), angle(deg) (periodic sub-pixel R/B chromatic dispersion shift)"),
@@ -2129,7 +2135,7 @@ mod tests {
     #[test]
     fn test_dsl_70_ops_milestone_registry() {
         let specs = all_op_specs();
-        assert_eq!(specs.len(), 90);
+        assert_eq!(specs.len(), 93);
         let mut names = std::collections::HashSet::new();
         for &(op, _, _) in specs {
             assert!(is_known_op(op), "op '{op}' missing from is_known_op");

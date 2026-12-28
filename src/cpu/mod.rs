@@ -585,6 +585,33 @@ fn eval_node(
                 patterns::eval_rivets(u, v, cols, rows, radius, shape, recess, stagger)
             })))
         }
+        "carbon_fiber" => {
+            let scale = node.get_u32("scale", 12);
+            let twill = node.get_u32("twill", 2);
+            let gap = node.get_f32("gap", 0.06);
+            let fibers = node.get_u32("fibers", 6);
+            let out_mode: u32 = match node.get_str("out", "height").to_ascii_lowercase().as_str() {
+                "orient" | "orientation" | "dir" => 1,
+                "sheen" | "gloss" => 2,
+                _ => 0,
+            };
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                patterns::eval_carbon_fiber(u, v, scale, twill, gap, fibers, out_mode)
+            })))
+        }
+        "circuit_board" => {
+            let cells = node.get_u32("cells", 8);
+            let trace_width = node.get_f32("trace_width", 0.18);
+            let pad_radius = node.get_f32("pad_radius", 0.24);
+            let out_mode: u32 = match node.get_str("out", "height").to_ascii_lowercase().as_str() {
+                "traces" | "trace" => 1,
+                "pads" | "pad" | "vias" => 2,
+                _ => 0,
+            };
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                patterns::eval_circuit_board(u, v, cells, trace_width, pad_radius, out_mode, seed)
+            })))
+        }
         "ripple" => {
             let sources = node.get_u32("sources", 4);
             let freq = node.get_f32("freq", 8.0);
@@ -932,6 +959,13 @@ fn eval_node(
             let sigma_spatial = node.get_f32("sigma_spatial", 2.0);
             let sigma_range = node.get_f32("sigma_range", 0.15);
             Ok(filters::bilateral_blur(src, radius, sigma_spatial, sigma_range))
+        }
+        "tonemap" => {
+            let src = req_node(node, "src", bufs)?;
+            let mode = node.get_str("mode", "aces");
+            let exposure = node.get_f32("exposure", 1.0);
+            let contrast = node.get_f32("contrast", 1.0);
+            Ok(filters::tonemap(src, mode, exposure, contrast))
         }
         "unsharp_mask" => {
             let src = req_node(node, "src", bufs)?;

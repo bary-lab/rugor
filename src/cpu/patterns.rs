@@ -2529,6 +2529,161 @@ pub fn eval_rivets(
     base
 }
 
+/// Aerospace 2x2 twill carbon-fiber tow weave (`carbon_fiber`):
+/// Period-aligned to `2 * twill` for exact 4-way torus periodicity.
+/// `out_mode`: `0 = height`, `1 = orient` (exact 50/50 warp/weft mask), `2 = sheen`.
+#[inline]
+pub fn eval_carbon_fiber(
+    u: f32,
+    v: f32,
+    scale: u32,
+    twill: u32,
+    gap: f32,
+    fibers: u32,
+    out_mode: u32,
+) -> f32 {
+    let tw = twill.clamp(1, 4) as i32;
+    let period = 2 * tw;
+    let sc = ((scale.clamp(2, 64) as i32 / period).max(1)) * period;
+    let uu = u.rem_euclid(1.0);
+    let vv = v.rem_euclid(1.0);
+    let gx = uu * sc as f32;
+    let gy = vv * sc as f32;
+    let ix = gx.floor() as i32;
+    let iy = gy.floor() as i32;
+    let fx = gx - ix as f32;
+    let fy = gy - iy as f32;
+
+    let phase = (ix + iy).rem_euclid(period);
+    let warp_top = phase < tw;
+    if out_mode == 1 {
+        return if warp_top { 1.0 } else { 0.0 };
+    }
+
+    let (across, bridge_t) = if warp_top {
+        (fx, ((phase as f32 + fy) / tw as f32).clamp(0.0, 1.0))
+    } else {
+        (fy, (((phase - tw) as f32 + fx) / tw as f32).clamp(0.0, 1.0))
+    };
+
+    let g = gap.clamp(0.0, 0.25) * 0.5;
+    let edge = across.min(1.0 - across);
+    let cross_env = smoothstep(g, g + 0.14, edge);
+    let arch = 0.72 + 0.28 * (std::f32::consts::PI * bridge_t).sin();
+    let nf = fibers.clamp(2, 24) as f32;
+    let micro = 0.5 + 0.5 * (TAU * across * nf).cos();
+
+    if out_mode == 2 {
+        let dir_gain = if warp_top { 0.92 } else { 0.44 };
+        return (dir_gain * cross_env * arch * (0.85 + 0.15 * micro)).clamp(0.0, 1.0);
+    }
+    (cross_env * arch * (0.90 + 0.10 * micro)).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn seg_dist_2d(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let abx = bx - ax;
+    let aby = by - ay;
+    let apx = px - ax;
+    let apy = py - ay;
+    let denom = abx * abx + aby * aby;
+    let t = if denom > 1e-8 {
+        ((apx * abx + apy * aby) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = apx - abx * t;
+    let dy = apy - aby * t;
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Seamless toroidal Manhattan / 45-degree chamfered PCB traces & via pads (`circuit_board`):
+/// Uses shared canonical edge hashes between neighboring cells so traces connect seamlessly across
+/// all internal and torus boundaries. `out_mode`: `0 = height`, `1 = traces`, `2 = pads`.
+#[inline]
+pub fn eval_circuit_board(
+    u: f32,
+    v: f32,
+    cells: u32,
+    trace_width: f32,
+    pad_radius: f32,
+    out_mode: u32,
+    seed: u32,
+) -> f32 {
+    let sc = cells.clamp(2, 48) as i32;
+    let uu = u.rem_euclid(1.0);
+    let vv = v.rem_euclid(1.0);
+    let gx = uu * sc as f32;
+    let gy = vv * sc as f32;
+    let cx = (gx.floor() as i32).rem_euclid(sc);
+    let cy = (gy.floor() as i32).rem_euclid(sc);
+    let fx = gx - gx.floor() - 0.5;
+    let fy = gy - gy.floor() - 0.5;
+
+    let h_edge = |x: i32, y: i32| -> bool {
+        hash_f32(hash2(x.rem_euclid(sc), y.rem_euclid(sc), seed ^ 0x1357_9bdf)) < 0.56
+    };
+    let v_edge = |x: i32, y: i32| -> bool {
+        hash_f32(hash2(x.rem_euclid(sc), y.rem_euclid(sc), seed ^ 0x2468_ace0)) < 0.56
+    };
+
+    let cr = h_edge(cx, cy);
+    let cl = h_edge(cx - 1, cy);
+    let ct = v_edge(cx, cy);
+    let cb = v_edge(cx, cy - 1);
+    let deg = u32::from(cr) + u32::from(cl) + u32::from(ct) + u32::from(cb);
+
+    let mut d_trace = 1e9_f32;
+    let is_l_bend = deg == 2 && ((cr || cl) && (ct || cb));
+    if is_l_bend {
+        let sx = if cr { 1.0_f32 } else { -1.0_f32 };
+        let sy = if ct { 1.0_f32 } else { -1.0_f32 };
+        let ch = 0.22_f32;
+        d_trace = d_trace.min(seg_dist_2d(fx, fy, sx * ch, 0.0, sx * 0.5, 0.0));
+        d_trace = d_trace.min(seg_dist_2d(fx, fy, 0.0, sy * ch, 0.0, sy * 0.5));
+        d_trace = d_trace.min(seg_dist_2d(fx, fy, sx * ch, 0.0, 0.0, sy * ch));
+    } else {
+        if cr {
+            d_trace = d_trace.min(seg_dist_2d(fx, fy, 0.0, 0.0, 0.5, 0.0));
+        }
+        if cl {
+            d_trace = d_trace.min(seg_dist_2d(fx, fy, 0.0, 0.0, -0.5, 0.0));
+        }
+        if ct {
+            d_trace = d_trace.min(seg_dist_2d(fx, fy, 0.0, 0.0, 0.0, 0.5));
+        }
+        if cb {
+            d_trace = d_trace.min(seg_dist_2d(fx, fy, 0.0, 0.0, 0.0, -0.5));
+        }
+    }
+
+    let tw = trace_width.clamp(0.04, 0.40) * 0.5;
+    let trace_m = (1.0 - smoothstep(tw - 0.025, tw + 0.025, d_trace)).clamp(0.0, 1.0);
+    if out_mode == 1 {
+        return trace_m;
+    }
+
+    let has_pad = deg == 1
+        || deg >= 3
+        || (deg == 0 && hash_f32(hash2(cx, cy, seed ^ 0x9e37_79b9)) < 0.45);
+    let r_c = (fx * fx + fy * fy).sqrt();
+    let pr = pad_radius.clamp(0.08, 0.42);
+    let hole_r = pr * 0.42;
+    let (pad_ring, drill_hole) = if has_pad {
+        let outer = 1.0 - smoothstep(pr - 0.025, pr + 0.025, r_c);
+        let hole = 1.0 - smoothstep(hole_r - 0.02, hole_r + 0.02, r_c);
+        ((outer * (1.0 - hole)).clamp(0.0, 1.0), hole)
+    } else {
+        (0.0, 0.0)
+    };
+    if out_mode == 2 {
+        return pad_ring;
+    }
+
+    let h = 0.15 + (0.48 * trace_m).max(0.80 * pad_ring) - 0.12 * drill_hole;
+    h.clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3372,5 +3527,59 @@ mod tests {
         assert!(dome_c > 0.95, "dome peak expected ~0.98, got {dome_c}");
         assert!(slot_c < dome_c - 0.25 && phil_c < dome_c - 0.25, "screw drive slots must carve center");
         assert!(recess_v < 0.35, "countersunk recess ring must dip below base 0.42: {recess_v}");
+    }
+
+    #[test]
+    fn test_carbon_fiber_three_outputs_periodic_and_exact_50_50_orient() {
+        for out_mode in 0..=2u32 {
+            for i in 0..32 {
+                let t = (i as f32 + 0.5) / 32.0;
+                let u0 = eval_carbon_fiber(0.0, t, 12, 2, 0.06, 6, out_mode);
+                let u1 = eval_carbon_fiber(1.0, t, 12, 2, 0.06, 6, out_mode);
+                let v0 = eval_carbon_fiber(t, 0.0, 12, 2, 0.06, 6, out_mode);
+                let v1 = eval_carbon_fiber(t, 1.0, 12, 2, 0.06, 6, out_mode);
+                assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+                assert!((u0 - u1).abs() < 1e-5, "carbon_fiber(out={out_mode}) u seam: {u0} vs {u1}");
+                assert!((v0 - v1).abs() < 1e-5, "carbon_fiber(out={out_mode}) v seam: {v0} vs {v1}");
+            }
+        }
+        let mut warp_cnt = 0usize;
+        for y in 0..64 {
+            for x in 0..64 {
+                let u = (x as f32 + 0.5) / 64.0;
+                let v = (y as f32 + 0.5) / 64.0;
+                if eval_carbon_fiber(u, v, 12, 2, 0.06, 6, 1) > 0.5 {
+                    warp_cnt += 1;
+                }
+            }
+        }
+        assert_eq!(warp_cnt * 2, 64 * 64, "carbon_fiber orient must be exact 50/50 warp/weft");
+    }
+
+    #[test]
+    fn test_circuit_board_three_outputs_periodic_traces_and_pads() {
+        for out_mode in 0..=2u32 {
+            for i in 0..32 {
+                let t = (i as f32 + 0.5) / 32.0;
+                let u0 = eval_circuit_board(0.0, t, 8, 0.18, 0.24, out_mode, 42);
+                let u1 = eval_circuit_board(1.0, t, 8, 0.18, 0.24, out_mode, 42);
+                let v0 = eval_circuit_board(t, 0.0, 8, 0.18, 0.24, out_mode, 42);
+                let v1 = eval_circuit_board(t, 1.0, 8, 0.18, 0.24, out_mode, 42);
+                assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+                assert!((u0 - u1).abs() < 1e-5, "circuit_board(out={out_mode}) u seam: {u0} vs {u1}");
+                assert!((v0 - v1).abs() < 1e-5, "circuit_board(out={out_mode}) v seam: {v0} vs {v1}");
+            }
+        }
+        let mut traces_sum = 0.0f32;
+        let mut pads_sum = 0.0f32;
+        for y in 0..64 {
+            for x in 0..64 {
+                let u = (x as f32 + 0.5) / 64.0;
+                let v = (y as f32 + 0.5) / 64.0;
+                traces_sum += eval_circuit_board(u, v, 8, 0.18, 0.24, 1, 42);
+                pads_sum += eval_circuit_board(u, v, 8, 0.18, 0.24, 2, 42);
+            }
+        }
+        assert!(traces_sum > 200.0 && pads_sum > 80.0, "expected active traces ({traces_sum}) & pads ({pads_sum})");
     }
 }

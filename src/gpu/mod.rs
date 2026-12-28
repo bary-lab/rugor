@@ -3318,6 +3318,51 @@ mod inner {
                 };
                 Ok(out)
             }
+            "carbon_fiber" => {
+                params.u_extra[0] = node.get_u32("scale", 12);
+                params.u_extra[1] = node.get_u32("twill", 2);
+                params.u_extra[2] = match node.get_str("out", "height").to_ascii_lowercase().as_str() {
+                    "orient" | "orientation" | "dir" => 1,
+                    "sheen" | "gloss" => 2,
+                    _ => 0,
+                };
+                params.p0[0] = node.get_f32("gap", 0.06);
+                params.p0[1] = node.get_u32("fibers", 6) as f32;
+                Ok(push_s("op_carbon_fiber", params, None, None, None, None, pool, dispatches))
+            }
+            "circuit_board" => {
+                params.u_extra[0] = node.get_u32("cells", 8);
+                params.u_extra[1] = match node.get_str("out", "height").to_ascii_lowercase().as_str() {
+                    "traces" | "trace" => 1,
+                    "pads" | "pad" | "vias" => 2,
+                    _ => 0,
+                };
+                params.p0[0] = node.get_f32("trace_width", 0.18);
+                params.p0[1] = node.get_f32("pad_radius", 0.24);
+                Ok(push_s("op_circuit_board", params, None, None, None, None, pool, dispatches))
+            }
+            "tonemap" => {
+                let src_id = node.get_ref("src").ok_or("tonemap requires src")?;
+                let src = *slots.get(src_id).ok_or("tonemap missing src")?;
+                params.u_extra[0] = match node.get_str("mode", "aces").to_ascii_lowercase().as_str() {
+                    "reinhard" => 1,
+                    "exposure" | "exp" => 2,
+                    _ => 0,
+                };
+                params.p0[0] = node.get_f32("exposure", 1.0);
+                params.p0[1] = node.get_f32("contrast", 1.0);
+                let out = match src.kind {
+                    SlotKind::Scalar => {
+                        params.dims[3] = 0;
+                        push_s("op_tonemap", params, Some(src.pool_idx), None, None, None, pool, dispatches)
+                    }
+                    SlotKind::Color => {
+                        params.dims[3] = 1;
+                        push_c("op_tonemap", params, None, None, None, Some(src.pool_idx), None, pool, dispatches)
+                    }
+                };
+                Ok(out)
+            }
             "dust_accumulate" => {
                 let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
                 params.p0[0] = node.get_f32("azimuth", 90.0);

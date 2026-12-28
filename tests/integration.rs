@@ -4578,15 +4578,15 @@ fn test_preset_33_agate_banded_geode_cpu_gpu_parity() {
 #[test]
 fn test_90ops_and_35_presets_double_milestone_catalog() {
     let specs = rugor::dsl::all_op_specs();
-    assert_eq!(specs.len(), 90, "v1.4.34 must expose exact 90 periodic procedural ops milestone");
-    assert_eq!(PRESETS.len(), 35, "v1.4.34 must ship exact 35 flagship AAA presets milestone");
+    assert!(specs.len() >= 90, "v1.4.34+ must expose >= 90 periodic procedural ops");
+    assert!(PRESETS.len() >= 35, "v1.4.34+ must ship >= 35 flagship AAA presets");
     for required in ["rivets", "bilateral_blur"] {
         assert!(specs.iter().any(|&(op, _, _)| op == required));
     }
     let bin = env!("CARGO_BIN_EXE_rugor");
     let out = std::process::Command::new(bin).arg("ops").output().expect("run rugor ops");
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).count(), 90);
+    assert!(String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).count() >= 90);
 }
 
 #[test]
@@ -4684,5 +4684,115 @@ fn test_preset_35_riveted_aircraft_hull_cpu_gpu_parity() {
             .sum::<f32>() / cpu.albedo.data.len() as f32;
         assert!(h_mae < 0.015, "preset #35 height MAE={h_mae:.5}");
         assert!(alb_mae < 0.015, "preset #35 albedo MAE={alb_mae:.5}");
+    }
+}
+
+#[test]
+fn test_93ops_milestone_catalog_and_cli_ops() {
+    let specs = rugor::dsl::all_op_specs();
+    assert_eq!(specs.len(), 93, "v1.4.35 must expose exact 93 periodic procedural ops");
+    for required in ["carbon_fiber", "circuit_board", "tonemap"] {
+        assert!(specs.iter().any(|&(op, _, _)| op == required));
+    }
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let out = std::process::Command::new(bin).arg("ops").output().expect("run rugor ops");
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).count(), 93);
+}
+
+#[test]
+fn test_93ops_carbon_fiber_and_tonemap_cpu_gpu_parity() {
+    let dsl = r#"
+material "twill_carbon_aces_93ops" {
+  res: 128
+  seed: 351
+
+  cf_h = carbon_fiber(scale=12, twill=2, gap=0.06, fibers=6, out=height)
+  cf_o = carbon_fiber(scale=12, twill=2, gap=0.06, fibers=6, out=orient)
+  cf_s = carbon_fiber(scale=12, twill=2, gap=0.06, fibers=6, out=sheen)
+  height = tonemap(src=cf_h, mode=reinhard, exposure=1.35, contrast=1.15)
+  base_col = color_ramp(src=cf_s, stops=[0:#42474f, 0.5:#545c68, 1:#788292])
+  albedo = tonemap(src=base_col, mode=aces, exposure=1.25, contrast=1.05)
+  normal = height_to_normal(src=height, strength=3.0, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.02, directions=8, steps=5, strength=1.0)
+  roughness = levels(src=cf_o, in_low=0.0, in_high=1.0, out_low=0.22, out_high=0.34)
+  metallic = constant(0.15)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#;
+    let g = parse_rgm(dsl).expect("parse 93ops carbon");
+    let g_rt = parse_rgm(&g.to_dsl()).expect("roundtrip 93ops carbon");
+    let cpu = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu 93ops carbon");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(audit.passed && audit.score == 100, "93ops carbon audit: {}/100 {:?}", audit.score, audit.issues);
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g_rt, Some(128), EvalBackend::Gpu).expect("gpu 93ops carbon");
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "93ops carbon_fiber+tonemap height MAE={h_mae:.5}");
+        assert!(alb_mae < 0.015, "93ops tonemap(aces) color MAE={alb_mae:.5}");
+    } else {
+        let cpu2 = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu determin 93ops");
+        assert_eq!(cpu.height.data, cpu2.height.data);
+    }
+}
+
+#[test]
+fn test_93ops_circuit_board_and_exposure_tonemap_cpu_gpu_parity() {
+    let dsl = r#"
+material "pcb_cyber_panel_93ops" {
+  res: 128
+  seed: 352
+
+  pcb_h = circuit_board(cells=8, trace_width=0.18, pad_radius=0.24, out=height, seed=42)
+  pcb_t = circuit_board(cells=8, trace_width=0.18, pad_radius=0.24, out=traces, seed=42)
+  pcb_p = circuit_board(cells=8, trace_width=0.18, pad_radius=0.24, out=pads, seed=42)
+  pcb_col = color_ramp(src=pcb_h, stops=[0:#204532, 0.45:#2a6042, 0.75:#b58c44, 1:#d8ba6c])
+  albedo = tonemap(src=pcb_col, mode=exposure, exposure=1.4, contrast=1.05)
+  normal = height_to_normal(src=pcb_h, strength=2.8, kernel=scharr)
+  ao = height_to_ao(src=pcb_h, radius=0.02, directions=8, steps=5, strength=1.0)
+  roughness = levels(src=pcb_t, in_low=0.0, in_high=1.0, out_low=0.45, out_high=0.22)
+  metallic = levels(src=pcb_p, in_low=0.0, in_high=1.0, out_low=0.0, out_high=0.45)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: pcb_h
+    ao: ao
+  }
+}
+"#;
+    let g = parse_rgm(dsl).expect("parse 93ops pcb");
+    let g_rt = parse_rgm(&g.to_dsl()).expect("roundtrip 93ops pcb");
+    let cpu = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu 93ops pcb");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(audit.passed && audit.score == 100, "93ops pcb audit: {}/100 {:?}", audit.score, audit.issues);
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g_rt, Some(128), EvalBackend::Gpu).expect("gpu 93ops pcb");
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "93ops circuit_board height MAE={h_mae:.5}");
+        assert!(alb_mae < 0.015, "93ops circuit_board albedo MAE={alb_mae:.5}");
+    } else {
+        let cpu2 = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu determin 93ops pcb");
+        assert_eq!(cpu.height.data, cpu2.height.data);
     }
 }
