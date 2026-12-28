@@ -4956,7 +4956,7 @@ fn test_preset_37_cyber_pcb_motherboard_cpu_gpu_parity() {
 fn test_100ops_and_40_presets_historic_milestone_catalog() {
     let specs = rugor::dsl::all_op_specs();
     assert_eq!(specs.len(), 100, "v1.4.37 must expose EXACT 100 periodic procedural ops");
-    assert_eq!(PRESETS.len(), 40, "v1.4.37 must ship EXACT 40 flagship AAA presets");
+    assert!(PRESETS.len() >= 42, "v1.4.45 must ship >= 42 flagship AAA presets");
     for required in ["tufted_leather", "rattan_weave", "zellige", "auto_levels"] {
         assert!(specs.iter().any(|&(op, _, _)| op == required), "missing op {required}");
     }
@@ -5151,7 +5151,7 @@ fn test_preset_40_moroccan_zellige_mosaic_cpu_gpu_parity() {
 
 #[test]
 fn test_all_40_presets_catalog_integrity_and_fast_smoke_eval() {
-    assert_eq!(PRESETS.len(), 40);
+    assert_eq!(PRESETS.len(), 42);
     let mut seen = std::collections::HashSet::new();
     for p in PRESETS {
         assert!(seen.insert(p.id), "duplicate preset {}", p.id);
@@ -5434,8 +5434,8 @@ fn test_cli_validate_all_presets_40_pass_and_json_report() {
         String::from_utf8_lossy(&out.stderr)
     );
     let j = parse_json(&String::from_utf8_lossy(&out.stdout)).unwrap();
-    assert_eq!(j.get("total").unwrap().as_u64(), Some(40));
-    assert_eq!(j.get("passed").unwrap().as_u64(), Some(40));
+    assert_eq!(j.get("total").unwrap().as_u64(), Some(42));
+    assert_eq!(j.get("passed").unwrap().as_u64(), Some(42));
     assert_eq!(j.get("failed").unwrap().as_u64(), Some(0));
     assert_eq!(j.get("all_passed").unwrap().as_bool(), Some(true));
 }
@@ -6269,6 +6269,151 @@ fn test_cli_engine_five_ecosystems_unreal_and_blender_scripts() {
     assert!(ue.contains("import unreal") && ue.contains("TC_NORMALMAP") && ue.contains("('ClearCoat'") && ue.contains("('Subsurface'"));
     let bl = fs::read_to_string(tmp.join("agate_banded_geode_blender.py")).unwrap();
     assert!(bl.contains("import bpy") && bl.contains("Coat Weight") && bl.contains("Subsurface Weight") && bl.contains("ShaderNodeDisplacement"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_preset_41_perforated_speaker_grille_cpu_gpu_parity_and_cutout() {
+    let p = find_preset("perforated_speaker_grille").expect("preset #41 missing");
+    let g = parse_rgm(p.dsl).unwrap();
+    assert!(g.estimated_tokens() < 500, "preset #41 tokens={}", g.estimated_tokens());
+
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).unwrap();
+    let rep = audit_pbr_maps(&cpu);
+    assert_eq!(rep.score, 100, "preset #41 CPU audit failed: {:?}", rep.issues);
+
+    let op = cpu.opacity.as_ref().expect("preset #41 opacity missing");
+    let hole_frac = op.data.iter().filter(|&&v| v < 0.5).count() as f32 / op.data.len() as f32;
+    assert!((0.20..=0.65).contains(&hole_frac), "preset #41 hole_frac={hole_frac:.3}");
+    assert!(cpu.anisotropy.is_some(), "preset #41 must expose anisotropy");
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).unwrap();
+        let grep = audit_pbr_maps(&gpu);
+        assert_eq!(grep.score, 100, "preset #41 GPU audit failed: {:?}", grep.issues);
+        let n = cpu.height.data.len() as f32;
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        let op_mae = op.data.iter().zip(gpu.opacity.as_ref().unwrap().data.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / n;
+        assert!(h_mae < 0.015, "preset #41 height MAE={h_mae:.5}");
+        assert!(op_mae < 0.015, "preset #41 opacity MAE={op_mae:.5}");
+        assert!(alb_mae < 0.015, "preset #41 albedo MAE={alb_mae:.5}");
+    }
+}
+
+#[test]
+fn test_preset_42_autumn_leaf_scatter_cpu_gpu_parity_and_cutout() {
+    let p = find_preset("autumn_leaf_scatter").expect("preset #42 missing");
+    let g = parse_rgm(p.dsl).unwrap();
+    assert!(g.estimated_tokens() < 550, "preset #42 tokens={}", g.estimated_tokens());
+
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).unwrap();
+    let rep = audit_pbr_maps(&cpu);
+    assert_eq!(rep.score, 100, "preset #42 CPU audit failed: {:?}", rep.issues);
+
+    let op = cpu.opacity.as_ref().expect("preset #42 opacity missing");
+    let hole_frac = op.data.iter().filter(|&&v| v < 0.5).count() as f32 / op.data.len() as f32;
+    assert!((0.15..=0.75).contains(&hole_frac), "preset #42 hole_frac={hole_frac:.3}");
+    assert!(cpu.subsurface.is_some(), "preset #42 must expose subsurface");
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).unwrap();
+        let grep = audit_pbr_maps(&gpu);
+        assert_eq!(grep.score, 100, "preset #42 GPU audit failed: {:?}", grep.issues);
+        let n = cpu.height.data.len() as f32;
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        let op_mae = op.data.iter().zip(gpu.opacity.as_ref().unwrap().data.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        let sss_mae = cpu.subsurface.as_ref().unwrap().data.iter().zip(gpu.subsurface.as_ref().unwrap().data.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / n;
+        assert!(h_mae < 0.015, "preset #42 height MAE={h_mae:.5}");
+        assert!(op_mae < 0.015, "preset #42 opacity MAE={op_mae:.5}");
+        assert!(sss_mae < 0.015, "preset #42 subsurface MAE={sss_mae:.5}");
+        assert!(alb_mae < 0.015, "preset #42 albedo MAE={alb_mae:.5}");
+    }
+}
+
+#[test]
+fn test_cli_search_channel_opacity_and_ir_roundtrip_42_presets() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let out = std::process::Command::new(bin)
+        .args(["search", "--channel", "opacity", "--json"])
+        .output()
+        .expect("run rugor search --channel opacity");
+    assert!(out.status.success(), "search --channel failed: {}", String::from_utf8_lossy(&out.stderr));
+    let j = parse_json(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    let arr = j.get("presets").unwrap().as_array().unwrap();
+    assert!(arr.len() >= 2);
+    let ids: Vec<&str> = arr.iter().filter_map(|v| v.get("id").and_then(|s| s.as_str())).collect();
+    assert!(ids.contains(&"perforated_speaker_grille"));
+    assert!(ids.contains(&"autumn_leaf_scatter"));
+
+    // Verify CLI `rugor ir` preserves `opacity` on both #41 and #42
+    for preset in ["perforated_speaker_grille", "autumn_leaf_scatter"] {
+        let ir_out = std::process::Command::new(bin)
+            .args(["ir", "--preset", preset])
+            .output()
+            .expect("run rugor ir");
+        assert!(ir_out.status.success());
+        let ir_str = String::from_utf8_lossy(&ir_out.stdout);
+        assert!(ir_str.contains("\"opacity\""), "{preset} IR missing opacity");
+    }
+}
+
+#[test]
+fn test_cli_build_preset_41_and_42_html_opacity_and_five_engines_end_to_end() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp = std::env::temp_dir().join(format!("rugor_v1445_cutout_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    for preset in ["perforated_speaker_grille", "autumn_leaf_scatter"] {
+        let out_dir = tmp.join(preset);
+        let st = std::process::Command::new(bin)
+            .args([
+                "build",
+                "--preset",
+                preset,
+                "-r",
+                "64",
+                "--html",
+                "--mtlx",
+                "--usda",
+                "--pack",
+                "unity,orm",
+                "--engine",
+                "all",
+                "--backend",
+                "cpu",
+                "-o",
+                out_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run rugor build preset 41/42");
+        assert!(st.status.success(), "{preset} build failed: {}", String::from_utf8_lossy(&st.stderr));
+
+        let html = fs::read_to_string(out_dir.join(format!("{preset}_viewer.html"))).unwrap();
+        assert!(!html.contains("http://") && !html.contains("https://"));
+        assert!(html.contains("HAS_OP=true"));
+        assert!(html.contains("if(u_has_op==1&&op<0.5)discard;"));
+        assert!(html.contains("gl_FrontFacing"));
+        assert!(html.contains("Dramatic Rim"));
+        assert!(html.contains("setTile(4)"));
+        assert!(html.contains("Right: Opacity"));
+
+        // Verify RGBA cutout albedo + all 5 engines
+        let alb = rugor::export::png::decode_png(&fs::read(out_dir.join(format!("{preset}_albedo.png"))).unwrap()).unwrap();
+        assert!(alb.rgba.iter().any(|p| p[3] < 0.5) && alb.rgba.iter().any(|p| p[3] > 0.5));
+        assert!(out_dir.join(format!("{preset}_godot.tres")).exists());
+        assert!(out_dir.join(format!("{preset}_unity.mat")).exists());
+        assert!(out_dir.join(format!("{preset}_threejs.mjs")).exists());
+        assert!(out_dir.join(format!("{preset}_unreal.py")).exists());
+        assert!(out_dir.join(format!("{preset}_blender.py")).exists());
+    }
 
     let _ = fs::remove_dir_all(&tmp);
 }

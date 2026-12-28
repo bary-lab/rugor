@@ -963,4 +963,43 @@ mod tests {
         let bl = export_engine_material_str(dsl, 64, "blender").unwrap();
         assert!(bl.contains("bsdf.inputs['Alpha']") && bl.contains("mat.blend_method = 'CLIP'"));
     }
+
+    #[test]
+    fn test_wasm_api_presets_41_and_42_opacity_audit_and_five_engines() {
+        for id in ["perforated_speaker_grille", "autumn_leaf_scatter"] {
+            let dsl = find_preset(id).unwrap().dsl;
+            let synth = parse_json(&synthesize_and_audit_json(dsl, 64).unwrap()).unwrap();
+            assert_eq!(synth.get("has_opacity").unwrap().as_bool(), Some(true));
+            assert_eq!(synth.get("audit").unwrap().get("score").unwrap().as_u64(), Some(100));
+
+            let glb = export_glb_bytes(dsl, 64, 64).unwrap();
+            let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+            let glb_json = std::str::from_utf8(&glb[20..20 + json_len]).unwrap();
+            assert!(glb_json.contains("MASK"));
+
+            let usda = export_usda_string(dsl, 64).unwrap();
+            assert!(usda.contains("inputs:opacityThreshold = 0.5"));
+
+            let mtlx = export_mtlx_string(dsl, 64).unwrap();
+            assert!(mtlx.contains("geometry_opacity") && mtlx.contains("out_opacity_c3"));
+
+            for eng in ["godot", "unity", "threejs", "unreal", "blender"] {
+                let src = export_engine_material_str(dsl, 64, eng).unwrap();
+                assert!(!src.is_empty(), "{id} empty export for {eng}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_wasm_api_search_opacity_channel_json() {
+        let j = parse_json(&search_presets_json("", Some("opacity"))).unwrap();
+        assert!(j.get("count").unwrap().as_u64().unwrap() >= 2);
+        let arr = j.get("presets").unwrap().as_array().unwrap();
+        let ids: Vec<&str> = arr
+            .iter()
+            .filter_map(|v| v.get("id").and_then(|s| s.as_str()))
+            .collect();
+        assert!(ids.contains(&"perforated_speaker_grille"));
+        assert!(ids.contains(&"autumn_leaf_scatter"));
+    }
 }

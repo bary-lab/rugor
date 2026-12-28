@@ -2434,7 +2434,7 @@ mod tests {
     #[test]
     fn test_all_30_presets_parse_valid_dag_zero_dead_nodes_and_unique_ids() {
         let mut ids = std::collections::HashSet::new();
-        assert_eq!(crate::presets::PRESETS.len(), 40);
+        assert_eq!(crate::presets::PRESETS.len(), 42);
         for p in crate::presets::PRESETS {
             assert!(ids.insert(p.id), "duplicate preset id '{}'", p.id);
             let g = parse_rgm(p.dsl).unwrap_or_else(|e| panic!("preset '{}' parse failed: {e}", p.id));
@@ -2490,7 +2490,7 @@ output { ao: ao  height: h_mix  metallic: m  roughness: r  normal: n  albedo: al
 
     #[test]
     fn test_ir_json_lossless_roundtrip_all_40_presets() {
-        assert_eq!(crate::presets::PRESETS.len(), 40);
+        assert_eq!(crate::presets::PRESETS.len(), 42);
         for p in crate::presets::PRESETS {
             let g0 = parse_rgm(p.dsl).unwrap_or_else(|e| panic!("parse {}: {e}", p.id));
             let fmt0 = format_graph(&g0).unwrap();
@@ -2552,5 +2552,18 @@ output { ao: ao  height: h_mix  metallic: m  roughness: r  normal: n  albedo: al
         assert!(g_opaque.output.opacity.is_none());
         let diff = diff_graphs(&g, &g_opaque);
         assert!(diff.output_changes.iter().any(|c| c.contains("opacity")));
+    }
+
+    #[test]
+    fn test_all_42_presets_cse_dne_zero_dead_nodes_and_canonical_fmt() {
+        assert_eq!(crate::presets::PRESETS.len(), 42);
+        for p in crate::presets::PRESETS {
+            let f1 = format_dsl(p.dsl, false).unwrap_or_else(|e| panic!("fmt {}: {e}", p.id));
+            let f2 = format_dsl(&f1, false).unwrap();
+            assert_eq!(f1, f2, "preset {} formatter not idempotent", p.id);
+            let g = parse_rgm(&f1).unwrap();
+            let (_, rep) = optimize_graph_dne(&g).unwrap();
+            assert_eq!(rep.before_nodes, rep.after_nodes, "preset {} has dead nodes", p.id);
+        }
     }
 }

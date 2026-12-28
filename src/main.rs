@@ -55,8 +55,8 @@ COMMANDS:
   preview     Cook-Torrance GGX raytraced material ball + 2x2 tiled & contact sheets
   patch       Semantically patch <node>.<param>=<val> in a .rgm graph
   bench       Per-node profiler (--res 512 [--json]) or multi-res 1K/2K/4K/8K benchmark
-  presets     List 40 built-in AAA PBR presets (--dump <id>)
-  search      Search 40 presets by query/tags & --has clearcoat|subsurface|emissive|anisotropy
+  presets     List 42 built-in AAA PBR presets (--dump <id>)
+  search      Search 42 presets by query/tags & --has/--channel clearcoat|subsurface|emissive|anisotropy|opacity
   match       Reverse-match reference <photo.png> to Top-K presets (--top 3 --emit-rgm <out.rgm>)
   ops         List all 100 periodic procedural ops & params
   fmt         Format & validate .rgm (--optimize, --check, -w/--write)
@@ -274,12 +274,12 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "search" => {
-            let has_ch = flag_val(rest, "", "--has");
+            let has_ch = flag_val(rest, "", "--has").or_else(|| flag_val(rest, "", "--channel"));
             let mut query_parts: Vec<&str> = Vec::new();
             let mut i = 0usize;
             while i < rest.len() {
                 let a = rest[i].as_str();
-                if a == "--has" {
+                if a == "--has" || a == "--channel" {
                     i += 2;
                     continue;
                 }

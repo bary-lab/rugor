@@ -134,10 +134,22 @@ pub fn encode_html_viewer(maps: &PbrMaps, max_tex_res: u32) -> String {
         .as_ref()
         .map(|cc| encode_data_uri(w, h, max_tex_res, UriSrc::Gray(&cc.data)))
         .unwrap_or_else(|| encode_data_uri(2, 2, 2, UriSrc::SolidGray(0)));
+    let op_uri = maps
+        .opacity
+        .as_ref()
+        .map(|op| encode_data_uri(w, h, max_tex_res, UriSrc::Gray(&op.data)))
+        .unwrap_or_else(|| encode_data_uri(2, 2, 2, UriSrc::SolidGray(255)));
 
     let title = html_escape(&maps.name);
     let has_em = if maps.emissive.is_some() { "true" } else { "false" };
     let has_cc = if maps.clearcoat.is_some() { "true" } else { "false" };
+    let has_op = if maps.opacity.is_some() { "true" } else { "false" };
+    let has_op_i = if maps.opacity.is_some() { 1 } else { 0 };
+    let main_bg = if maps.opacity.is_some() {
+        "repeating-conic-gradient(#1f2630 0% 25%,#12171e 0% 50%) 50%/24px 24px"
+    } else {
+        "radial-gradient(circle at 50% 45%,#1d2430,#0b0e13)"
+    };
     let ver = env!("CARGO_PKG_VERSION");
 
     format!(
@@ -152,7 +164,7 @@ pub fn encode_html_viewer(maps: &PbrMaps, max_tex_res: u32) -> String {
 *{{box-sizing:border-box;margin:0;padding:0}}
 body{{background:var(--bg);color:var(--fg);font:13px/1.45 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;display:flex;height:100vh;overflow:hidden}}
 aside{{width:280px;background:var(--panel);border-right:1px solid var(--border);padding:16px;display:flex;flex-direction:column;gap:14px;overflow-y:auto}}
-main{{flex:1;position:relative;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at 50% 45%,#1d2430,#0b0e13)}}
+main{{flex:1;position:relative;display:flex;align-items:center;justify-content:center;background:{main_bg}}}
 canvas{{width:100%;height:100%;display:block;cursor:grab}}
 canvas:active{{cursor:grabbing}}
 h1{{font-size:15px;font-weight:600;word-break:break-word}}
@@ -160,7 +172,7 @@ h1{{font-size:15px;font-weight:600;word-break:break-word}}
 .grp{{display:flex;flex-direction:column;gap:6px}}
 .lbl{{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}}
 .btns{{display:grid;grid-template-columns:1fr 1fr;gap:6px}}
-.btns3{{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px}}
+.btns4{{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}}
 select{{background:#21262d;color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:5px 8px;font-size:12px;width:100%}}
 button{{background:#21262d;color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:12px;cursor:pointer;transition:.12s}}
 button:hover{{border-color:var(--accent)}}
@@ -188,19 +200,22 @@ input[type=range]{{width:100%;accent-color:var(--accent)}}
 </div>
 <div class="grp">
 <div class="lbl">Environment Lighting</div>
-<div class="btns3">
-<button id="e-0" class="on" onclick="setEnv(0)">Studio</button>
-<button id="e-1" onclick="setEnv(1)">Outdoor</button>
-<button id="e-2" onclick="setEnv(2)">Warm</button>
+<div class="btns">
+<button id="e-0" class="on" title="Studio Softbox" onclick="setEnv(0)">Studio</button>
+<button id="e-1" title="Outdoor Warm Sunset" onclick="setEnv(1)">Warm Sunset</button>
+<button id="e-2" title="Outdoor Cool Overcast" onclick="setEnv(2)">Cool Overcast</button>
+<button id="e-3" title="Dramatic Rim Light" onclick="setEnv(3)">Dramatic Rim</button>
 </div>
 </div>
 <div class="grp">
-<div class="lbl">Tiling Repeat</div>
-<div class="btns3">
-<button id="t-1" class="on" onclick="setTile(1)">1×1</button>
-<button id="t-2" onclick="setTile(2)">2×2</button>
-<button id="t-3" onclick="setTile(3)">3×3</button>
+<div class="lbl">UV Tiling Repeat</div>
+<div class="btns4">
+<button id="t-1" class="on" onclick="setTile(1)">1×</button>
+<button id="t-2" onclick="setTile(2)">2×</button>
+<button id="t-3" onclick="setTile(3)">3×</button>
+<button id="t-4" onclick="setTile(4)">4×</button>
 </div>
+<label class="sl"><span>Repeat Scale<b id="v-tile">1×</b></span><input id="tile-sl" type="range" min="1" max="4" step="1" value="1"/></label>
 </div>
 <div class="grp">
 <div class="lbl">Split-Wipe Compare</div>
@@ -218,6 +233,7 @@ input[type=range]{{width:100%;accent-color:var(--accent)}}
 <option value="6">Right: AO</option>
 <option value="7">Right: Emissive</option>
 <option value="8">Right: Clearcoat</option>
+<option value="9">Right: Opacity</option>
 </select>
 </div>
 <div class="grp">
@@ -232,6 +248,7 @@ input[type=range]{{width:100%;accent-color:var(--accent)}}
 <button id="c-6" onclick="setCh(6)">AO</button>
 <button id="c-7" onclick="setCh(7)">Emissive</button>
 <button id="c-8" onclick="setCh(8)">Clearcoat</button>
+<button id="c-9" onclick="setCh(9)">Opacity</button>
 </div>
 </div>
 <div class="grp">
@@ -246,15 +263,15 @@ input[type=range]{{width:100%;accent-color:var(--accent)}}
 <canvas id="cv"></canvas>
 <div id="wipe-line"></div>
 <div id="wipe-tag">Lit PBR | Normal</div>
-<div class="hud">Drag canvas to orbit · Split-Wipe &amp; 3 Environments · Zero-CDN WebGL2 GGX PBR Inspector</div>
+<div class="hud">Drag canvas to orbit · Split-Wipe · 4 IBL Environments · Opacity Alpha-Test · Zero-CDN WebGL2 GGX PBR</div>
 </main>
 <script>
 const MAPS={{
 albedo:"{alb_uri}",normal:"{nrm_uri}",roughness:"{rgh_uri}",metallic:"{met_uri}",
-height:"{hgt_uri}",ao:"{ao_uri}",orm:"{orm_uri}",emissive:"{emi_uri}",clearcoat:"{cc_uri}"
+height:"{hgt_uri}",ao:"{ao_uri}",orm:"{orm_uri}",emissive:"{emi_uri}",clearcoat:"{cc_uri}",opacity:"{op_uri}"
 }};
-const HAS_EM={has_em},HAS_CC={has_cc};
-const CH_NAMES=['PBR Lit','Albedo','Normal','Roughness','Metallic','Height','AO','Emissive','Clearcoat'];
+const HAS_EM={has_em},HAS_CC={has_cc},HAS_OP={has_op};
+const CH_NAMES=['PBR Lit','Albedo','Normal','Roughness','Metallic','Height','AO','Emissive','Clearcoat','Opacity'];
 const S={{geom:0,ch:0,tile:1,env:0,sw:0,swPos:0.5,swCh:2,az:38,el:42,ex:1.15,ns:1.0,rotX:0.0,rotY:0.0}};
 function updateWipeUI(){{
 const wl=document.getElementById('wipe-line'),wt=document.getElementById('wipe-tag');
@@ -264,9 +281,10 @@ wl.style.left=(S.swPos*100).toFixed(1)+'%';
 wt.textContent='Lit PBR | '+CH_NAMES[S.swCh];
 }}
 function setGeom(g){{S.geom=g;['g-sphere','g-plane'].forEach((id,i)=>document.getElementById(id).classList.toggle('on',i===g));draw();}}
-function setEnv(e){{S.env=e;[0,1,2].forEach(i=>document.getElementById('e-'+i).classList.toggle('on',i===e));draw();}}
-function setCh(c){{S.ch=c;for(let i=0;i<=8;i++)document.getElementById('c-'+i).classList.toggle('on',i===c);if(S.sw)setSplit(0);else draw();}}
-function setTile(t){{S.tile=t;[1,2,3].forEach(k=>document.getElementById('t-'+k).classList.toggle('on',t===k));draw();}}
+function setEnv(e){{S.env=e;[0,1,2,3].forEach(i=>document.getElementById('e-'+i).classList.toggle('on',i===e));draw();}}
+function setCh(c){{S.ch=c;for(let i=0;i<=9;i++)document.getElementById('c-'+i).classList.toggle('on',i===c);if(S.sw)setSplit(0);else draw();}}
+function setTile(t){{S.tile=t;[1,2,3,4].forEach(k=>document.getElementById('t-'+k).classList.toggle('on',t===k));document.getElementById('tile-sl').value=t;document.getElementById('v-tile').textContent=t+'×';draw();}}
+document.getElementById('tile-sl').addEventListener('input',e=>setTile(parseInt(e.target.value,10)));
 function setSplit(on){{S.sw=on;document.getElementById('sw-0').classList.toggle('on',!on);document.getElementById('sw-1').classList.toggle('on',!!on);updateWipeUI();draw();}}
 function setSplitCh(c){{S.swCh=c;if(!S.sw)setSplit(1);else{{updateWipeUI();draw();}}}}
 document.getElementById('sw').addEventListener('input',e=>{{
@@ -291,14 +309,14 @@ const dx=e.clientX-lx,dy=e.clientY-ly;lx=e.clientX;ly=e.clientY;
 S.rotY+=dx*0.008;S.rotX=Math.max(-1.2,Math.min(1.2,S.rotX+dy*0.008));
 draw();
 }});
-const gl=cv.getContext('webgl2')||cv.getContext('webgl');
+const gl=cv.getContext('webgl2',{{alpha:true}})||cv.getContext('webgl',{{alpha:true}});
 let prog,tex={{}},ready=0;
 const VS=`attribute vec2 a_p;varying vec2 v_uv;void main(){{v_uv=a_p*0.5+0.5;gl_Position=vec4(a_p,0.0,1.0);}}`;
 const FS=`precision highp float;
 varying vec2 v_uv;
-uniform sampler2D u_alb,u_nrm,u_orm,u_hgt,u_emi,u_cc;
+uniform sampler2D u_alb,u_nrm,u_orm,u_hgt,u_emi,u_cc,u_op;
 uniform vec2 u_res;
-uniform int u_geom,u_ch,u_env,u_sw,u_sw_ch;
+uniform int u_geom,u_ch,u_env,u_sw,u_sw_ch,u_has_op;
 uniform float u_tile,u_sw_pos,u_az,u_el,u_ex,u_ns,u_rx,u_ry;
 const float PI=3.14159265359;
 vec3 srgb2lin(vec3 c){{return pow(max(c,vec3(0.0)),vec3(2.2));}}
@@ -309,15 +327,21 @@ float st=clamp(d.y*0.5+0.5,0.0,1.0);
 float sh=clamp(1.0-r,0.05,1.0);
 float pw=4.0+sh*sh*48.0;
 if(u_env==1){{
-vec3 e=mix(vec3(0.11,0.10,0.08),vec3(0.24,0.44,0.72),st);
-e+=vec3(3.8,3.45,2.85)*pow(max(dot(d,normalize(vec3(0.55,0.72,0.42))),0.0),pw*1.1)*(0.4+0.6*sh);
-e+=vec3(0.75,1.15,1.75)*pow(max(dot(d,normalize(vec3(-0.6,0.75,0.3))),0.0),pw*0.4)*(0.35+0.65*sh);
+vec3 e=mix(vec3(0.10,0.06,0.05),vec3(0.38,0.20,0.16),st);
+e+=vec3(4.1,2.35,1.15)*pow(max(dot(d,normalize(vec3(0.68,0.34,0.48))),0.0),pw*1.1)*(0.4+0.6*sh);
+e+=vec3(0.55,0.75,1.35)*pow(max(dot(d,normalize(vec3(-0.65,0.72,0.3))),0.0),pw*0.45)*(0.35+0.65*sh);
 return e;
 }}
 if(u_env==2){{
-vec3 e=mix(vec3(0.08,0.05,0.03),vec3(0.32,0.22,0.14),st);
-e+=vec3(3.4,2.25,1.25)*pow(max(dot(d,normalize(vec3(0.6,0.58,0.52))),0.0),pw)*(0.35+0.65*sh);
-e+=vec3(1.4,0.95,0.6)*pow(max(dot(d,normalize(vec3(-0.7,0.35,0.6))),0.0),pw*0.6)*(0.3+0.7*sh);
+vec3 e=mix(vec3(0.12,0.14,0.16),vec3(0.42,0.48,0.56),st);
+e+=vec3(1.65,1.85,2.15)*pow(max(dot(d,normalize(vec3(0.0,0.95,0.28))),0.0),pw*0.35)*(0.35+0.65*sh);
+e+=vec3(0.95,1.10,1.30)*pow(max(dot(d,normalize(vec3(-0.7,0.5,0.5))),0.0),pw*0.3)*(0.3+0.7*sh);
+return e;
+}}
+if(u_env==3){{
+vec3 e=mix(vec3(0.02,0.025,0.035),vec3(0.08,0.10,0.14),st);
+e+=vec3(4.5,3.8,3.1)*pow(max(dot(d,normalize(vec3(0.75,0.55,-0.35))),0.0),pw*1.3)*(0.45+0.55*sh);
+e+=vec3(1.2,2.6,3.8)*pow(max(dot(d,normalize(vec3(-0.82,0.35,-0.45))),0.0),pw*1.1)*(0.4+0.6*sh);
 return e;
 }}
 vec3 e=mix(vec3(0.06,0.065,0.075),vec3(0.28,0.31,0.36),st);
@@ -340,17 +364,17 @@ vec3 spec=F*(D*G/max(4.0*ndv*ndl,1e-5));
 vec3 diff=(1.0-F)*(1.0-m)*alb/PI;
 return (diff+spec)*lc*ndl;
 }}
-vec3 sampleCh(int c,vec3 albS,vec3 nrmS,vec3 orm,float hgt,vec3 emiS,float cc){{
+vec3 sampleCh(int c,vec3 albS,vec3 nrmS,vec3 orm,float hgt,vec3 emiS,float cc,float op){{
 if(c==1)return albS;if(c==2)return nrmS;if(c==3)return vec3(orm.g);
 if(c==4)return vec3(orm.b);if(c==5)return vec3(hgt);if(c==6)return vec3(orm.r);
-if(c==7)return emiS;return vec3(cc);
+if(c==7)return emiS;if(c==8)return vec3(cc);return vec3(op);
 }}
 void main(){{
 vec2 p=(v_uv*2.0-1.0);p.x*=u_res.x/max(u_res.y,1.0);
 vec2 uv;vec3 Ngeo,T,B,V;
 if(u_geom==0){{
 float r2=dot(p,p);
-if(r2>0.72){{gl_FragColor=vec4(mix(vec3(0.06,0.07,0.09),vec3(0.12,0.14,0.18),v_uv.y),1.0);return;}}
+if(r2>0.72){{if(u_has_op==1)discard;gl_FragColor=vec4(mix(vec3(0.06,0.07,0.09),vec3(0.12,0.14,0.18),v_uv.y),1.0);return;}}
 vec3 sp=vec3(p/sqrt(0.72),sqrt(max(0.0,1.0-r2/0.72)));
 float cy=cos(u_ry),sy=sin(u_ry),cx=cos(u_rx),sx=sin(u_rx);
 vec3 s1=vec3(sp.x*cy+sp.z*sy,sp.y,-sp.x*sy+sp.z*cy);
@@ -367,17 +391,20 @@ vec3 orm=texture2D(u_orm,uv).rgb;
 float hgt=texture2D(u_hgt,uv).r;
 vec3 emiS=texture2D(u_emi,uv).rgb;
 float cc=texture2D(u_cc,uv).r;
+float op=texture2D(u_op,uv).r;
 int activeCh=(u_sw==1)?((v_uv.x>=u_sw_pos)?u_sw_ch:0):u_ch;
-if(activeCh>0){{gl_FragColor=vec4(sampleCh(activeCh,albS,nrmS,orm,hgt,emiS,cc),1.0);return;}}
+if(activeCh>0){{gl_FragColor=vec4(sampleCh(activeCh,albS,nrmS,orm,hgt,emiS,cc,op),1.0);return;}}
+if(u_has_op==1&&op<0.5)discard;
 vec3 alb=srgb2lin(albS);vec3 emi=srgb2lin(emiS);
 float ao=max(orm.r,0.08),rgh=clamp(orm.g,0.045,1.0),met=clamp(orm.b,0.0,1.0);
 vec3 tn=nrmS*2.0-1.0;tn.xy*=u_ns;
 vec3 N=normalize(T*tn.x+B*tn.y+Ngeo*max(tn.z,0.1));
+N=gl_FrontFacing?N:-N;
 float az=radians(u_az),el=radians(u_el);
 vec3 L1=normalize(vec3(cos(el)*sin(az),sin(el),cos(el)*cos(az)));
 vec3 L2=normalize(vec3(-0.7,0.35,0.55));
-vec3 lc1=(u_env==1)?vec3(3.4,3.15,2.7):((u_env==2)?vec3(3.2,2.15,1.2):vec3(2.9,2.75,2.55));
-vec3 lc2=(u_env==1)?vec3(0.75,1.05,1.45):((u_env==2)?vec3(1.1,0.75,0.45):vec3(0.85,0.95,1.15));
+vec3 lc1=(u_env==1)?vec3(3.6,2.2,1.15):((u_env==2)?vec3(1.6,1.8,2.05):((u_env==3)?vec3(3.8,3.2,2.6):vec3(2.9,2.75,2.55)));
+vec3 lc2=(u_env==1)?vec3(0.65,0.85,1.35):((u_env==2)?vec3(1.0,1.15,1.3):((u_env==3)?vec3(0.95,2.1,3.2):vec3(0.85,0.95,1.15)));
 vec3 col=ggx(N,V,L1,lc1,alb,rgh,met)+ggx(N,V,L2,lc2,alb,rgh,met);
 float ndv=max(dot(N,V),1e-4);vec3 R=reflect(-V,N);
 vec3 F0=mix(vec3(0.04),alb,met);
@@ -400,7 +427,7 @@ gl.linkProgram(prog);gl.useProgram(prog);
 const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
 gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
 const loc=gl.getAttribLocation(prog,'a_p');gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
-const names=['albedo','normal','orm','height','emissive','clearcoat'];
+const names=['albedo','normal','orm','height','emissive','clearcoat','opacity'];
 names.forEach((n,i)=>{{
 const img=new Image();
 img.onload=()=>{{
@@ -416,22 +443,24 @@ img.src=MAPS[n];
 }});
 }}
 function draw(){{
-if(!gl||ready<6)return;
+if(!gl||ready<7)return;
 const dpr=window.devicePixelRatio||1,w=Math.floor(cv.clientWidth*dpr),h=Math.floor(cv.clientHeight*dpr);
 if(cv.width!==w||cv.height!==h){{cv.width=w;cv.height=h;}}
-gl.viewport(0,0,w,h);gl.useProgram(prog);
+gl.viewport(0,0,w,h);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.useProgram(prog);
 gl.uniform1i(gl.getUniformLocation(prog,'u_alb'),0);
 gl.uniform1i(gl.getUniformLocation(prog,'u_nrm'),1);
 gl.uniform1i(gl.getUniformLocation(prog,'u_orm'),2);
 gl.uniform1i(gl.getUniformLocation(prog,'u_hgt'),3);
 gl.uniform1i(gl.getUniformLocation(prog,'u_emi'),4);
 gl.uniform1i(gl.getUniformLocation(prog,'u_cc'),5);
+gl.uniform1i(gl.getUniformLocation(prog,'u_op'),6);
 gl.uniform2f(gl.getUniformLocation(prog,'u_res'),w,h);
 gl.uniform1i(gl.getUniformLocation(prog,'u_geom'),S.geom);
 gl.uniform1i(gl.getUniformLocation(prog,'u_ch'),S.ch);
 gl.uniform1i(gl.getUniformLocation(prog,'u_env'),S.env);
 gl.uniform1i(gl.getUniformLocation(prog,'u_sw'),S.sw);
 gl.uniform1i(gl.getUniformLocation(prog,'u_sw_ch'),S.swCh);
+gl.uniform1i(gl.getUniformLocation(prog,'u_has_op'),{has_op_i});
 gl.uniform1f(gl.getUniformLocation(prog,'u_tile'),S.tile);
 gl.uniform1f(gl.getUniformLocation(prog,'u_sw_pos'),S.swPos);
 gl.uniform1f(gl.getUniformLocation(prog,'u_az'),S.az);
@@ -525,7 +554,99 @@ mod tests {
         assert!(html.contains("Studio") && html.contains("Outdoor") && html.contains("Warm"));
         assert!(html.contains("setEnv(0)") && html.contains("setEnv(1)") && html.contains("setEnv(2)"));
         assert!(html.contains("u_env"));
-        // 1x / 2x / 3x seamless tiling repeat buttons
-        assert!(html.contains("setTile(1)") && html.contains("setTile(2)") && html.contains("setTile(3)"));
+        // 1x / 2x / 3x / 4x seamless tiling repeat buttons
+        assert!(html.contains("setTile(1)") && html.contains("setTile(2)") && html.contains("setTile(3)") && html.contains("setTile(4)"));
+    }
+
+    #[test]
+    fn test_html_viewer_opacity_alpha_test_discard_double_sided_and_checkerboard() {
+        let maps = PbrMaps {
+            name: "cutout_grille_viewer".to_string(),
+            width: 16,
+            height_px: 16,
+            normal_format: NormalFormat::OpenGl,
+            albedo: ColorBuf::new(16, 16, [0.6, 0.6, 0.65, 1.0]),
+            normal: ColorBuf::new(16, 16, [0.5, 0.5, 1.0, 1.0]),
+            roughness: ScalarBuf::new(16, 16, 0.3),
+            metallic: ScalarBuf::new(16, 16, 0.9),
+            height: ScalarBuf::new(16, 16, 0.5),
+            ao: ScalarBuf::new(16, 16, 0.9),
+            emissive: None,
+            clearcoat: None,
+            bent_normal: None,
+            anisotropy: None,
+            subsurface: None,
+            opacity: Some(ScalarBuf::new(16, 16, 0.4)),
+            backend: "cpu-simd".to_string(),
+            compute_ms: 1.0,
+            kernel_ms: 1.0,
+        };
+        let html = encode_html_viewer(&maps, 32);
+        assert!(!html.contains("http://") && !html.contains("https://"));
+        assert!(html.contains("HAS_OP=true"));
+        assert!(html.contains("repeating-conic-gradient"));
+        assert!(html.contains("if(u_has_op==1&&op<0.5)discard;"));
+        assert!(html.contains("gl_FrontFacing"));
+        assert!(html.contains("id=\"c-9\""));
+        assert!(html.contains("value=\"9\">Right: Opacity"));
+    }
+
+    #[test]
+    fn test_html_viewer_four_ibl_environments_and_4x_tiling_slider() {
+        let maps = PbrMaps {
+            name: "ibl_env_viewer".to_string(),
+            width: 16,
+            height_px: 16,
+            normal_format: NormalFormat::OpenGl,
+            albedo: ColorBuf::new(16, 16, [0.5, 0.5, 0.5, 1.0]),
+            normal: ColorBuf::new(16, 16, [0.5, 0.5, 1.0, 1.0]),
+            roughness: ScalarBuf::new(16, 16, 0.3),
+            metallic: ScalarBuf::new(16, 16, 0.1),
+            height: ScalarBuf::new(16, 16, 0.5),
+            ao: ScalarBuf::new(16, 16, 0.9),
+            emissive: None,
+            clearcoat: None,
+            bent_normal: None,
+            anisotropy: None,
+            subsurface: None,
+            opacity: None,
+            backend: "cpu-simd".to_string(),
+            compute_ms: 1.0,
+            kernel_ms: 1.0,
+        };
+        let html = encode_html_viewer(&maps, 32);
+        for env_lbl in ["Studio", "Warm Sunset", "Cool Overcast", "Dramatic Rim"] {
+            assert!(html.contains(env_lbl), "missing IBL environment '{env_lbl}'");
+        }
+        assert!(html.contains("setEnv(0)") && html.contains("setEnv(1)") && html.contains("setEnv(2)") && html.contains("setEnv(3)"));
+        assert!(html.contains("id=\"tile-sl\"") && html.contains("max=\"4\"") && html.contains("setTile(4)"));
+    }
+
+    #[test]
+    fn test_html_viewer_opaque_material_sets_has_op_false() {
+        let maps = PbrMaps {
+            name: "solid_mat".to_string(),
+            width: 8,
+            height_px: 8,
+            normal_format: NormalFormat::OpenGl,
+            albedo: ColorBuf::new(8, 8, [0.5, 0.5, 0.5, 1.0]),
+            normal: ColorBuf::new(8, 8, [0.5, 0.5, 1.0, 1.0]),
+            roughness: ScalarBuf::new(8, 8, 0.4),
+            metallic: ScalarBuf::new(8, 8, 0.0),
+            height: ScalarBuf::new(8, 8, 0.5),
+            ao: ScalarBuf::new(8, 8, 0.9),
+            emissive: None,
+            clearcoat: None,
+            bent_normal: None,
+            anisotropy: None,
+            subsurface: None,
+            opacity: None,
+            backend: "cpu-simd".to_string(),
+            compute_ms: 1.0,
+            kernel_ms: 1.0,
+        };
+        let html = encode_html_viewer(&maps, 16);
+        assert!(html.contains("HAS_OP=false"));
+        assert!(!html.contains("repeating-conic-gradient"));
     }
 }

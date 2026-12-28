@@ -652,7 +652,7 @@ mod tests {
 
     #[test]
     fn test_search_presets_by_query_category_and_extended_channel() {
-        assert_eq!(search_presets("", None).len(), 40);
+        assert_eq!(search_presets("", None).len(), 42);
         let cc = search_presets("", Some("clearcoat"));
         assert!(cc.len() >= 8);
         assert!(cc.iter().any(|p| p.id == "moroccan_zellige_mosaic"));
@@ -773,13 +773,55 @@ mod tests {
         // Simulate a Windows git autocrlf checkout by converting every LF to CRLF
         let crlf_text = raw_lf.replace('\n', "\r\n");
         let parsed = parse_presets_normalized(crlf_text);
-        assert_eq!(parsed.len(), 40, "CRLF catalog must parse all 40 presets");
+        assert_eq!(parsed.len(), 42, "CRLF catalog must parse all 42 presets");
         for (a, b) in parsed.iter().zip(PRESETS.iter()) {
             assert_eq!(a.id, b.id);
             assert_eq!(a.category, b.category);
             assert_eq!(a.summary, b.summary);
             assert_eq!(a.dsl, b.dsl);
             assert!(!a.id.contains('\r') && !a.summary.contains('\r') && !a.dsl.contains('\r'));
+        }
+    }
+
+    #[test]
+    fn test_search_presets_opacity_channel_finds_41_and_42() {
+        let op_hits = search_presets("", Some("opacity"));
+        assert!(op_hits.len() >= 2, "expected >=2 opacity presets, got {}", op_hits.len());
+        assert!(op_hits.iter().any(|p| p.id == "perforated_speaker_grille"));
+        assert!(op_hits.iter().any(|p| p.id == "autumn_leaf_scatter"));
+
+        let grille = search_presets("speaker", Some("opacity"));
+        assert_eq!(grille.len(), 1);
+        assert_eq!(grille[0].id, "perforated_speaker_grille");
+
+        let foliage = search_presets("foliage", Some("opacity"));
+        assert_eq!(foliage.len(), 1);
+        assert_eq!(foliage[0].id, "autumn_leaf_scatter");
+    }
+
+    #[test]
+    fn test_presets_41_and_42_opacity_cutout_ratios_non_degenerate() {
+        for id in ["perforated_speaker_grille", "autumn_leaf_scatter"] {
+            let p = find_preset(id).unwrap_or_else(|| panic!("preset {id} missing"));
+            let g = crate::dsl::parse_rgm(p.dsl).unwrap();
+            assert!(g.estimated_tokens() < 600, "{id} tokens={}", g.estimated_tokens());
+            let maps = crate::evaluate(&g, Some(64), crate::EvalBackend::Cpu).unwrap();
+            let audit = crate::audit::audit_pbr_maps(&maps);
+            assert_eq!(audit.score, 100, "{id} audit failed: {:?}", audit.issues);
+            let op = maps.opacity.as_ref().expect("opacity channel missing");
+            let total = op.data.len() as f32;
+            let holes = op.data.iter().filter(|&&v| v < 0.5).count() as f32 / total;
+            let solid = 1.0 - holes;
+            assert!(
+                (0.15..=0.75).contains(&holes),
+                "{id} hole ratio degenerate: {:.1}%",
+                holes * 100.0
+            );
+            assert!(
+                (0.25..=0.85).contains(&solid),
+                "{id} solid ratio degenerate: {:.1}%",
+                solid * 100.0
+            );
         }
     }
 }

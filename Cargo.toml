@@ -1,6 +1,6 @@
 [package]
 name = "rugor"
-version = "1.4.44"
+version = "1.4.45"
 edition = "2024"
 rust-version = "1.87"
 description = "AI-native 100% safe pure-Rust GPU/WASM procedural 4K/8K PBR & Photo-to-PBR engine — 100 periodic procedural ops, 40 AAA presets, reverse photo-to-preset matcher (`rugor match`), multi-dimensional preset search (`rugor search`), 3D displaced relief mesh export (`--obj` for Blender/ZBrush/CNC/3D printing), canonical `.rgm` formatter (`rugor fmt --optimize --check -w`), bidirectional lossless JSON Graph IR (`rugor ir`), studio CI gate (`rugor validate`), zero-CDN HTML5 Split-Wipe PBR inspector, full extended PBR across glTF 2.0 .glb / OpenUSD #usda 1.0 / MaterialX v1.38 .mtlx, Trim-Sheet Atlas (`rugor atlas`), physical `rugor mix`, Look-Dev `rugor sweep`, Toksvig --mipmaps, --pack orm|rma|unity, wasm_api & 5-tool MCP."

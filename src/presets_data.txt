@@ -1477,3 +1477,69 @@ clearcoat: clearcoat
 }
 }
 
+
+=== PRESET perforated_speaker_grille | metal ===
+Precision CNC-punched anodized aluminum speaker grille uniting circular halftone perforations, chamfered punch bevels, anisotropic gabor_noise brushed grain, and native alpha-cutout opacity.
+---
+material "perforated_speaker_grille" {
+res: 1024
+normal_format: opengl
+seed: 4145
+holes = halftone(cells=10, shape=circle, angle=0, softness=0.04, density=0.42)
+opacity = invert(src=holes)
+bevel_ring = blur(src=opacity, radius=2.0)
+brush = gabor_noise(freq=18.0, angle=0.0, anisotropy=0.85, density=1.2, seed=41)
+height = blend(a=bevel_ring, b=brush, mode=overlay, opacity=0.08)
+albedo = color_ramp(src=height, stops=[0.0:#8e96a0, 0.5:#b4bcc6, 1.0:#cfd6df])
+normal = height_to_normal(src=height, strength=3.2, kernel=scharr)
+ao = height_to_ao(src=height, radius=0.025, directions=10, steps=6, strength=1.1)
+roughness = levels(src=brush, in_low=0.0, in_high=1.0, out_low=0.22, out_high=0.38)
+metallic = constant(0.96)
+anisotropy = levels(src=opacity, in_low=0.0, in_high=1.0, out_low=0.1, out_high=0.82)
+output {
+albedo: albedo
+normal: normal
+roughness: roughness
+metallic: metallic
+height: height
+ao: ao
+anisotropy: anisotropy
+opacity: opacity
+}
+}
+
+=== PRESET autumn_leaf_scatter | organic ===
+Layered autumn foliage decal scatter combining multi-layer warped shape_splatter leaf silhouettes, ridged leaf venation relief, warm crimson-amber tones, delicate subsurface translucency, and crisp cutout opacity.
+---
+material "autumn_leaf_scatter" {
+res: 1024
+normal_format: opengl
+seed: 4245
+leaves_a = shape_splatter(count=32, radius=0.11, scale_var=0.45, shape=pebble, blend=max, softness=0.22, seed=42)
+leaves_b = shape_splatter(count=26, radius=0.09, scale_var=0.4, shape=diamond, blend=max, softness=0.2, seed=84)
+leaves_raw = blend(a=leaves_a, b=leaves_b, mode=max, opacity=1.0)
+warp_n = fbm(mode=simplex, scale=5, octaves=3, gain=0.5, seed=12)
+leaves_h = dir_warp(src=leaves_raw, warp_map=warp_n, intensity=0.04, angle=30)
+opacity = histogram_scan(src=leaves_h, position=0.32, contrast=0.88)
+veins = fbm(mode=ridged, scale=14, octaves=4, gain=0.55, seed=99)
+height = blend(a=leaves_h, b=veins, mode=overlay, opacity=0.14)
+tone_n = fbm(mode=perlin, scale=4, octaves=3, gain=0.5, seed=77)
+leaf_tone = blend(a=leaves_h, b=tone_n, mode=mix, opacity=0.45)
+albedo = color_ramp(src=leaf_tone, stops=[0.0:#5c2814, 0.35:#8f3a18, 0.7:#b8621c, 1.0:#c89028])
+normal = height_to_normal(src=height, strength=3.0, kernel=scharr)
+ao = height_to_ao(src=height, radius=0.03, directions=10, steps=6, strength=1.05)
+roughness = levels(src=veins, in_low=0.0, in_high=1.0, out_low=0.42, out_high=0.68)
+metallic = constant(0.0)
+thick = height_to_thickness(src=height, radius=0.03, directions=8, steps=5, strength=0.9, invert=1)
+subsurface = blend(a=thick, b=opacity, mode=mul, opacity=1.0)
+output {
+albedo: albedo
+normal: normal
+roughness: roughness
+metallic: metallic
+height: height
+ao: ao
+subsurface: subsurface
+opacity: opacity
+}
+}
