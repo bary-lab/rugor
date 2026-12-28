@@ -926,6 +926,138 @@ pub fn eval_spline_stroke(
     (1.0 - smoothstep(hw - sf, hw + sf, min_d2.sqrt())).clamp(0.0, 1.0)
 }
 
+/// Periodic 2D Gray-Scott Reaction-Diffusion PDE organic pattern generator.
+/// Uses Karl Sims' 9-point isotropic toroidal Laplacian with strict [0, 1] stability clamping.
+/// `step_px` scales with target resolution / `scale` so Turing coral/stripe wavelengths stay consistent from 128px to 4K!
+pub fn eval_reaction_diffusion(
+    width: u32,
+    height: u32,
+    feed: f32,
+    kill: f32,
+    iters: u32,
+    scale: f32,
+    seed: u32,
+) -> crate::image::ScalarBuf {
+    let w = width as usize;
+    let h = height as usize;
+    let n_px = w * h;
+    let f = feed.clamp(0.01, 0.09);
+    let k = kill.clamp(0.03, 0.075);
+    let steps = iters.clamp(20, 600);
+    let sc = scale.clamp(1.0, 16.0);
+    let grid = (sc.round() as i32).clamp(2, 16);
+    let step_px = ((width.max(height) as f32) / (sc * 32.0)).round().max(1.0) as i32;
+
+    // Seed periodic chemical B droplets on a `grid x grid` toroidal lattice
+    let mut cur_a = vec![1.0f32; n_px];
+    let mut cur_b = vec![0.0f32; n_px];
+    let inv_w = 1.0 / width.max(1) as f32;
+    let inv_h = 1.0 / height.max(1) as f32;
+    for y in 0..h {
+        let v = (y as f32 + 0.5) * inv_h;
+        let gv = v * grid as f32;
+        let cy = gv.floor() as i32;
+        let fy = gv - cy as f32;
+        for x in 0..w {
+            let u = (x as f32 + 0.5) * inv_w;
+            let gu = u * grid as f32;
+            let cx = gu.floor() as i32;
+            let fx = gu - cx as f32;
+            let mut seeded = false;
+            for oy in -1..=1 {
+                let ny = (cy + oy).rem_euclid(grid);
+                for ox in -1..=1 {
+                    let nx = (cx + ox).rem_euclid(grid);
+                    let h0 = hash2(nx, ny, seed);
+                    let h1 = hash_u32(h0.wrapping_add(0x9e37_79b9));
+                    let jx = 0.25 + 0.5 * hash_f32(h0);
+                    let jy = 0.25 + 0.5 * hash_f32(h1);
+                    let dx = fx - (ox as f32 + jx);
+                    let dy = fy - (oy as f32 + jy);
+                    if dx * dx + dy * dy < 0.055 {
+                        seeded = true;
+                    }
+                }
+            }
+            if seeded {
+                let idx = y * w + x;
+                cur_a[idx] = 0.5;
+                cur_b[idx] = 0.25 + 0.25 * hash_f32(hash2(x as i32, y as i32, seed.wrapping_add(7)));
+            }
+        }
+    }
+
+    let mut nxt_a = vec![0.0f32; n_px];
+    let mut nxt_b = vec![0.0f32; n_px];
+    let wi = width as i32;
+    let hi = height as i32;
+
+    for _ in 0..steps {
+        let step_rows = |y0: usize, a_dst: &mut [f32], b_dst: &mut [f32], ca: &[f32], cb: &[f32]| {
+            let rows = a_dst.len() / w;
+            for ly in 0..rows {
+                let y = (y0 + ly) as i32;
+                let ym = (y - step_px).rem_euclid(hi) as usize * w;
+                let yc = y as usize * w;
+                let yp = (y + step_px).rem_euclid(hi) as usize * w;
+                let row_off = ly * w;
+                for x in 0..w {
+                    let xi = x as i32;
+                    let xm = (xi - step_px).rem_euclid(wi) as usize;
+                    let xp = (xi + step_px).rem_euclid(wi) as usize;
+
+                    let a = ca[yc + x];
+                    let b = cb[yc + x];
+                    let lap_a = -a
+                        + 0.2 * (ca[yc + xm] + ca[yc + xp] + ca[ym + x] + ca[yp + x])
+                        + 0.05 * (ca[ym + xm] + ca[ym + xp] + ca[yp + xm] + ca[yp + xp]);
+                    let lap_b = -b
+                        + 0.2 * (cb[yc + xm] + cb[yc + xp] + cb[ym + x] + cb[yp + x])
+                        + 0.05 * (cb[ym + xm] + cb[ym + xp] + cb[yp + xm] + cb[yp + xp]);
+                    let abb = a * b * b;
+                    a_dst[row_off + x] = (a + (lap_a - abb + f * (1.0 - a))).clamp(0.0, 1.0);
+                    b_dst[row_off + x] = (b + (0.5 * lap_b + abb - (k + f) * b)).clamp(0.0, 1.0);
+                }
+            }
+        };
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            step_rows(0, &mut nxt_a, &mut nxt_b, &cur_a, &cur_b);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(h.max(1));
+            let chunk_rows = h.div_ceil(threads);
+            let ca_ref = &cur_a[..];
+            let cb_ref = &cur_b[..];
+            std::thread::scope(|scope| {
+                for (ci, (sa, sb)) in nxt_a
+                    .chunks_mut(chunk_rows * w)
+                    .zip(nxt_b.chunks_mut(chunk_rows * w))
+                    .enumerate()
+                {
+                    let y0 = ci * chunk_rows;
+                    scope.spawn(move || step_rows(y0, sa, sb, ca_ref, cb_ref));
+                }
+            });
+        }
+
+        std::mem::swap(&mut cur_a, &mut nxt_a);
+        std::mem::swap(&mut cur_b, &mut nxt_b);
+    }
+
+    let data: Vec<f32> = cur_b.into_iter().map(|b| (b * 2.5).clamp(0.0, 1.0)).collect();
+    crate::image::ScalarBuf {
+        width,
+        height,
+        data,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1117,5 +1249,29 @@ mod tests {
         // Directly on Bezier midpoint (0.5, 0.5) -> must hit stroke (~1.0), far away (0.5, 0.05) -> 0.0
         assert!(eval_spline_stroke(0.5, 0.5, &bez, 0.06, 0.01, 1.0, false, false) > 0.9);
         assert!(eval_spline_stroke(0.5, 0.05, &bez, 0.06, 0.01, 1.0, false, false) < 0.01);
+    }
+
+    #[test]
+    fn test_reaction_diffusion_turing_contrast_stability_and_seamless() {
+        let rd = eval_reaction_diffusion(64, 64, 0.037, 0.060, 180, 2.0, 42);
+        assert!(rd.data.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        let (mn, mx, _, std) = rd.min_max_mean_std();
+        assert!(mx - mn > 0.4, "Turing pattern must develop strong contrast: min={mn}, max={mx}");
+        assert!(std > 0.12, "Turing pattern std too flat: {std}");
+
+        // Determinism
+        let rd2 = eval_reaction_diffusion(64, 64, 0.037, 0.060, 180, 2.0, 42);
+        assert_eq!(rd.data, rd2.data);
+
+        // Seamless wrap continuity across x=0/63 and y=0/63
+        let seam_x: f32 = (0..64)
+            .map(|y| (rd.get_wrap(0, y) - rd.get_wrap(63, y)).powi(2))
+            .sum::<f32>()
+            / 64.0;
+        let seam_y: f32 = (0..64)
+            .map(|x| (rd.get_wrap(x, 0) - rd.get_wrap(x, 63)).powi(2))
+            .sum::<f32>()
+            / 64.0;
+        assert!(seam_x < 0.04 && seam_y < 0.04, "RD wrap seam too high: x={seam_x}, y={seam_y}");
     }
 }

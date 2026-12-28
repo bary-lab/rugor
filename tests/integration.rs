@@ -1424,3 +1424,66 @@ fn test_morphology_gpu_parity_and_cli_diff() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_dir_blur_and_reaction_diffusion_gpu_parity() {
+    let dsl = r#"material "damascus_coral_pbr" {
+  res: 128
+  normal_format: opengl
+  seed: 73
+
+  rd = reaction_diffusion(feed=0.037, kill=0.060, iters=180, scale=4)
+  streaks = dir_blur(src=rd, angle=25, length=0.05, samples=16, kernel=gaussian)
+  height = blend(a=rd, b=streaks, mode=mix, opacity=0.35)
+  normal = height_to_normal(src=height, strength=3.0, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.03, directions=8, steps=6, strength=1.1)
+  raw_alb = color_ramp(src=height, stops=[0.0:#b4bac2, 0.5:#cdd3da, 1.0:#e4e9ee])
+  albedo = dir_blur(src=raw_alb, angle=25, length=0.03, samples=11, kernel=box)
+  roughness = levels(src=height, in_low=0.0, in_high=1.0, out_low=0.55, out_high=0.22)
+  metallic = constant(0.85)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#;
+
+    let g = parse_rgm(dsl).expect("parse damascus_coral_pbr");
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).expect("cpu rd+dir_blur eval");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(
+        audit.passed && audit.score == 100,
+        "damascus_coral_pbr audit failed: {}/100 {:?}",
+        audit.score,
+        audit.issues
+    );
+    let (_, _, _, h_std) = cpu.height.min_max_mean_std();
+    assert!(h_std > 0.12, "RD + dir_blur must produce rich Turing height contrast, std={h_std}");
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).expect("gpu rd+dir_blur eval");
+        let h_mae = cpu
+            .height
+            .data
+            .iter()
+            .zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let alb_mae = cpu
+            .albedo
+            .data
+            .iter()
+            .zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>()
+            / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "reaction_diffusion+dir_blur CPU/GPU height drift: {h_mae:.5}");
+        assert!(alb_mae < 0.015, "dir_blur color CPU/GPU albedo drift: {alb_mae:.5}");
+    }
+}

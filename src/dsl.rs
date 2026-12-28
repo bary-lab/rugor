@@ -605,9 +605,11 @@ pub fn is_known_op(op: &str) -> bool {
             | "shape"
             | "splatter"
             | "spline_stroke"
+            | "reaction_diffusion"
             | "image_input"
             | "dir_warp"
             | "multi_dir_warp"
+            | "dir_blur"
             | "stochastic_tile"
             | "delight"
             | "slope_blur"
@@ -656,9 +658,11 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("shape", "generator", "kind(circle|square|polygon|star|capsule|paraboloid|thorn), sides, repeat_x, repeat_y, radius, roundness, falloff, rotation"),
         ("splatter", "generator", "pattern(splat|chip|flake|circle|square|diamond), count, layers, scale, scale_var, rot_var, lum_var, jitter, density, softness, blend_mode(max|add|height), seed"),
         ("spline_stroke", "generator", "points([(x:y,...)]), width, softness, repeat, closed(0|1), mode(bezier|polyline)"),
+        ("reaction_diffusion", "generator", "feed(0.01..0.09), kill(0.03..0.075), iters(20..600), scale(1..16), seed (Gray-Scott PDE)"),
         ("image_input", "generator", "path(\"file.png\"), mode(luma|rgb), colorspace(srgb|linear)"),
         ("dir_warp", "filter", "src, warp_map, intensity, angle"),
         ("multi_dir_warp", "filter", "src, warp_map, intensity, directions, angle, mode(avg|min|max|chain)"),
+        ("dir_blur", "filter", "src, angle(deg), length(0.001..0.25), samples(3..64), kernel(gaussian|box)"),
         ("stochastic_tile", "filter", "src, scale, rot_jitter, blend, seed (Deliot-Heitz hex stochastic tiling)"),
         ("delight", "filter", "src, radius, strength (high-pass photo shadow/highlight delighting)"),
         ("slope_blur", "filter", "src, slope, intensity, samples, mode(min|max|blur)"),
@@ -1528,7 +1532,9 @@ mod tests {
         assert!(is_known_op("normal_blend"));
         assert!(is_known_op("hsl_adjust"));
         assert!(is_known_op("morphology"));
-        assert_eq!(all_op_specs().len(), 46);
+        assert!(is_known_op("dir_blur"));
+        assert!(is_known_op("reaction_diffusion"));
+        assert_eq!(all_op_specs().len(), 48);
 
         let g1 = parse_rgm(MINIMAL_VALID).unwrap();
         let mut g2 = g1.clone();

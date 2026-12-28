@@ -2149,6 +2149,89 @@ mod inner {
                 if let Some(t) = t0 { pool.free_s(t); }
                 Ok(out)
             }
+            "dir_blur" => {
+                let src_id = node.get_ref("src").ok_or("dir_blur requires src")?;
+                let src = *slots.get(src_id).ok_or("dir_blur missing src")?;
+                params.u_extra[0] = node.get_u32("samples", 16).clamp(3, 64);
+                params.u_extra[1] = u32::from(node.get_str("kernel", "gaussian").eq_ignore_ascii_case("box"));
+                params.p0 = [
+                    node.get_f32("angle", 0.0),
+                    node.get_f32("length", 0.04),
+                    0.0,
+                    0.0,
+                ];
+                match src.kind {
+                    SlotKind::Color => {
+                        params.dims[3] = 1;
+                        Ok(push_c("op_dir_blur", params, None, None, None, Some(src.pool_idx), None, pool, dispatches))
+                    }
+                    SlotKind::Scalar => {
+                        params.dims[3] = 0;
+                        Ok(push_s("op_dir_blur", params, Some(src.pool_idx), None, None, None, pool, dispatches))
+                    }
+                }
+            }
+            "reaction_diffusion" => {
+                let feed = node.get_f32("feed", 0.037).clamp(0.01, 0.09);
+                let kill = node.get_f32("kill", 0.060).clamp(0.03, 0.075);
+                let iters = node.get_u32("iters", 200).clamp(20, 600);
+                let sc = node.get_f32("scale", 4.0).clamp(1.0, 16.0);
+                let grid = (sc.round() as u32).clamp(2, 16);
+                let step_px = ((w.max(h) as f32) / (sc * 32.0)).round().max(1.0) as u32;
+
+                let mut c_a = pool.alloc_c();
+                let mut c_b = pool.alloc_c();
+                let mut ip = params;
+                ip.u_extra[0] = grid;
+                dispatches.push(GpuStep::dispatch(DispatchSpec {
+                    entry: "op_rd_init",
+                    params: ip,
+                    in_s0: None,
+                    in_s1: None,
+                    in_s2: None,
+                    in_c0: None,
+                    in_c1: None,
+                    out_s: None,
+                    out_c: Some(c_a),
+                }));
+
+                let mut sp = params;
+                sp.u_extra[0] = step_px;
+                sp.p0 = [feed, kill, 0.0, 0.0];
+                for _ in 0..iters {
+                    dispatches.push(GpuStep::dispatch(DispatchSpec {
+                        entry: "op_rd_step",
+                        params: sp,
+                        in_s0: None,
+                        in_s1: None,
+                        in_s2: None,
+                        in_c0: Some(c_a),
+                        in_c1: None,
+                        out_s: None,
+                        out_c: Some(c_b),
+                    }));
+                    std::mem::swap(&mut c_a, &mut c_b);
+                }
+
+                let out_s = pool.alloc_s();
+                dispatches.push(GpuStep::dispatch(DispatchSpec {
+                    entry: "op_rd_finish",
+                    params,
+                    in_s0: None,
+                    in_s1: None,
+                    in_s2: None,
+                    in_c0: Some(c_a),
+                    in_c1: None,
+                    out_s: Some(out_s),
+                    out_c: None,
+                }));
+                pool.free_c(c_a);
+                pool.free_c(c_b);
+                Ok(NodeSlot {
+                    kind: SlotKind::Scalar,
+                    pool_idx: out_s,
+                })
+            }
             "hsl_adjust" => {
                 let src_id = node.get_ref("src").ok_or("hsl_adjust requires src")?;
                 let src = *slots.get(src_id).ok_or("hsl_adjust missing src")?;

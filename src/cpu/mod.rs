@@ -9,9 +9,9 @@ use crate::cpu::noise::{
     FbmMode, VoronoiMode,
 };
 use crate::cpu::patterns::{
-    eval_aniso_scratch, eval_gradient, eval_shape, eval_splatter, eval_spline_stroke,
-    eval_tile_gen, eval_weave, ScratchMode, SplatterBlend, SplatterParams, SplatterPattern,
-    TileOutput, TileParams, TilePattern, WeavePattern,
+    eval_aniso_scratch, eval_gradient, eval_reaction_diffusion, eval_shape, eval_splatter,
+    eval_spline_stroke, eval_tile_gen, eval_weave, ScratchMode, SplatterBlend, SplatterParams,
+    SplatterPattern, TileOutput, TileParams, TilePattern, WeavePattern,
 };
 use crate::dsl::{ArgVal, MaterialGraph, NodeDef};
 use crate::image::{ColorBuf, NodeBuf, NormalFormat, PbrMaps, ScalarBuf};
@@ -288,6 +288,15 @@ fn eval_node(
                 eval_spline_stroke(u, v, &pts, width_f, softness, repeat, closed, polyline)
             })))
         }
+        "reaction_diffusion" => {
+            let feed = node.get_f32("feed", 0.037);
+            let kill = node.get_f32("kill", 0.060);
+            let iters = node.get_u32("iters", 200);
+            let scale = node.get_f32("scale", 4.0);
+            Ok(NodeBuf::Scalar(eval_reaction_diffusion(
+                w, h, feed, kill, iters, scale, seed,
+            )))
+        }
         "edge_detect" => {
             let src = req_scalar(node, "src", bufs)?;
             let width_f = node.get_f32("width", 0.008);
@@ -361,6 +370,14 @@ fn eval_node(
             let angle = node.get_f32("angle", 0.0);
             let mode = node.get_str("mode", "avg");
             Ok(filters::multi_dir_warp(src, &wm, intensity, dirs, angle, mode))
+        }
+        "dir_blur" => {
+            let src = req_node(node, "src", bufs)?;
+            let angle = node.get_f32("angle", 0.0);
+            let length = node.get_f32("length", 0.04);
+            let samples = node.get_u32("samples", 16);
+            let kernel = node.get_str("kernel", "gaussian");
+            Ok(filters::dir_blur(src, angle, length, samples, kernel))
         }
         "stochastic_tile" => {
             let src = req_node(node, "src", bufs)?;

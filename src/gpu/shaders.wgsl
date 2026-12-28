@@ -1808,3 +1808,117 @@ fn op_morph_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
         out_s[idx] = clamp(acc, 0.0, 1.0);
     }
 }
+
+// ---------- Periodic 1D Oriented Directional Motion Blur ----------
+
+@compute @workgroup_size(16, 16)
+fn op_dir_blur(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let u0 = f32(gid.x) / f32(P.dims.x);
+    let v0 = f32(gid.y) / f32(P.dims.y);
+    let n = clamp(P.u_extra.x, 3u, 64u);
+    let is_box = P.u_extra.y != 0u;
+    let is_col = P.dims.w == 1u;
+    let rad = P.p0.x * (PI / 180.0);
+    let len = clamp(P.p0.y, 0.001, 0.25);
+    let dx = cos(rad) * len;
+    let dy = sin(rad) * len;
+
+    var w_sum = 0.0;
+    if (is_col) {
+        var acc = vec3<f32>(0.0);
+        for (var k = 0u; k < n; k = k + 1u) {
+            let t = (f32(k) / f32(n - 1u)) - 0.5;
+            let wt = select(exp(-4.5 * t * t), 1.0, is_box);
+            acc += c0_bilerp(u0 + dx * t, v0 + dy * t).xyz * wt;
+            w_sum += wt;
+        }
+        out_c[idx] = pack_rgba(vec4<f32>(clamp(acc / max(w_sum, 1e-6), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+    } else {
+        var acc_s = 0.0;
+        for (var k = 0u; k < n; k = k + 1u) {
+            let t = (f32(k) / f32(n - 1u)) - 0.5;
+            let wt = select(exp(-4.5 * t * t), 1.0, is_box);
+            acc_s += s0_bilerp(u0 + dx * t, v0 + dy * t) * wt;
+            w_sum += wt;
+        }
+        out_s[idx] = clamp(acc_s / max(w_sum, 1e-6), 0.0, 1.0);
+    }
+}
+
+// ---------- Periodic 2D Gray-Scott Reaction-Diffusion PDE (exact f32x2 in vec2<u32>) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_rd_init(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let grid = clamp(i32(P.u_extra.x), 2, 16);
+    let seed = P.dims.z;
+    let u = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let v = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let gu = u * f32(grid);
+    let gv = v * f32(grid);
+    let cx = i32(floor(gu));
+    let cy = i32(floor(gv));
+    let fx = gu - f32(cx);
+    let fy = gv - f32(cy);
+
+    var seeded = false;
+    for (var oy = -1; oy <= 1; oy = oy + 1) {
+        let ny = rem_i32(cy + oy, grid);
+        for (var ox = -1; ox <= 1; ox = ox + 1) {
+            let nx = rem_i32(cx + ox, grid);
+            let h0 = hash2(nx, ny, seed);
+            let h1 = hash_u32(h0 + 0x9e3779b9u);
+            let jx = 0.25 + 0.5 * hash_f32(h0);
+            let jy = 0.25 + 0.5 * hash_f32(h1);
+            let dx = fx - (f32(ox) + jx);
+            let dy = fy - (f32(oy) + jy);
+            if (dx * dx + dy * dy < 0.055) { seeded = true; }
+        }
+    }
+    var a = 1.0;
+    var b = 0.0;
+    if (seeded) {
+        a = 0.5;
+        b = 0.25 + 0.25 * hash_f32(hash2(i32(gid.x), i32(gid.y), seed + 7u));
+    }
+    out_c[idx] = vec2<u32>(bitcast<u32>(a), bitcast<u32>(b));
+}
+
+fn rd_read(xi: i32, yi: i32) -> vec2<f32> {
+    let sx = u32(rem_i32(xi, i32(P.dims.x)));
+    let sy = u32(rem_i32(yi, i32(P.dims.y)));
+    let raw = in_c0[sy * P.dims.x + sx];
+    return vec2<f32>(bitcast<f32>(raw.x), bitcast<f32>(raw.y));
+}
+
+@compute @workgroup_size(16, 16)
+fn op_rd_step(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let xi = i32(gid.x);
+    let yi = i32(gid.y);
+    let st = max(i32(P.u_extra.x), 1);
+    let f = clamp(P.p0.x, 0.01, 0.09);
+    let k = clamp(P.p0.y, 0.03, 0.075);
+
+    let c = rd_read(xi, yi);
+    let ortho = rd_read(xi - st, yi) + rd_read(xi + st, yi) + rd_read(xi, yi - st) + rd_read(xi, yi + st);
+    let diag = rd_read(xi - st, yi - st) + rd_read(xi + st, yi - st) + rd_read(xi - st, yi + st) + rd_read(xi + st, yi + st);
+    let lap = -c + 0.2 * ortho + 0.05 * diag;
+
+    let abb = c.x * c.y * c.y;
+    let a_n = clamp(c.x + (lap.x - abb + f * (1.0 - c.x)), 0.0, 1.0);
+    let b_n = clamp(c.y + (0.5 * lap.y + abb - (k + f) * c.y), 0.0, 1.0);
+    out_c[idx] = vec2<u32>(bitcast<u32>(a_n), bitcast<u32>(b_n));
+}
+
+@compute @workgroup_size(16, 16)
+fn op_rd_finish(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let b = bitcast<f32>(in_c0[idx].y);
+    out_s[idx] = clamp(b * 2.5, 0.0, 1.0);
+}

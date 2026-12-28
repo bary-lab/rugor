@@ -2193,6 +2193,68 @@ pub fn morphology(src: &NodeBuf, mode: &str, radius: u32, kernel: &str) -> NodeB
     }
 }
 
+/// Periodic 1D Oriented Directional Motion Blur (`gaussian` or `box` kernel) on Scalar or Color maps.
+pub fn dir_blur(
+    src: &NodeBuf,
+    angle_deg: f32,
+    length: f32,
+    samples: u32,
+    kernel: &str,
+) -> NodeBuf {
+    let n = samples.clamp(3, 64) as usize;
+    let len = length.clamp(0.001, 0.25);
+    let rad = angle_deg.to_radians();
+    let (sa, ca) = rad.sin_cos();
+    let is_box = kernel.eq_ignore_ascii_case("box");
+
+    let mut taps: Vec<(f32, f32, f32)> = Vec::with_capacity(n);
+    let mut w_sum = 0.0f32;
+    for k in 0..n {
+        let t = (k as f32 / (n - 1) as f32) - 0.5;
+        let wt = if is_box { 1.0 } else { (-4.5 * t * t).exp() };
+        taps.push((ca * len * t, sa * len * t, wt));
+        w_sum += wt;
+    }
+    let inv_wsum = 1.0 / w_sum.max(1e-6);
+
+    match src {
+        NodeBuf::Scalar(s) => {
+            let inv_w = 1.0 / s.width.max(1) as f32;
+            let inv_h = 1.0 / s.height.max(1) as f32;
+            NodeBuf::Scalar(parallel_rows_scalar(s.width, s.height, |x, y| {
+                let u0 = x as f32 * inv_w;
+                let v0 = y as f32 * inv_h;
+                let mut acc = 0.0f32;
+                for &(du, dv, wt) in &taps {
+                    acc += s.sample_bilinear(u0 + du, v0 + dv) * wt;
+                }
+                (acc * inv_wsum).clamp(0.0, 1.0)
+            }))
+        }
+        NodeBuf::Color(c) => {
+            let inv_w = 1.0 / c.width.max(1) as f32;
+            let inv_h = 1.0 / c.height.max(1) as f32;
+            NodeBuf::Color(parallel_rows_color(c.width, c.height, |x, y| {
+                let u0 = x as f32 * inv_w;
+                let v0 = y as f32 * inv_h;
+                let mut acc = [0.0f32; 3];
+                for &(du, dv, wt) in &taps {
+                    let p = c.sample_bilinear(u0 + du, v0 + dv);
+                    acc[0] += p[0] * wt;
+                    acc[1] += p[1] * wt;
+                    acc[2] += p[2] * wt;
+                }
+                [
+                    (acc[0] * inv_wsum).clamp(0.0, 1.0),
+                    (acc[1] * inv_wsum).clamp(0.0, 1.0),
+                    (acc[2] * inv_wsum).clamp(0.0, 1.0),
+                    1.0,
+                ]
+            }))
+        }
+    }
+}
+
 /// Deliot & Heitz (2019) Hex-Tile Stochastic Seamless Tiling with variance-preserving blending.
 /// Guarantees exact 4-way periodicity on [0, 1)^2 and breaks visible repetition on ANY photo or procedural texture!
 pub fn stochastic_tile(
@@ -2802,5 +2864,34 @@ mod tests {
         edge_dot.data[10 * 32] = 1.0;
         let wrap_dil = morphology(&NodeBuf::Scalar(edge_dot), "dilate", 2, "disk").as_scalar();
         assert!(wrap_dil.get_wrap(31, 10) > 0.99, "dilate must wrap across x=0/31 seam");
+    }
+
+    #[test]
+    fn test_dir_blur_anisotropic_smoothing_preserves_perpendicular_edge() {
+        // Horizontal band: rows 24..40 = 1.0, outside = 0.0 (sharp vertical edge at y=24, flat along X)
+        // Plus vertical band: cols 24..40 = 1.0 (sharp horizontal edge at x=24)
+        let mut h_band = ScalarBuf::new(64, 64, 0.0);
+        let mut v_band = ScalarBuf::new(64, 64, 0.0);
+        for y in 0..64 {
+            for x in 0..64 {
+                if (24..40).contains(&y) {
+                    h_band.data[y * 64 + x] = 1.0;
+                }
+                if (24..40).contains(&x) {
+                    v_band.data[y * 64 + x] = 1.0;
+                }
+            }
+        }
+        // Blur along X (angle=0): horizontal band stays razor sharp across Y (y=23->0.0, y=24->1.0)
+        let hb_blur = dir_blur(&NodeBuf::Scalar(h_band), 0.0, 0.12, 17, "gaussian").as_scalar();
+        assert!(hb_blur.get_wrap(32, 23) < 0.01 && hb_blur.get_wrap(32, 24) > 0.99);
+
+        // Blur along X (angle=0): vertical band smears smoothly across x=24!
+        let vb_blur = dir_blur(&NodeBuf::Scalar(v_band.clone()), 0.0, 0.12, 17, "box").as_scalar();
+        assert!(vb_blur.get_wrap(24, 32) > 0.25 && vb_blur.get_wrap(24, 32) < 0.75);
+
+        // Color dir_blur finite & bounded
+        let c_blur = dir_blur(&NodeBuf::Color(v_band.to_color()), 45.0, 0.08, 12, "gaussian").as_color();
+        assert!(c_blur.data.iter().all(|p| p[0].is_finite() && (0.0..=1.0).contains(&p[0])));
     }
 }
