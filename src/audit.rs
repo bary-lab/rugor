@@ -980,6 +980,148 @@ pub fn analyze_pbr_histograms(maps: &PbrMaps) -> MaterialHistogramReport {
     }
 }
 
+/// Large-terrain tiling repetition & four-edge gradient continuity audit (`rugor inspect`).
+#[derive(Debug, Clone)]
+pub struct TilingRepetitionReport {
+    pub width: u32,
+    pub height: u32,
+    pub seam_edge_delta_h: f64,
+    pub seam_edge_delta_v: f64,
+    pub seam_edge_delta_max: f64,
+    pub seam_gradient_ratio: f64,
+    pub autocorr_half: f64,
+    pub autocorr_quarter: f64,
+    pub periodicity_index: f64,
+    pub warnings: Vec<String>,
+}
+
+impl TilingRepetitionReport {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("width", JsonValue::u(self.width as usize)),
+            ("height", JsonValue::u(self.height as usize)),
+            ("seam_edge_delta_h", JsonValue::n(self.seam_edge_delta_h)),
+            ("seam_edge_delta_v", JsonValue::n(self.seam_edge_delta_v)),
+            ("seam_edge_delta_max", JsonValue::n(self.seam_edge_delta_max)),
+            ("seam_gradient_ratio", JsonValue::n(self.seam_gradient_ratio)),
+            ("autocorr_half", JsonValue::n(self.autocorr_half)),
+            ("autocorr_quarter", JsonValue::n(self.autocorr_quarter)),
+            ("periodicity_index", JsonValue::n(self.periodicity_index)),
+            (
+                "warnings",
+                JsonValue::arr(self.warnings.iter().map(JsonValue::s).collect()),
+            ),
+        ])
+    }
+}
+
+/// Quantify 4-edge seam gradient continuity and half/quarter-period normalized spatial
+/// autocorrelation to detect large-terrain visible tiling repetition or hard tile seams.
+pub fn analyze_tiling_repetition(maps: &PbrMaps) -> TilingRepetitionReport {
+    let w = maps.width as usize;
+    let h = maps.height_px as usize;
+    let n = (w * h).max(1);
+    let luma: Vec<f64> = maps
+        .albedo
+        .data
+        .iter()
+        .map(|p| (0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64).clamp(0.0, 1.0))
+        .collect();
+
+    let mut seam_h = 0.0f64;
+    let mut int_h = 0.0f64;
+    let mut int_h_cnt = 0usize;
+    for y in 0..h {
+        let row = y * w;
+        seam_h += (luma[row] - luma[row + w - 1]).abs();
+        for x in 0..w.saturating_sub(1) {
+            int_h += (luma[row + x + 1] - luma[row + x]).abs();
+            int_h_cnt += 1;
+        }
+    }
+    seam_h /= h.max(1) as f64;
+    int_h /= int_h_cnt.max(1) as f64;
+
+    let mut seam_v = 0.0f64;
+    let mut int_v = 0.0f64;
+    let mut int_v_cnt = 0usize;
+    let last_row = (h.saturating_sub(1)) * w;
+    for x in 0..w {
+        seam_v += (luma[x] - luma[last_row + x]).abs();
+    }
+    for y in 0..h.saturating_sub(1) {
+        let r0 = y * w;
+        let r1 = (y + 1) * w;
+        for x in 0..w {
+            int_v += (luma[r1 + x] - luma[r0 + x]).abs();
+            int_v_cnt += 1;
+        }
+    }
+    seam_v /= w.max(1) as f64;
+    int_v /= int_v_cnt.max(1) as f64;
+
+    let seam_max = seam_h.max(seam_v);
+    let seam_ratio = (seam_h / (int_h + 1e-4)).max(seam_v / (int_v + 1e-4));
+
+    let mean = luma.iter().sum::<f64>() / n as f64;
+    let var = luma.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / n as f64;
+    let lag_corr = |dx: usize, dy: usize| -> f64 {
+        if var < 1e-8 {
+            return 0.0;
+        }
+        let mut cov = 0.0f64;
+        for y in 0..h {
+            let y2 = (y + dy) % h;
+            let r1 = y * w;
+            let r2 = y2 * w;
+            for x in 0..w {
+                let x2 = (x + dx) % w;
+                cov += (luma[r1 + x] - mean) * (luma[r2 + x2] - mean);
+            }
+        }
+        (cov / (n as f64 * var)).clamp(-1.0, 1.0)
+    };
+
+    let hw = (w / 2).max(1);
+    let hh = (h / 2).max(1);
+    let qw = (w / 4).max(1);
+    let qh = (h / 4).max(1);
+    let ac_half = lag_corr(hw, 0)
+        .max(lag_corr(0, hh))
+        .max(lag_corr(hw, hh))
+        .max(0.0);
+    let ac_quarter = lag_corr(qw, 0)
+        .max(lag_corr(0, qh))
+        .max(lag_corr(qw, qh))
+        .max(0.0);
+    let periodicity = ac_half.max(ac_quarter).clamp(0.0, 1.0);
+
+    let mut warnings = Vec::new();
+    if seam_max > 0.10 && seam_ratio > 2.5 {
+        warnings.push(format!(
+            "seam edge discontinuity: max_delta={seam_max:.4} ({seam_ratio:.2}x interior gradient)"
+        ));
+    }
+    if periodicity > 0.55 {
+        warnings.push(format!(
+            "high tiling repetition: periodicity_index={periodicity:.3} (visible grid pattern on large terrains)"
+        ));
+    }
+
+    TilingRepetitionReport {
+        width: maps.width,
+        height: maps.height_px,
+        seam_edge_delta_h: round6(seam_h),
+        seam_edge_delta_v: round6(seam_v),
+        seam_edge_delta_max: round6(seam_max),
+        seam_gradient_ratio: (seam_ratio * 100.0).round() / 100.0,
+        autocorr_half: round6(ac_half),
+        autocorr_quarter: round6(ac_quarter),
+        periodicity_index: round6(periodicity),
+        warnings,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1125,5 +1267,54 @@ mod tests {
         assert!(h.clip_high_pct >= 39.0);
         assert!(h.warning.as_deref().unwrap_or("").contains("height clipping"));
         assert!(report.warnings.len() >= 2);
+    }
+
+    #[test]
+    fn test_tiling_repetition_checkerboard_vs_organic_and_seam_jump() {
+        let (w, h) = (64u32, 64u32);
+        let mk_from_alb = |alb: ColorBuf| {
+            let mut m = clean_maps(w, h);
+            m.albedo = alb;
+            m
+        };
+
+        // 1. Exact 4x4 periodic checkerboard -> periodicity_index ~1.0 & high-repetition warning!
+        let mut chk = ColorBuf::new(w, h, [0.2, 0.2, 0.2, 1.0]);
+        for y in 0..h {
+            for x in 0..w {
+                let c = if ((x / 8) + (y / 8)) % 2 == 0 { 0.85 } else { 0.2 };
+                chk.data[(y * w + x) as usize] = [c, c, c, 1.0];
+            }
+        }
+        let r_chk = analyze_tiling_repetition(&mk_from_alb(chk));
+        assert!(r_chk.periodicity_index > 0.90, "checkerboard periodicity expected ~1.0: {}", r_chk.periodicity_index);
+        assert!(r_chk.warnings.iter().any(|s| s.contains("tiling repetition")));
+
+        // 2. Organic multi-scale periodic FBM -> low periodicity (<0.35) & zero warnings!
+        let mut org = ColorBuf::new(w, h, [0.5, 0.5, 0.5, 1.0]);
+        for y in 0..h {
+            for x in 0..w {
+                let u = (x as f32 + 0.5) / w as f32;
+                let v = (y as f32 + 0.5) / h as f32;
+                let n = crate::cpu::noise::eval_fbm(u, v, crate::cpu::noise::FbmMode::Simplex, 3.0, 4, 2.0, 0.55, 0.2, 42);
+                let c = 0.2 + 0.6 * n;
+                org.data[(y * w + x) as usize] = [c, c, c, 1.0];
+            }
+        }
+        let r_org = analyze_tiling_repetition(&mk_from_alb(org));
+        assert!(r_org.periodicity_index < 0.35, "organic FBM repetition too high: {}", r_org.periodicity_index);
+        assert!(r_org.warnings.is_empty(), "seamless organic FBM warnings: {:?}", r_org.warnings);
+
+        // 3. Hard linear ramp 0..1 across X -> huge horizontal seam jump triggers seam warning!
+        let mut ramp = ColorBuf::new(w, h, [0.0, 0.0, 0.0, 1.0]);
+        for y in 0..h {
+            for x in 0..w {
+                let c = x as f32 / (w - 1) as f32;
+                ramp.data[(y * w + x) as usize] = [c, c, c, 1.0];
+            }
+        }
+        let r_ramp = analyze_tiling_repetition(&mk_from_alb(ramp));
+        assert!(r_ramp.seam_edge_delta_max > 0.95);
+        assert!(r_ramp.warnings.iter().any(|s| s.contains("seam edge discontinuity")));
     }
 }

@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 //! Rugor CLI — Zero-dependency command-line interface & MCP server for procedural 4K PBR synthesis.
 
-use rugor::audit::{analyze_pbr_histograms, audit_pbr_maps, autofix_graph, diff_pbr_maps};
+use rugor::audit::{
+    analyze_pbr_histograms, analyze_tiling_repetition, audit_pbr_maps, autofix_graph, diff_pbr_maps,
+};
 use rugor::cpu::profile_cpu_dims;
 use rugor::dsl::{
     all_op_specs, diff_graphs, export_graph_dot, export_graph_mermaid, optimize_graph,
@@ -12,6 +14,7 @@ use rugor::export::{
     ExportOptions, PackTarget,
 };
 use rugor::image::NormalFormat;
+use rugor::mix::{mix_pbr_materials, MixMaskMode, MixOptions};
 use rugor::photo::{photo_to_pbr, PhotoToPbrOptions};
 use rugor::presets::{find_preset, PRESETS};
 use rugor::preview::{render_contact_sheet_png, render_material_ball_png, render_tiled_2x2_png};
@@ -39,6 +42,7 @@ COMMANDS:
   diff        Semantic .rgm graph diff + optional --res N visual PSNR/MAE & PBR score delta
   preview     Render Cook-Torrance GGX raytraced studio material ball + 2x2 tiled & contact sheets
   patch       Semantically patch parameters (<node>.<param>=<val>) in a .rgm graph
+  mix         Full-channel physical PBR material mixer (`--a/--preset-a` + `--b/--preset-b` -> height-blended maps)
   sweep       Look-Dev parameter sweep (`--param <node.key=v1,v2,...>`) -> horizontal strip PNG + metrics table
   batch       Studio CI batch build of all `*.rgm` in `<input_dir>` -> `<out_dir>/<stem>/` + `catalog.json`
   bench       Per-node technical-artist profiler (`--res 512 [--json]`) or multi-res 1K/2K/4K/8K benchmark
@@ -237,7 +241,7 @@ fn run() -> Result<(), String> {
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(128)
                 .clamp(64, 1024);
-            let hist_report = if skip_hist {
+            let eval_reports = if skip_hist {
                 None
             } else {
                 let backend = flag_val(rest, "", "--backend")
@@ -246,7 +250,7 @@ fn run() -> Result<(), String> {
                     .unwrap_or(EvalBackend::Auto);
                 evaluate(&graph, Some(hist_res), backend)
                     .ok()
-                    .map(|maps| analyze_pbr_histograms(&maps))
+                    .map(|maps| (analyze_pbr_histograms(&maps), analyze_tiling_repetition(&maps)))
             };
             if has_flag(rest, "--json") {
                 let hist = rugor::json::JsonValue::obj(
@@ -277,8 +281,9 @@ fn run() -> Result<(), String> {
                     ("est_cpu_mem_mb", rugor::json::JsonValue::n(stats.est_cpu_mem_mb)),
                     ("est_gpu_mem_mb", rugor::json::JsonValue::n(stats.est_gpu_mem_mb)),
                 ];
-                if let Some(ref hr) = hist_report {
+                if let Some((ref hr, ref tr)) = eval_reports {
                     fields.push(("histogram", hr.to_json()));
+                    fields.push(("tiling", tr.to_json()));
                 }
                 let obj = rugor::json::JsonValue::obj(fields);
                 println!("{}", obj.to_json_pretty());
@@ -300,7 +305,7 @@ fn run() -> Result<(), String> {
                 for (op, cnt) in &stats.op_histogram {
                     println!("    {:<22} {}", op, cnt);
                 }
-                if let Some(ref hr) = hist_report {
+                if let Some((ref hr, ref tr)) = eval_reports {
                     println!("  Channel Dynamic Range ({}x{}):", hr.width, hr.height);
                     for ch in &hr.channels {
                         println!(
@@ -309,6 +314,13 @@ fn run() -> Result<(), String> {
                         );
                     }
                     for w in &hr.warnings {
+                        println!("    [WARN] {w}");
+                    }
+                    println!(
+                        "  Tiling & Repetition Audit: seam_delta={:.4} ({:.2}x) | autocorr_half={:.3} | autocorr_qtr={:.3} | periodicity={:.3}",
+                        tr.seam_edge_delta_max, tr.seam_gradient_ratio, tr.autocorr_half, tr.autocorr_quarter, tr.periodicity_index
+                    );
+                    for w in &tr.warnings {
                         println!("    [WARN] {w}");
                     }
                 }
@@ -962,6 +974,123 @@ fn run() -> Result<(), String> {
                     .map_err(|e| format!("write '{out_path}' failed: {e}"))?;
             } else {
                 print!("{}", graph.to_dsl());
+            }
+            Ok(())
+        }
+        "mix" => {
+            let load_side = |file_flag: &str, preset_flag: &str, label: &str| -> Result<MaterialGraph, String> {
+                if let Some(path) = flag_val(rest, "", file_flag) {
+                    let src = fs::read_to_string(&path)
+                        .map_err(|e| format!("read '{path}' failed: {e}"))?;
+                    parse_rgm(&src)
+                } else if let Some(pid) = flag_val(rest, "", preset_flag) {
+                    let info = find_preset(&pid)
+                        .ok_or_else(|| format!("unknown preset '{pid}' for {preset_flag}"))?;
+                    parse_rgm(info.dsl)
+                } else {
+                    Err(format!("mix requires {file_flag} <file.rgm> or {preset_flag} <id> for layer {label}"))
+                }
+            };
+            let ga = load_side("--a", "--preset-a", "A")?;
+            let gb = load_side("--b", "--preset-b", "B")?;
+            let mask_mode = flag_val(rest, "", "--mask")
+                .map(|s| MixMaskMode::from_str_name(&s))
+                .transpose()?
+                .unwrap_or(MixMaskMode::Height);
+            let amount: f32 = flag_val(rest, "", "--amount")
+                .map(|s| s.parse::<f32>().map_err(|_| format!("invalid --amount '{s}'")))
+                .transpose()?
+                .unwrap_or(0.5);
+            let contrast: f32 = flag_val(rest, "", "--contrast")
+                .map(|s| s.parse::<f32>().map_err(|_| format!("invalid --contrast '{s}'")))
+                .transpose()?
+                .unwrap_or(4.0);
+            let seed: u32 = flag_val(rest, "", "--seed")
+                .map(|s| s.parse::<u32>().map_err(|_| format!("invalid --seed '{s}'")))
+                .transpose()?
+                .unwrap_or(42);
+            let res: u32 = flag_val(rest, "-r", "--res")
+                .map(|s| s.parse::<u32>().map_err(|_| format!("invalid --res '{s}'")))
+                .transpose()?
+                .unwrap_or(512);
+            let backend = flag_val(rest, "", "--backend")
+                .map(|s| EvalBackend::from_str_name(&s))
+                .transpose()?
+                .unwrap_or(EvalBackend::Auto);
+            let out_dir = PathBuf::from(
+                flag_val(rest, "-o", "--out").unwrap_or_else(|| "./out".to_string()),
+            );
+            let pack = match flag_val(rest, "", "--pack") {
+                Some(s) => PackTarget::from_str_name(&s)?,
+                None => PackTarget::Unreal,
+            };
+            let normal_format = match flag_val(rest, "", "--normal-format") {
+                Some(s) => Some(
+                    NormalFormat::from_str_name(&s).ok_or_else(|| {
+                        format!("invalid --normal-format '{s}' (expected gl|dx)")
+                    })?,
+                ),
+                None => None,
+            };
+            let opts = ExportOptions {
+                png: true,
+                exr: has_flag(rest, "--exr"),
+                orm: !has_flag(rest, "--no-orm"),
+                pack,
+                glb: has_flag(rest, "--glb") || !has_flag(rest, "--no-glb"),
+                glb_max_res: 1024,
+                html: has_flag(rest, "--html"),
+                mtlx: has_flag(rest, "--mtlx"),
+                usd: has_flag(rest, "--usd") || has_flag(rest, "--usda"),
+                normal_16bit: has_flag(rest, "--normal-16bit"),
+                normal_format,
+                mipmaps: has_flag(rest, "--mipmaps"),
+                tile_check: has_flag(rest, "--tile-check"),
+                contact_sheet: has_flag(rest, "--contact-sheet"),
+            };
+
+            let ma = evaluate(&ga, Some(res), backend)?;
+            let mb = evaluate(&gb, Some(res), backend)?;
+            let mixed = mix_pbr_materials(
+                &ma,
+                &mb,
+                &MixOptions { mask_mode, amount, contrast, seed },
+            )?;
+            let audit = audit_pbr_maps(&mixed);
+            let tiling = analyze_tiling_repetition(&mixed);
+            let summary = export_pbr_maps(&mixed, &out_dir, &opts)?;
+
+            if has_flag(rest, "--json") {
+                let obj = rugor::json::JsonValue::obj(vec![
+                    ("material", rugor::json::JsonValue::s(mixed.name)),
+                    ("layer_a", rugor::json::JsonValue::s(ga.name)),
+                    ("layer_b", rugor::json::JsonValue::s(gb.name)),
+                    ("mask_mode", rugor::json::JsonValue::s(mask_mode.as_str())),
+                    ("amount", rugor::json::JsonValue::n((amount as f64 * 1000.0).round() / 1000.0)),
+                    ("contrast", rugor::json::JsonValue::n((contrast as f64 * 1000.0).round() / 1000.0)),
+                    ("width", rugor::json::JsonValue::u(mixed.width as usize)),
+                    ("height", rugor::json::JsonValue::u(mixed.height_px as usize)),
+                    ("audit", audit.to_json()),
+                    ("tiling", tiling.to_json()),
+                    ("files", rugor::json::JsonValue::u(summary.files.len())),
+                ]);
+                println!("{}", obj.to_json_pretty());
+            } else {
+                println!(
+                    "Mixed '{}' + '{}' -> '{}' ({}x{}, mask={}, amount={:.2}, contrast={:.1}) | Score: {}/100 [{}] | {} files -> {}",
+                    ga.name,
+                    gb.name,
+                    mixed.name,
+                    mixed.width,
+                    mixed.height_px,
+                    mask_mode.as_str(),
+                    amount,
+                    contrast,
+                    audit.score,
+                    if audit.passed { "PASS" } else { "FAIL" },
+                    summary.files.len(),
+                    out_dir.display()
+                );
             }
             Ok(())
         }

@@ -3821,3 +3821,119 @@ fn test_preset_30_zen_raked_sand_garden_cpu_gpu_parity() {
         assert!(r_mae < 0.015, "preset 30 roughness drift: {r_mae:.5}");
     }
 }
+
+#[test]
+fn test_cli_mix_two_presets_full_channel_height_blend_and_export() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let out_dir = std::env::temp_dir().join(format!("rugor_mix_v1428_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&out_dir);
+
+    let out = std::process::Command::new(bin)
+        .args([
+            "mix",
+            "--preset-a",
+            "mossy_cobblestone_paving",
+            "--preset-b",
+            "weathered_brick",
+            "--mask",
+            "height",
+            "--amount",
+            "0.45",
+            "--contrast",
+            "5.0",
+            "--res",
+            "64",
+            "--pack",
+            "orm",
+            "--usda",
+            "--glb",
+            "--backend",
+            "cpu",
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run rugor mix");
+    assert!(out.status.success(), "rugor mix failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    let j = parse_json(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert_eq!(j.get("mask_mode").unwrap().as_str(), Some("height"));
+    assert_eq!(j.get("width").unwrap().as_u64(), Some(64));
+    assert_eq!(j.get("audit").unwrap().get("score").unwrap().as_u64(), Some(100));
+    assert!(j.get("tiling").unwrap().get("periodicity_index").is_some());
+    assert!(out_dir.join("packed_orm.png").exists());
+    assert!(out_dir.join("mossy_cobblestone_paving_mix_weathered_brick.usda").exists());
+    assert!(out_dir.join("mossy_cobblestone_paving_mix_weathered_brick_sphere.glb").exists());
+
+    // Decode exported normal map & verify unit length across every pixel!
+    let n_bytes = fs::read(out_dir.join("mossy_cobblestone_paving_mix_weathered_brick_normal.png")).unwrap();
+    let n_dec = rugor::export::png::decode_png(&n_bytes).unwrap();
+    for p in &n_dec.rgba {
+        let nx = p[0] * 2.0 - 1.0;
+        let ny = p[1] * 2.0 - 1.0;
+        let nz = p[2] * 2.0 - 1.0;
+        let len = (nx * nx + ny * ny + nz * nz).sqrt();
+        assert!((len - 1.0).abs() < 0.03, "exported mixed normal non-unit: {len}");
+        assert!(nz > 0.0);
+    }
+
+    let _ = fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn test_cli_inspect_tiling_repetition_audit_checkerboard_vs_organic() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp = std::env::temp_dir().join(format!("rugor_tiling_v1428_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let checker_dsl = r#"material "periodic_checker_audit" {
+  res: 128
+  seed: 1
+  h = gradient(mode=checker, scale=4)
+  n = height_to_normal(src=h, strength=2.0)
+  ao = height_to_ao(src=h, radius=0.02, directions=6, steps=4)
+  alb = color_ramp(src=h, stops=[0.0:#303030, 1.0:#d0d0d0])
+  r = constant(0.5)
+  m = constant(0.0)
+  output { albedo: alb  normal: n  roughness: r  metallic: m  height: h  ao: ao }
+}"#;
+    let organic_dsl = r#"material "organic_fbm_audit" {
+  res: 128
+  seed: 17
+  h = fbm(mode=simplex, scale=3, octaves=4, gain=0.55, warp=0.2)
+  n = height_to_normal(src=h, strength=2.5)
+  ao = height_to_ao(src=h, radius=0.02, directions=6, steps=4)
+  alb = color_ramp(src=h, stops=[0.0:#4a443c, 1.0:#a69d90])
+  r = constant(0.65)
+  m = constant(0.0)
+  output { albedo: alb  normal: n  roughness: r  metallic: m  height: h  ao: ao }
+}"#;
+    let p_chk = tmp.join("checker.rgm");
+    let p_org = tmp.join("organic.rgm");
+    fs::write(&p_chk, checker_dsl).unwrap();
+    fs::write(&p_org, organic_dsl).unwrap();
+
+    let out_chk = std::process::Command::new(bin)
+        .args(["inspect", p_chk.to_str().unwrap(), "--json"])
+        .output()
+        .expect("inspect checker");
+    assert!(out_chk.status.success());
+    let j_chk = parse_json(&String::from_utf8_lossy(&out_chk.stdout)).unwrap();
+    let t_chk = j_chk.get("tiling").expect("tiling block present");
+    let p_idx_chk = t_chk.get("periodicity_index").unwrap().as_f64().unwrap();
+    assert!(p_idx_chk > 0.85, "checkerboard periodicity expected >0.85, got {p_idx_chk}");
+
+    let out_org = std::process::Command::new(bin)
+        .args(["inspect", p_org.to_str().unwrap(), "--json"])
+        .output()
+        .expect("inspect organic");
+    assert!(out_org.status.success());
+    let j_org = parse_json(&String::from_utf8_lossy(&out_org.stdout)).unwrap();
+    let t_org = j_org.get("tiling").expect("tiling block present");
+    let p_idx_org = t_org.get("periodicity_index").unwrap().as_f64().unwrap();
+    assert!(p_idx_org < 0.45, "organic FBM periodicity expected <0.45, got {p_idx_org}");
+
+    let _ = fs::remove_dir_all(&tmp);
+}

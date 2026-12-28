@@ -2,7 +2,7 @@
 //! Provides direct string/byte entry points for browser UIs (e.g. `bary-web`) and embedded hosts
 //! without requiring filesystem access or threads.
 
-use crate::audit::{analyze_pbr_histograms, audit_pbr_maps, diff_pbr_maps};
+use crate::audit::{analyze_pbr_histograms, analyze_tiling_repetition, audit_pbr_maps, diff_pbr_maps};
 use crate::cpu::profile_cpu_dims;
 use crate::dsl::{
     diff_graphs, export_graph_dot as dsl_export_graph_dot,
@@ -17,6 +17,7 @@ use crate::export::{
 use crate::image::{f32_to_u16, f32_to_u8, linear_to_srgb, NormalFormat};
 use crate::json::JsonValue;
 use crate::mipmap::generate_pbr_mipmaps;
+use crate::mix::{mix_pbr_materials, MixMaskMode, MixOptions};
 use crate::preview::render_material_ball_png;
 use crate::{evaluate, EvalBackend};
 
@@ -385,6 +386,75 @@ pub fn sweep_dsl_png_bytes(dsl: &str, param_spec: &str, res: u32) -> Result<Vec<
     Ok(sw.strip_png)
 }
 
+/// Mix two `.rgm` PBR materials in memory across all channels (`height|noise|gradient|constant`)
+/// and return structured JSON containing audit score, tiling repetition report, and active channels.
+pub fn mix_dsl_and_audit_json(
+    dsl_a: &str,
+    dsl_b: &str,
+    mask_mode: &str,
+    amount: f32,
+    contrast: f32,
+    res: u32,
+) -> Result<String, String> {
+    let ga = parse_rgm(dsl_a)?;
+    let gb = parse_rgm(dsl_b)?;
+    let r = res.clamp(64, 2048);
+    let ma = evaluate(&ga, Some(r), EvalBackend::Auto)?;
+    let mb = evaluate(&gb, Some(r), EvalBackend::Auto)?;
+    let mode = MixMaskMode::from_str_name(mask_mode)?;
+    let mixed = mix_pbr_materials(
+        &ma,
+        &mb,
+        &MixOptions {
+            mask_mode: mode,
+            amount,
+            contrast,
+            seed: ga.seed ^ gb.seed.rotate_left(7),
+        },
+    )?;
+    let audit = audit_pbr_maps(&mixed);
+    let tiling = analyze_tiling_repetition(&mixed);
+    let obj = JsonValue::obj(vec![
+        ("material", JsonValue::s(mixed.name)),
+        ("width", JsonValue::u(mixed.width as usize)),
+        ("height", JsonValue::u(mixed.height_px as usize)),
+        ("mask_mode", JsonValue::s(mode.as_str())),
+        ("amount", JsonValue::n((amount as f64 * 1000.0).round() / 1000.0)),
+        ("audit", audit.to_json()),
+        ("tiling", tiling.to_json()),
+    ]);
+    Ok(obj.to_json_pretty())
+}
+
+/// Mix two `.rgm` PBR materials in memory and return a raytraced preview material ball PNG.
+pub fn mix_dsl_preview_png_bytes(
+    dsl_a: &str,
+    dsl_b: &str,
+    mask_mode: &str,
+    amount: f32,
+    contrast: f32,
+    res: u32,
+    preview_size: u32,
+) -> Result<Vec<u8>, String> {
+    let ga = parse_rgm(dsl_a)?;
+    let gb = parse_rgm(dsl_b)?;
+    let r = res.clamp(64, 2048);
+    let ma = evaluate(&ga, Some(r), EvalBackend::Auto)?;
+    let mb = evaluate(&gb, Some(r), EvalBackend::Auto)?;
+    let mode = MixMaskMode::from_str_name(mask_mode)?;
+    let mixed = mix_pbr_materials(
+        &ma,
+        &mb,
+        &MixOptions {
+            mask_mode: mode,
+            amount,
+            contrast,
+            seed: ga.seed ^ gb.seed.rotate_left(7),
+        },
+    )?;
+    Ok(render_material_ball_png(&mixed, preview_size.clamp(64, 1024)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,5 +573,11 @@ mod tests {
         assert_eq!(sw_j.get("variants").unwrap().as_array().unwrap().len(), 2);
         let sw_p = sweep_dsl_png_bytes(dsl, "r.value=0.3,0.6", 64).unwrap();
         assert_eq!(&sw_p[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        let dsl_b = find_preset("weathered_brick").unwrap().dsl;
+        let mix_j = parse_json(&mix_dsl_and_audit_json(dsl, dsl_b, "height", 0.5, 4.0, 64).unwrap()).unwrap();
+        assert!(mix_j.get("audit").is_some() && mix_j.get("tiling").is_some());
+        let mix_p = mix_dsl_preview_png_bytes(dsl, dsl_b, "noise", 0.4, 3.0, 64, 64).unwrap();
+        assert_eq!(&mix_p[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
     }
 }

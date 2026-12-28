@@ -1,9 +1,9 @@
 [package]
 name = "rugor"
-version = "1.4.27"
+version = "1.4.28"
 edition = "2024"
 rust-version = "1.87"
-description = "AI-native 100% safe pure-Rust GPU/WASM procedural 4K/8K PBR & Photo-to-PBR engine — 80 periodic procedural ops (incl. swirl, emboss, tri_tile, chromatic_shift, crater, hex_tile, ripple, channel_mix, herringbone, dust_accumulate, crystal_facets, Scharr edge_mask, CNC knurling, refractive caustics, flow_warp, overlapping scales, shape_splatter, 3-way color_balance, tile_heal, marble_veins, gabor_noise, exact EDT/JFA distance, halftone, height_blend, scratches, wood_grain, fabric_weave, kuwahara, cracks, curvature_ms, reaction_diffusion), 30 AAA presets (incl. geodesic_tri_armor & zen_raked_sand_garden), studio CI `rugor batch` + `catalog.json`, Look-Dev `rugor sweep` strip comparator, glTF 2.0 .glb (KHR_materials_clearcoat + KHR_materials_anisotropy + emissiveTexture), QA --tile-check & --contact-sheet, bit-exact CSE+DNE graph optimizer, per-node `rugor bench`, Mermaid/DOT `rugor graph`, OpenUSD #usda 1.0 (--usda/--usd), physically-based PBR --mipmaps (Toksvig AA), --normal-format gl|dx, --pack orm|rma|unity, from-image --tileable, in-memory wasm_api, MaterialX .mtlx, 11-ch PBR, HTML5 inspector, eval --autofix, diff/inspect CLI & 5-tool MCP."
+description = "AI-native 100% safe pure-Rust GPU/WASM procedural 4K/8K PBR & Photo-to-PBR engine — 80 periodic procedural ops, 30 AAA presets, full-channel physical `rugor mix` PBR layer mixer (`mix_pbr_materials`), tiling repetition autocorrelation & seam audit (`rugor inspect`), studio CI `rugor batch` + `catalog.json`, Look-Dev `rugor sweep` strip comparator, glTF 2.0 .glb (KHR_materials_clearcoat + KHR_materials_anisotropy + emissiveTexture), QA --tile-check & --contact-sheet, bit-exact CSE+DNE graph optimizer, per-node `rugor bench`, Mermaid/DOT `rugor graph`, OpenUSD #usda 1.0 (--usda/--usd), physically-based PBR --mipmaps (Toksvig AA), --normal-format gl|dx, --pack orm|rma|unity, from-image --tileable, in-memory wasm_api, MaterialX .mtlx, 11-ch PBR, HTML5 inspector, eval --autofix, diff CLI & 5-tool MCP."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/bary-lab/rugor"

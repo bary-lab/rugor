@@ -10,10 +10,13 @@ pub mod image;
 pub mod json;
 pub mod mcp;
 pub mod mipmap;
+pub mod mix;
 pub mod photo;
 pub mod presets;
 pub mod preview;
 pub mod wasm_api;
+
+pub use crate::mix::{mix_pbr_materials, MixMaskMode, MixOptions};
 
 use crate::dsl::MaterialGraph;
 use crate::image::PbrMaps;
