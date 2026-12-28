@@ -3300,3 +3300,127 @@ fn op_channel_mix(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bo = clamp(pick_channel_mix_wgsl(p, P.u_extra.z) * gb, 0.0, 1.0);
     out_c[idx] = pack_rgba(vec4<f32>(ro, go, bo, 1.0));
 }
+
+// ---------- Toroidal Impact Craters / Cast-Iron Pits (crater) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_crater(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let uu = fract1((f32(gid.x) + 0.5) / f32(P.dims.x));
+    let vv = fract1((f32(gid.y) + 0.5) / f32(P.dims.y));
+    let n = clamp(P.u_extra.x, 1u, 128u);
+    let rad = clamp(P.p0.x, 0.01, 0.35);
+    let sv = clamp(P.p0.y, 0.0, 0.85);
+    let rh = clamp(P.p0.z, 0.0, 1.0);
+    let dep = clamp(P.p0.w, 0.05, 1.0);
+
+    var acc = 0.0;
+    for (var k = 0u; k < n; k = k + 1u) {
+        let h0 = hash2(i32(k) * 23 + 11, 37, P.dims.z + 571u);
+        let h1 = hash_u32(h0 + 0x9e3779b9u);
+        let h2 = hash_u32(h1 + 0x85ebca6bu);
+        let cu = hash_f32(h0);
+        let cv = hash_f32(h1);
+        let rk = clamp(rad * (1.0 - sv * (0.5 - hash_f32(h2)) * 2.0), 0.008, 0.42);
+        let du = fract1(uu - cu + 0.5) - 0.5;
+        let dv = fract1(vv - cv + 0.5) - 0.5;
+        let d = sqrt(du * du + dv * dv);
+        let t = d / rk;
+        if (t < 1.5) {
+            let bowl = select(0.0, -dep * 0.52 * (1.0 - t * t), t < 1.0);
+            let ru = (t - 1.0) / 0.35;
+            let rim = rh * 0.42 * exp(-ru * ru) * (1.0 - smoothstep(1.15, 1.50, t));
+            acc += bowl + rim;
+        }
+    }
+    out_s[gid.y * P.dims.x + gid.x] = clamp(0.55 + acc, 0.0, 1.0);
+}
+
+// ---------- Exact Periodic Hexagonal Honeycomb Tiles (hex_tile) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_hex_tile(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let hex_y = 0.8660254;
+    let uu = fract1((f32(gid.x) + 0.5) / f32(P.dims.x));
+    let vv = fract1((f32(gid.y) + 0.5) / f32(P.dims.y));
+    let cols = i32(clamp(P.u_extra.x, 2u, 64u));
+    let raw_r = max(i32(round(f32(cols) / hex_y)), 2);
+    let rows = max((raw_r + 1) & (~1), 2);
+    let out_mode = P.u_extra.y;
+
+    let px = uu * f32(cols);
+    let py = vv * f32(rows);
+    let rx = i32(floor(px));
+    let ry = i32(floor(py));
+    let sy = py * hex_y;
+
+    var best_d2 = 1e9;
+    var best_wx = 0;
+    var best_wy = 0;
+    var best_cx = 0.0;
+    var best_cy = 0.0;
+
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        let cy_i = ry + dy;
+        let wy = rem_i32(cy_i, rows);
+        let shift = select(0.0, 0.5, (wy & 1) == 1);
+        let hy = (f32(cy_i) + 0.5) * hex_y;
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let cx_i = rx + dx;
+            let hx = f32(cx_i) + shift + 0.5;
+            let ddx = hx - px;
+            let ddy = hy - sy;
+            let d2 = ddx * ddx + ddy * ddy;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_wx = rem_i32(cx_i, cols);
+                best_wy = wy;
+                best_cx = hx;
+                best_cy = hy;
+            }
+        }
+    }
+
+    let idx = gid.y * P.dims.x + gid.x;
+    let h0 = hash2(best_wx, best_wy, P.dims.z);
+    if (out_mode == 1u) {
+        out_s[idx] = hash_f32(h0);
+        return;
+    }
+
+    var min_edge = 1e9;
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        let cy_i = ry + dy;
+        let wy = rem_i32(cy_i, rows);
+        let shift = select(0.0, 0.5, (wy & 1) == 1);
+        let hy = (f32(cy_i) + 0.5) * hex_y;
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let cx_i = rx + dx;
+            let hx = f32(cx_i) + shift + 0.5;
+            let bx = hx - best_cx;
+            let by = hy - best_cy;
+            let bl2 = bx * bx + by * by;
+            if (bl2 > 1e-4) {
+                let bl = sqrt(bl2);
+                let mx = 0.5 * (best_cx + hx) - px;
+                let my = 0.5 * (best_cy + hy) - sy;
+                let ed = (mx * bx + my * by) / bl;
+                if (ed < min_edge) {
+                    min_edge = ed;
+                }
+            }
+        }
+    }
+
+    let norm_dist = clamp(min_edge * 2.0, 0.0, 1.0);
+    if (out_mode == 2u) {
+        out_s[idx] = norm_dist;
+        return;
+    }
+    let g = clamp(P.p0.x, 0.0, 0.35);
+    let b = clamp(P.p0.y, 0.01, 0.5);
+    let prof = smoothstep(g, g + b, norm_dist);
+    let rand_h = 0.90 + 0.10 * hash_f32(hash_u32(h0 + 0x9e3779b9u));
+    out_s[idx] = clamp(prof * rand_h, 0.0, 1.0);
+}

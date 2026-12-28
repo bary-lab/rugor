@@ -8,8 +8,8 @@ use rugor::dsl::{
     optimize_graph_cse, optimize_graph_dne, parse_res_spec, parse_rgm, MaterialGraph,
 };
 use rugor::export::{
-    export_pbr_maps, parse_param_sweep_spec, run_param_sweep, sanitize_name, ExportOptions,
-    PackTarget,
+    export_pbr_maps, parse_param_sweep_spec, run_batch_dir, run_param_sweep, sanitize_name,
+    ExportOptions, PackTarget,
 };
 use rugor::image::NormalFormat;
 use rugor::photo::{photo_to_pbr, PhotoToPbrOptions};
@@ -40,6 +40,7 @@ COMMANDS:
   preview     Render Cook-Torrance GGX raytraced studio material ball + 2x2 tiled & contact sheets
   patch       Semantically patch parameters (<node>.<param>=<val>) in a .rgm graph
   sweep       Look-Dev parameter sweep (`--param <node.key=v1,v2,...>`) -> horizontal strip PNG + metrics table
+  batch       Studio CI batch build of all `*.rgm` in `<input_dir>` -> `<out_dir>/<stem>/` + `catalog.json`
   bench       Per-node technical-artist profiler (`--res 512 [--json]`) or multi-res 1K/2K/4K/8K benchmark
   presets     List built-in AAA procedural PBR presets (use --dump <id> to print .rgm DSL)
   ops         List all supported procedural node ops & parameters
@@ -1006,6 +1007,95 @@ fn run() -> Result<(), String> {
                 }
                 println!("  -> {}", strip_path.display());
                 println!("  -> {}", rep_path.display());
+            }
+            Ok(())
+        }
+        "batch" => {
+            let input_dir = flag_val(rest, "-i", "--input")
+                .or_else(|| {
+                    rest.iter()
+                        .find(|a| !a.starts_with('-'))
+                        .cloned()
+                })
+                .ok_or_else(|| "batch requires <input_dir> containing *.rgm files".to_string())?;
+            let out_dir = PathBuf::from(
+                flag_val(rest, "-o", "--out").unwrap_or_else(|| "./out".to_string()),
+            );
+            let res = flag_val(rest, "-r", "--res")
+                .map(|s| s.parse::<u32>().map_err(|_| format!("invalid --res '{s}'")))
+                .transpose()?;
+            let backend = flag_val(rest, "", "--backend")
+                .map(|s| EvalBackend::from_str_name(&s))
+                .transpose()?
+                .unwrap_or(EvalBackend::Auto);
+            let pack = match flag_val(rest, "", "--pack") {
+                Some(s) => PackTarget::from_str_name(&s)?,
+                None => PackTarget::Unreal,
+            };
+            let normal_format = match flag_val(rest, "", "--normal-format") {
+                Some(s) => Some(
+                    NormalFormat::from_str_name(&s).ok_or_else(|| {
+                        format!("invalid --normal-format '{s}' (expected gl|dx)")
+                    })?,
+                ),
+                None => None,
+            };
+            let opts = ExportOptions {
+                png: true,
+                exr: has_flag(rest, "--exr"),
+                orm: !has_flag(rest, "--no-orm"),
+                pack,
+                glb: has_flag(rest, "--glb") || !has_flag(rest, "--no-glb"),
+                glb_max_res: 1024,
+                html: has_flag(rest, "--html"),
+                mtlx: has_flag(rest, "--mtlx"),
+                usd: has_flag(rest, "--usd") || has_flag(rest, "--usda"),
+                normal_16bit: has_flag(rest, "--normal-16bit"),
+                normal_format,
+                mipmaps: has_flag(rest, "--mipmaps"),
+                tile_check: has_flag(rest, "--tile-check"),
+                contact_sheet: has_flag(rest, "--contact-sheet"),
+            };
+
+            let catalog = run_batch_dir(PathBuf::from(&input_dir).as_path(), &out_dir, res, backend, &opts)?;
+            if has_flag(rest, "--json") {
+                println!("{}", catalog.to_json().to_json_pretty());
+            } else {
+                println!(
+                    "Batch Build '{}' -> '{}' | {}/{} ok ({} audit PASS, {} failed) in {:.2} ms",
+                    catalog.input_dir,
+                    catalog.out_dir,
+                    catalog.succeeded,
+                    catalog.total,
+                    catalog.passed_audit,
+                    catalog.failed,
+                    catalog.total_ms
+                );
+                for m in &catalog.materials {
+                    if m.ok {
+                        println!(
+                            "  [{}] {:<26} score={:>3}/100  {:.1} ms  ({} files)",
+                            if m.passed { "PASS" } else { "WARN" },
+                            m.file,
+                            m.score,
+                            m.total_ms,
+                            m.files.len()
+                        );
+                    } else {
+                        println!(
+                            "  [FAIL] {:<26} error: {}",
+                            m.file,
+                            m.error.as_deref().unwrap_or("unknown")
+                        );
+                    }
+                }
+                println!("  -> {}", out_dir.join("catalog.json").display());
+            }
+            if catalog.failed > 0 {
+                return Err(format!(
+                    "batch build completed with {}/{} failed materials (see catalog.json)",
+                    catalog.failed, catalog.total
+                ));
             }
             Ok(())
         }

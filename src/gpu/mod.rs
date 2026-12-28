@@ -3169,6 +3169,26 @@ mod inner {
                 params.p0[2] = node.get_f32("phase", 0.0);
                 Ok(push_s("op_ripple", params, None, None, None, None, pool, dispatches))
             }
+            "crater" => {
+                params.u_extra[0] = node.get_u32("count", 28);
+                params.p0[0] = node.get_f32("radius", 0.08);
+                params.p0[1] = node.get_f32("scale_var", 0.5);
+                params.p0[2] = node.get_f32("rim_height", 0.35);
+                params.p0[3] = node.get_f32("depth", 0.75);
+                Ok(push_s("op_crater", params, None, None, None, None, pool, dispatches))
+            }
+            "hex_tile" => {
+                params.u_extra[0] = node.get_u32("scale", 8);
+                params.u_extra[1] =
+                    match node.get_str("out", "height").to_ascii_lowercase().as_str() {
+                        "id" => 1,
+                        "dist" | "distance" => 2,
+                        _ => 0,
+                    };
+                params.p0[0] = node.get_f32("grout", 0.06);
+                params.p0[1] = node.get_f32("bevel", 0.14);
+                Ok(push_s("op_hex_tile", params, None, None, None, None, pool, dispatches))
+            }
             "channel_mix" => {
                 let src_id = node.get_ref("src").ok_or("channel_mix requires src")?;
                 let src = *slots.get(src_id).ok_or("channel_mix missing src")?;

@@ -3367,7 +3367,7 @@ fn test_72ops_herringbone_dust_accumulate_parity_and_cli_sweep() {
 
 #[test]
 fn test_74ops_ripple_and_channel_mix_cpu_gpu_parity() {
-    assert_eq!(rugor::dsl::all_op_specs().len(), 74);
+    assert!(rugor::dsl::all_op_specs().len() >= 74);
 
     let dsl = r#"material "zen_ripple_swizzle_74ops" {
   res: 128
@@ -3413,7 +3413,7 @@ fn test_74ops_ripple_and_channel_mix_cpu_gpu_parity() {
     let ops_out = std::process::Command::new(bin).args(["ops"]).output().expect("rugor ops");
     assert!(ops_out.status.success());
     let ops_lines: Vec<&str> = std::str::from_utf8(&ops_out.stdout).unwrap().lines().collect();
-    assert_eq!(ops_lines.len(), 74, "CLI `rugor ops` must list exact 74 ops");
+    assert!(ops_lines.len() >= 74, "CLI `rugor ops` must list >= 74 ops");
     assert!(ops_lines.iter().any(|l| l.starts_with("ripple")));
     assert!(ops_lines.iter().any(|l| l.starts_with("channel_mix")));
 }
@@ -3450,4 +3450,139 @@ fn test_preset_26_herringbone_dusted_oak_cpu_gpu_parity() {
         assert!(r_mae < 0.015, "preset 26 roughness drift: {r_mae:.5}");
         assert!(cc_mae < 0.015, "preset 26 clearcoat drift: {cc_mae:.5}");
     }
+}
+
+#[test]
+fn test_76ops_crater_and_hex_tile_cpu_gpu_parity() {
+    assert_eq!(rugor::dsl::all_op_specs().len(), 76);
+
+    let dsl = r#"material "lunar_hex_armor_76ops" {
+  res: 128
+  normal_format: opengl
+  seed: 76
+
+  hex_h = hex_tile(scale=6, grout=0.06, bevel=0.14, out=height, seed=76)
+  hex_id = hex_tile(scale=6, grout=0.06, bevel=0.14, out=id, seed=76)
+  hex_d = hex_tile(scale=6, grout=0.06, bevel=0.14, out=dist, seed=76)
+  pits = crater(count=24, radius=0.07, scale_var=0.45, rim_height=0.35, depth=0.75, seed=76)
+  height = blend(a=hex_h, b=pits, mode=mul, opacity=0.32)
+
+  albedo = color_ramp(src=hex_id, stops=[0.0:#4a5460, 0.5:#6a7684, 1.0:#8e9aa8])
+  normal = height_to_normal(src=height, strength=3.4, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.025, directions=8, steps=6, strength=1.08)
+  roughness = levels(src=hex_d, in_low=0.0, in_high=1.0, out_low=0.78, out_high=0.36)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#;
+    let g = parse_rgm(dsl).unwrap();
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).unwrap();
+    let rep = audit_pbr_maps(&cpu);
+    assert_eq!(rep.score, 100, "76ops CPU audit failed: {:?}", rep.issues);
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).unwrap();
+        let n = cpu.height.data.len() as f32;
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        let a_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / n;
+        let r_mae = cpu.roughness.data.iter().zip(gpu.roughness.data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        assert!(h_mae < 0.015, "crater+hex_tile CPU/GPU height drift: {h_mae:.5}");
+        assert!(a_mae < 0.015, "hex_tile(id) CPU/GPU albedo drift: {a_mae:.5}");
+        assert!(r_mae < 0.015, "hex_tile(dist) CPU/GPU roughness drift: {r_mae:.5}");
+    }
+
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let ops_out = std::process::Command::new(bin).args(["ops"]).output().expect("rugor ops");
+    assert!(ops_out.status.success());
+    let ops_lines: Vec<&str> = std::str::from_utf8(&ops_out.stdout).unwrap().lines().collect();
+    assert_eq!(ops_lines.len(), 76, "CLI `rugor ops` must list exact 76 ops");
+    assert!(ops_lines.iter().any(|l| l.starts_with("crater")));
+    assert!(ops_lines.iter().any(|l| l.starts_with("hex_tile")));
+}
+
+#[test]
+fn test_cli_batch_studio_pipeline_catalog_and_nonzero_on_error() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let base = std::env::temp_dir().join(format!("rugor_batch_cli_v1425_{}", std::process::id()));
+    let in_ok = base.join("in_ok");
+    let out_ok = base.join("out_ok");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&in_ok).unwrap();
+
+    fs::write(in_ok.join("a_brick.rgm"), find_preset("weathered_brick").unwrap().dsl).unwrap();
+    fs::write(in_ok.join("b_titanium.rgm"), find_preset("brushed_titanium").unwrap().dsl).unwrap();
+
+    // 1. Clean batch build with --pack orm --normal-format dx --usda --glb --json
+    let ok_res = std::process::Command::new(bin)
+        .args([
+            "batch",
+            in_ok.to_str().unwrap(),
+            "--out",
+            out_ok.to_str().unwrap(),
+            "--res",
+            "64",
+            "--pack",
+            "orm",
+            "--normal-format",
+            "dx",
+            "--usda",
+            "--glb",
+            "--backend",
+            "cpu",
+            "--json",
+        ])
+        .output()
+        .expect("run rugor batch ok");
+    assert!(ok_res.status.success(), "rugor batch failed: {}", String::from_utf8_lossy(&ok_res.stderr));
+    let j = parse_json(&String::from_utf8_lossy(&ok_res.stdout)).unwrap();
+    assert_eq!(j.get("total").unwrap().as_u64(), Some(2));
+    assert_eq!(j.get("succeeded").unwrap().as_u64(), Some(2));
+    assert_eq!(j.get("failed").unwrap().as_u64(), Some(0));
+    assert_eq!(j.get("passed_audit").unwrap().as_u64(), Some(2));
+    let mats = j.get("materials").unwrap().as_array().unwrap();
+    assert_eq!(mats[0].get("stem").unwrap().as_str(), Some("a_brick"));
+    assert_eq!(mats[1].get("stem").unwrap().as_str(), Some("b_titanium"));
+    assert!(out_ok.join("catalog.json").exists());
+    assert!(out_ok.join("a_brick/packed_orm.png").exists());
+    assert!(out_ok.join("a_brick/weathered_brick.usda").exists());
+    assert!(out_ok.join("b_titanium/brushed_titanium_sphere.glb").exists());
+
+    // 2. Add a syntax-broken .rgm -> must still emit catalog.json without panic, and exit non-zero!
+    fs::write(in_ok.join("c_invalid.rgm"), "material \"oops\" { invalid {{{ ").unwrap();
+    let out_err = base.join("out_err");
+    let err_res = std::process::Command::new(bin)
+        .args([
+            "batch",
+            in_ok.to_str().unwrap(),
+            "--out",
+            out_err.to_str().unwrap(),
+            "--res",
+            "64",
+            "--no-glb",
+            "--backend",
+            "cpu",
+            "--json",
+        ])
+        .output()
+        .expect("run rugor batch partial fail");
+    assert!(!err_res.status.success(), "batch with broken .rgm must exit non-zero for CI");
+    let cat_txt = fs::read_to_string(out_err.join("catalog.json")).expect("catalog.json written even on partial failure");
+    let cat_j = parse_json(&cat_txt).unwrap();
+    assert_eq!(cat_j.get("total").unwrap().as_u64(), Some(3));
+    assert_eq!(cat_j.get("succeeded").unwrap().as_u64(), Some(2));
+    assert_eq!(cat_j.get("failed").unwrap().as_u64(), Some(1));
+
+    let _ = fs::remove_dir_all(&base);
 }

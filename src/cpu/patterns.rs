@@ -2032,6 +2032,148 @@ pub fn eval_ripple(
     (0.5 + 0.5 * (acc / norm)).clamp(0.0, 1.0)
 }
 
+/// Seamless periodic impact craters / cast-iron pits (`crater`):
+/// Scatters `count` (1..=128) multi-scale parabolic bowls with raised ejecta rims on the unit
+/// torus around a `0.55` baseline height so bowls carve down toward `0` while rims crest toward `1`.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_crater(
+    u: f32,
+    v: f32,
+    count: u32,
+    radius: f32,
+    scale_var: f32,
+    rim_height: f32,
+    depth: f32,
+    seed: u32,
+) -> f32 {
+    let uu = u.rem_euclid(1.0);
+    let vv = v.rem_euclid(1.0);
+    let n = count.clamp(1, 128);
+    let rad = radius.clamp(0.01, 0.35);
+    let sv = scale_var.clamp(0.0, 0.85);
+    let rh = rim_height.clamp(0.0, 1.0);
+    let dep = depth.clamp(0.05, 1.0);
+
+    let mut acc = 0.0f32;
+    for k in 0..n {
+        let h0 = hash2(k as i32 * 23 + 11, 37, seed.wrapping_add(571));
+        let h1 = hash_u32(h0.wrapping_add(0x9e37_79b9));
+        let h2 = hash_u32(h1.wrapping_add(0x85eb_ca6b));
+        let cu = hash_f32(h0);
+        let cv = hash_f32(h1);
+        let rk = (rad * (1.0 - sv * (0.5 - hash_f32(h2)) * 2.0)).clamp(0.008, 0.42);
+
+        let du = (uu - cu + 0.5).rem_euclid(1.0) - 0.5;
+        let dv = (vv - cv + 0.5).rem_euclid(1.0) - 0.5;
+        let d = (du * du + dv * dv).sqrt();
+        let t = d / rk;
+        if t < 1.5 {
+            let bowl = if t < 1.0 {
+                -dep * 0.52 * (1.0 - t * t)
+            } else {
+                0.0
+            };
+            let ru = (t - 1.0) / 0.35;
+            let rim = rh * 0.42 * (-ru * ru).exp() * (1.0 - smoothstep(1.15, 1.50, t));
+            acc += bowl + rim;
+        }
+    }
+    (0.55 + acc).clamp(0.0, 1.0)
+}
+
+/// Seamless periodic hexagonal honeycomb tile generator (`hex_tile`):
+/// Uses an exact even-row staggered regular-hexagon lattice with Voronoi perpendicular bisector
+/// edge distance, returning `out_mode = 0 (height)`, `1 (id)`, or `2 (dist: 0 on edge, 1 at center)`.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_hex_tile(
+    u: f32,
+    v: f32,
+    scale: u32,
+    grout: f32,
+    bevel: f32,
+    out_mode: u32,
+    seed: u32,
+) -> f32 {
+    const HEX_Y: f32 = 0.866_025_4;
+    let uu = u.rem_euclid(1.0);
+    let vv = v.rem_euclid(1.0);
+    let cols = scale.clamp(2, 64) as i32;
+    let rows = ((((cols as f32 / HEX_Y).round() as i32).max(2) + 1) & !1).max(2);
+
+    let px = uu * cols as f32;
+    let py = vv * rows as f32;
+    let rx = px.floor() as i32;
+    let ry = py.floor() as i32;
+    let sy = py * HEX_Y;
+
+    let mut best_d2 = 1e9f32;
+    let mut best_wx = 0i32;
+    let mut best_wy = 0i32;
+    let mut best_cx = 0.0f32;
+    let mut best_cy = 0.0f32;
+
+    for dy in -1..=1i32 {
+        let cy_i = ry + dy;
+        let wy = cy_i.rem_euclid(rows);
+        let shift = if (wy & 1) == 1 { 0.5 } else { 0.0 };
+        let hy = (cy_i as f32 + 0.5) * HEX_Y;
+        for dx in -1..=1i32 {
+            let cx_i = rx + dx;
+            let hx = cx_i as f32 + shift + 0.5;
+            let ddx = hx - px;
+            let ddy = hy - sy;
+            let d2 = ddx * ddx + ddy * ddy;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_wx = cx_i.rem_euclid(cols);
+                best_wy = wy;
+                best_cx = hx;
+                best_cy = hy;
+            }
+        }
+    }
+
+    let h0 = hash2(best_wx, best_wy, seed);
+    if out_mode == 1 {
+        return hash_f32(h0);
+    }
+
+    // Exact perpendicular distance to the 6 Voronoi bisector walls of the nearest regular hex
+    let mut min_edge = 1e9f32;
+    for dy in -1..=1i32 {
+        let cy_i = ry + dy;
+        let wy = cy_i.rem_euclid(rows);
+        let shift = if (wy & 1) == 1 { 0.5 } else { 0.0 };
+        let hy = (cy_i as f32 + 0.5) * HEX_Y;
+        for dx in -1..=1i32 {
+            let cx_i = rx + dx;
+            let hx = cx_i as f32 + shift + 0.5;
+            let bx = hx - best_cx;
+            let by = hy - best_cy;
+            let bl2 = bx * bx + by * by;
+            if bl2 > 1e-4 {
+                let bl = bl2.sqrt();
+                let mx = 0.5 * (best_cx + hx) - px;
+                let my = 0.5 * (best_cy + hy) - sy;
+                let ed = (mx * bx + my * by) / bl;
+                if ed < min_edge {
+                    min_edge = ed;
+                }
+            }
+        }
+    }
+
+    let norm_dist = (min_edge * 2.0).clamp(0.0, 1.0);
+    if out_mode == 2 {
+        return norm_dist;
+    }
+    let g = grout.clamp(0.0, 0.35);
+    let b = bevel.clamp(0.01, 0.5);
+    let prof = smoothstep(g, g + b, norm_dist);
+    let rand_h = 0.90 + 0.10 * hash_f32(hash_u32(h0.wrapping_add(0x9e37_79b9)));
+    (prof * rand_h).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2691,5 +2833,51 @@ mod tests {
         let trough = eval_ripple(su, sv, 1, 8.0, 0.35, std::f32::consts::PI, 42);
         assert!(peak > 0.99, "ripple origin peak expected ~1.0, got {peak}");
         assert!(trough < 0.01, "ripple origin PI-shifted expected ~0.0, got {trough}");
+    }
+
+    #[test]
+    fn test_crater_bowl_rim_profile_and_periodic() {
+        for i in 0..32 {
+            let t = (i as f32 + 0.5) / 32.0;
+            let u0 = eval_crater(0.0, t, 20, 0.08, 0.4, 0.4, 0.8, 42);
+            let u1 = eval_crater(1.0, t, 20, 0.08, 0.4, 0.4, 0.8, 42);
+            let v0 = eval_crater(t, 0.0, 20, 0.08, 0.4, 0.4, 0.8, 42);
+            let v1 = eval_crater(t, 1.0, 20, 0.08, 0.4, 0.4, 0.8, 42);
+            assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+            assert!((u0 - u1).abs() < 1e-5, "crater u seam: {u0} vs {u1}");
+            assert!((v0 - v1).abs() < 1e-5, "crater v seam: {v0} vs {v1}");
+        }
+        // Single crater with scale_var=0: center must be deeply recessed (<0.25), rim at d=r must rise (>0.65), far field == 0.55
+        let h0 = hash2(11, 37, 42u32.wrapping_add(571));
+        let cu = hash_f32(h0);
+        let cv = hash_f32(hash_u32(h0.wrapping_add(0x9e37_79b9)));
+        let r = 0.10f32;
+        let center_h = eval_crater(cu, cv, 1, r, 0.0, 0.45, 0.80, 42);
+        let rim_h = eval_crater(cu + r, cv, 1, r, 0.0, 0.45, 0.80, 42);
+        let far_h = eval_crater(cu + 0.35, cv, 1, r, 0.0, 0.45, 0.80, 42);
+        assert!(center_h < 0.25, "crater center should be depressed bowl: {center_h}");
+        assert!(rim_h > 0.68, "crater ejecta rim should rise above baseline 0.55: {rim_h}");
+        assert!((far_h - 0.55).abs() < 1e-4, "far ground should stay flat at 0.55: {far_h}");
+    }
+
+    #[test]
+    fn test_hex_tile_three_outputs_periodic_and_center_dist() {
+        for out_mode in 0..=2u32 {
+            for i in 0..32 {
+                let t = (i as f32 + 0.5) / 32.0;
+                let u0 = eval_hex_tile(0.0, t, 6, 0.06, 0.14, out_mode, 42);
+                let u1 = eval_hex_tile(1.0, t, 6, 0.06, 0.14, out_mode, 42);
+                let v0 = eval_hex_tile(t, 0.0, 6, 0.06, 0.14, out_mode, 42);
+                let v1 = eval_hex_tile(t, 1.0, 6, 0.06, 0.14, out_mode, 42);
+                assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+                assert!((u0 - u1).abs() < 1e-5, "hex_tile(out={out_mode}) u seam: {u0} vs {u1}");
+                assert!((v0 - v1).abs() < 1e-5, "hex_tile(out={out_mode}) v seam: {v0} vs {v1}");
+            }
+        }
+        // Dist output must reach 1.0 at exact hex center and approach 0.0 at hex edges
+        let center_d = eval_hex_tile(0.5 / 4.0, 0.5 / 6.0, 4, 0.06, 0.14, 2, 42);
+        let edge_d = eval_hex_tile(1.0 / 4.0, 0.5 / 6.0, 4, 0.06, 0.14, 2, 42);
+        assert!(center_d > 0.99, "hex_tile dist at exact center expected ~1.0, got {center_d}");
+        assert!(edge_d < 0.02, "hex_tile dist on shared edge expected ~0.0, got {edge_d}");
     }
 }

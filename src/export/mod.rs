@@ -981,6 +981,231 @@ pub fn export_pbr_maps(
     })
 }
 
+/// One material record produced by studio batch CI building (`rugor batch`).
+#[derive(Debug, Clone)]
+pub struct BatchEntry {
+    pub file: String,
+    pub stem: String,
+    pub material: String,
+    pub ok: bool,
+    pub passed: bool,
+    pub score: u32,
+    pub compute_ms: f64,
+    pub export_ms: f64,
+    pub total_ms: f64,
+    pub files: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Directory-wide studio batch build catalog (`catalog.json`).
+#[derive(Debug, Clone)]
+pub struct BatchCatalog {
+    pub input_dir: String,
+    pub out_dir: String,
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub passed_audit: usize,
+    pub total_ms: f64,
+    pub materials: Vec<BatchEntry>,
+}
+
+impl BatchCatalog {
+    pub fn to_json(&self) -> JsonValue {
+        let items: Vec<JsonValue> = self
+            .materials
+            .iter()
+            .map(|m| {
+                let mut fields = vec![
+                    ("file", JsonValue::s(&m.file)),
+                    ("stem", JsonValue::s(&m.stem)),
+                    ("material", JsonValue::s(&m.material)),
+                    ("ok", JsonValue::b(m.ok)),
+                    ("passed", JsonValue::b(m.passed)),
+                    ("score", JsonValue::u(m.score as usize)),
+                    (
+                        "compute_ms",
+                        JsonValue::n((m.compute_ms * 100.0).round() / 100.0),
+                    ),
+                    (
+                        "export_ms",
+                        JsonValue::n((m.export_ms * 100.0).round() / 100.0),
+                    ),
+                    (
+                        "total_ms",
+                        JsonValue::n((m.total_ms * 100.0).round() / 100.0),
+                    ),
+                    (
+                        "files",
+                        JsonValue::arr(m.files.iter().map(JsonValue::s).collect()),
+                    ),
+                ];
+                if let Some(ref err) = m.error {
+                    fields.push(("error", JsonValue::s(err)));
+                }
+                JsonValue::obj(fields)
+            })
+            .collect();
+        JsonValue::obj(vec![
+            ("input_dir", JsonValue::s(&self.input_dir)),
+            ("out_dir", JsonValue::s(&self.out_dir)),
+            ("total", JsonValue::u(self.total)),
+            ("succeeded", JsonValue::u(self.succeeded)),
+            ("failed", JsonValue::u(self.failed)),
+            ("passed_audit", JsonValue::u(self.passed_audit)),
+            (
+                "total_ms",
+                JsonValue::n((self.total_ms * 100.0).round() / 100.0),
+            ),
+            ("materials", JsonValue::arr(items)),
+        ])
+    }
+}
+
+/// Studio CI batch builder: scans `input_dir/*.rgm` in deterministic lexicographical order,
+/// synthesizes & audits every material into `out_dir/<stem>/`, and writes `out_dir/catalog.json`.
+/// Individual syntax/eval failures are captured cleanly inside `BatchCatalog` without panicking.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_batch_dir(
+    input_dir: &Path,
+    out_dir: &Path,
+    res_override: Option<u32>,
+    backend: crate::EvalBackend,
+    opts: &ExportOptions,
+) -> Result<BatchCatalog, String> {
+    let t_all = Instant::now();
+    let entries = fs::read_dir(input_dir)
+        .map_err(|e| format!("read input directory '{}' failed: {e}", input_dir.display()))?;
+    let mut rgm_files: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read directory entry failed: {e}"))?;
+        let p = entry.path();
+        if p.is_file()
+            && p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("rgm"))
+        {
+            rgm_files.push(p);
+        }
+    }
+    rgm_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    if rgm_files.is_empty() {
+        return Err(format!("no .rgm files found in '{}'", input_dir.display()));
+    }
+
+    fs::create_dir_all(out_dir)
+        .map_err(|e| format!("create output directory '{}' failed: {e}", out_dir.display()))?;
+
+    let mut materials = Vec::with_capacity(rgm_files.len());
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut passed_audit = 0usize;
+
+    for path in &rgm_files {
+        let t_one = Instant::now();
+        let file = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "material.rgm".to_string());
+        let stem = sanitize_name(
+            &path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "material".to_string()),
+        );
+        let mat_dir = out_dir.join(&stem);
+
+        struct BatchOk {
+            material: String,
+            passed: bool,
+            score: u32,
+            compute_ms: f64,
+            export_ms: f64,
+            files: Vec<String>,
+        }
+
+        let outcome: Result<BatchOk, String> = (|| {
+            let src = fs::read_to_string(path)
+                .map_err(|e| format!("read '{}' failed: {e}", path.display()))?;
+            let graph = crate::dsl::parse_rgm(&src)?;
+            let maps = crate::evaluate(&graph, res_override, backend)?;
+            let audit = crate::audit::audit_pbr_maps(&maps);
+            let exp = export_pbr_maps(&maps, &mat_dir, opts)?;
+            let rel_files: Vec<String> = exp
+                .files
+                .iter()
+                .map(|p| {
+                    p.strip_prefix(out_dir)
+                        .unwrap_or(p)
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                })
+                .collect();
+            Ok(BatchOk {
+                material: maps.name,
+                passed: audit.passed,
+                score: audit.score,
+                compute_ms: maps.compute_ms,
+                export_ms: exp.export_ms,
+                files: rel_files,
+            })
+        })();
+
+        match outcome {
+            Ok(b) => {
+                succeeded += 1;
+                if b.passed {
+                    passed_audit += 1;
+                }
+                materials.push(BatchEntry {
+                    file,
+                    stem,
+                    material: b.material,
+                    ok: true,
+                    passed: b.passed,
+                    score: b.score,
+                    compute_ms: b.compute_ms,
+                    export_ms: b.export_ms,
+                    total_ms: t_one.elapsed().as_secs_f64() * 1000.0,
+                    files: b.files,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                failed += 1;
+                materials.push(BatchEntry {
+                    file,
+                    stem: stem.clone(),
+                    material: stem,
+                    ok: false,
+                    passed: false,
+                    score: 0,
+                    compute_ms: 0.0,
+                    export_ms: 0.0,
+                    total_ms: t_one.elapsed().as_secs_f64() * 1000.0,
+                    files: Vec::new(),
+                    error: Some(err),
+                });
+            }
+        }
+    }
+
+    let catalog = BatchCatalog {
+        input_dir: input_dir.to_string_lossy().replace('\\', "/"),
+        out_dir: out_dir.to_string_lossy().replace('\\', "/"),
+        total: rgm_files.len(),
+        succeeded,
+        failed,
+        passed_audit,
+        total_ms: t_all.elapsed().as_secs_f64() * 1000.0,
+        materials,
+    };
+    let cat_path = out_dir.join("catalog.json");
+    fs::write(&cat_path, catalog.to_json().to_json_pretty())
+        .map_err(|e| format!("write '{}' failed: {e}", cat_path.display()))?;
+    Ok(catalog)
+}
+
 pub fn sanitize_name(name: &str) -> String {
     let mut s = String::new();
     for ch in name.chars() {
@@ -1253,5 +1478,35 @@ mod tests {
         assert!(div[0] < 0.15 && div[2] < 0.18);
         let j = sw.to_json();
         assert_eq!(j.get("variants").unwrap().as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn test_run_batch_dir_catalog_and_partial_failure_handling() {
+        let base = std::env::temp_dir().join(format!("rugor_batch_unit_{}", std::process::id()));
+        let in_dir = base.join("in");
+        let out_dir = base.join("out");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&in_dir).unwrap();
+
+        let dsl1 = crate::presets::find_preset("brushed_titanium").unwrap().dsl;
+        fs::write(in_dir.join("01_titanium.rgm"), dsl1).unwrap();
+        fs::write(in_dir.join("02_broken.rgm"), "material \"bad\" { broken syntax {{{").unwrap();
+
+        let opts = ExportOptions {
+            glb: false,
+            ..ExportOptions::default()
+        };
+        let cat = run_batch_dir(&in_dir, &out_dir, Some(64), crate::EvalBackend::Cpu, &opts).unwrap();
+        assert_eq!(cat.total, 2);
+        assert_eq!(cat.succeeded, 1);
+        assert_eq!(cat.failed, 1);
+        assert_eq!(cat.passed_audit, 1);
+        assert_eq!(cat.materials[0].stem, "01_titanium");
+        assert!(cat.materials[0].ok && cat.materials[0].score == 100);
+        assert_eq!(cat.materials[1].stem, "02_broken");
+        assert!(!cat.materials[1].ok && cat.materials[1].error.is_some());
+        assert!(out_dir.join("catalog.json").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

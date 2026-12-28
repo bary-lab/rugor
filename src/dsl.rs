@@ -608,6 +608,8 @@ pub fn is_known_op(op: &str) -> bool {
             | "cracks"
             | "marble_veins"
             | "ripple"
+            | "crater"
+            | "hex_tile"
             | "image_input"
             | "dir_warp"
             | "multi_dir_warp"
@@ -670,6 +672,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("tile_gen", "generator", "pattern(brick|herringbone|hex|scales|grid), tiles_x, tiles_y, mortar, bevel, offset, rand_height, rand_rot, rand_scale, damage, out(height|id|mask), seed"),
         ("scales", "generator", "cols(2..64), rows(2..64), overlap(0..0.8), bevel(0.02..0.8), jitter(0..0.45), out(height|id), seed (overlapping periodic shingles/scales)"),
         ("herringbone", "generator", "scale(1..16), ratio(2..6), grout(0..0.35), bevel(0.01..0.45), out(height|id|orient), seed (periodic herringbone planks/bricks)"),
+        ("hex_tile", "generator", "scale(2..64), grout(0..0.35), bevel(0.01..0.5), out(height|id|dist), seed (exact periodic hexagonal honeycomb tiles)"),
         ("knurling", "generator", "cells_x(2..128), cells_y(2..128), mode(diamond|straight), flat_top(0..0.85), bevel(0.02..0.95) (CNC machined knurling)"),
         ("caustics", "generator", "scale(2..32), sharpness(0.8..16), distortion(0..1), octaves(1..4), seed (periodic refractive caustics network)"),
         ("crystal_facets", "generator", "scale(2..64), jitter(0..1), tilt(0..1.5), seed (Voronoi planar facets for hammered metal & crystals)"),
@@ -687,6 +690,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("cracks", "generator", "scale(2..64), width(0.005..0.25), warp(0..0.5), octaves(1..4), taper(0..1), seed (Voronoi fracture network)"),
         ("marble_veins", "generator", "veins(1..24), turbulence(0..2), sharpness(0.5..16), angle(deg), octaves(1..8), seed (periodic marble mineral veins)"),
         ("ripple", "generator", "sources(1..12), freq(1..64), decay(0..4), phase(rad), seed (multi-source toroidal interference ripples)"),
+        ("crater", "generator", "count(1..128), radius(0.01..0.35), scale_var(0..0.85), rim_height(0..1), depth(0.05..1), seed (toroidal impact craters & cast-iron pits)"),
         ("image_input", "generator", "path(\"file.png\"), mode(luma|rgb), colorspace(srgb|linear)"),
         ("dir_warp", "filter", "src, warp_map, intensity, angle"),
         ("multi_dir_warp", "filter", "src, warp_map, intensity, directions, angle, mode(avg|min|max|chain)"),
@@ -1976,7 +1980,9 @@ mod tests {
         assert!(is_known_op("dust_accumulate"));
         assert!(is_known_op("ripple"));
         assert!(is_known_op("channel_mix"));
-        assert!(all_op_specs().len() >= 74);
+        assert!(is_known_op("crater"));
+        assert!(is_known_op("hex_tile"));
+        assert!(all_op_specs().len() >= 76);
 
         let g1 = parse_rgm(MINIMAL_VALID).unwrap();
         let mut g2 = g1.clone();
@@ -2087,7 +2093,7 @@ mod tests {
     #[test]
     fn test_dsl_70_ops_milestone_registry() {
         let specs = all_op_specs();
-        assert_eq!(specs.len(), 74);
+        assert_eq!(specs.len(), 76);
         let mut names = std::collections::HashSet::new();
         for &(op, _, _) in specs {
             assert!(is_known_op(op), "op '{op}' missing from is_known_op");
