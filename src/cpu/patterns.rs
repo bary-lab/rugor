@@ -2174,6 +2174,64 @@ pub fn eval_hex_tile(
     (prof * rand_h).clamp(0.0, 1.0)
 }
 
+/// Seamless periodic equilateral triangular mosaic / geodesic armor (`tri_tile`):
+/// Uses an exact even-row staggered equilateral triangle partition on `[0, 1)^2` with analytical
+/// normalized incenter edge distance (`0.0` on all 3 edges, `1.0` at exact incenter), returning
+/// `out_mode = 0 (height)`, `1 (id)`, or `2 (dist)`.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_tri_tile(
+    u: f32,
+    v: f32,
+    scale: u32,
+    grout: f32,
+    bevel: f32,
+    out_mode: u32,
+    seed: u32,
+) -> f32 {
+    const TRI_Y: f32 = 0.866_025_4;
+    let uu = u.rem_euclid(1.0);
+    let vv = v.rem_euclid(1.0);
+    let cols = scale.clamp(2, 64) as i32;
+    let rows = ((((cols as f32 / TRI_Y).round() as i32).max(2) + 1) & !1).max(2);
+
+    let py = vv * rows as f32;
+    let ry = py.floor() as i32;
+    let wy = ry.rem_euclid(rows);
+    let fy = py - ry as f32;
+
+    let shift = if (wy & 1) == 1 { 0.5 } else { 0.0 };
+    let px = uu * cols as f32 + shift;
+    let rx = px.floor() as i32;
+    let fx = px - rx as f32;
+
+    let (wx, sub, lx, ly) = if fx < 0.5 * fy {
+        ((rx - 1).rem_euclid(cols), 1i32, fx + 0.5, 1.0 - fy)
+    } else if fx > 1.0 - 0.5 * fy {
+        (rx.rem_euclid(cols), 1i32, fx - 0.5, 1.0 - fy)
+    } else {
+        (rx.rem_euclid(cols), 0i32, fx, fy)
+    };
+
+    let h0 = hash2(wx * 2 + sub, wy, seed);
+    if out_mode == 1 {
+        return hash_f32(h0);
+    }
+
+    let e0 = ly;
+    let e1 = lx - 0.5 * ly;
+    let e2 = 1.0 - lx - 0.5 * ly;
+    let norm_dist = (3.0 * e0.min(e1).min(e2)).clamp(0.0, 1.0);
+    if out_mode == 2 {
+        return norm_dist;
+    }
+
+    let g = grout.clamp(0.0, 0.35);
+    let b = bevel.clamp(0.01, 0.5);
+    let prof = smoothstep(g, g + b, norm_dist);
+    let rand_h = 0.88 + 0.12 * hash_f32(hash_u32(h0.wrapping_add(0x9e37_79b9)));
+    (prof * rand_h).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2879,5 +2937,26 @@ mod tests {
         let edge_d = eval_hex_tile(1.0 / 4.0, 0.5 / 6.0, 4, 0.06, 0.14, 2, 42);
         assert!(center_d > 0.99, "hex_tile dist at exact center expected ~1.0, got {center_d}");
         assert!(edge_d < 0.02, "hex_tile dist on shared edge expected ~0.0, got {edge_d}");
+    }
+
+    #[test]
+    fn test_tri_tile_three_outputs_periodic_and_incenter_dist() {
+        for out_mode in 0..=2u32 {
+            for i in 0..32 {
+                let t = (i as f32 + 0.5) / 32.0;
+                let u0 = eval_tri_tile(0.0, t, 6, 0.06, 0.14, out_mode, 42);
+                let u1 = eval_tri_tile(1.0, t, 6, 0.06, 0.14, out_mode, 42);
+                let v0 = eval_tri_tile(t, 0.0, 6, 0.06, 0.14, out_mode, 42);
+                let v1 = eval_tri_tile(t, 1.0, 6, 0.06, 0.14, out_mode, 42);
+                assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+                assert!((u0 - u1).abs() < 1e-5, "tri_tile(out={out_mode}) u seam: {u0} vs {u1}");
+                assert!((v0 - v1).abs() < 1e-5, "tri_tile(out={out_mode}) v seam: {v0} vs {v1}");
+            }
+        }
+        // Upward triangle incenter at (fx=0.5, fy=1/3) in row 0 -> dist == 1.0; base edge fy=0 -> dist == 0.0
+        let incenter = eval_tri_tile(0.5 / 4.0, (1.0 / 3.0) / 6.0, 4, 0.06, 0.14, 2, 42);
+        let edge = eval_tri_tile(0.5 / 4.0, 0.0, 4, 0.06, 0.14, 2, 42);
+        assert!(incenter > 0.99, "tri_tile incenter dist expected ~1.0, got {incenter}");
+        assert!(edge < 0.01, "tri_tile edge dist expected ~0.0, got {edge}");
     }
 }

@@ -13,7 +13,7 @@ use crate::cpu::patterns::{
     eval_fabric_weave, eval_gabor_noise, eval_gradient, eval_herringbone_op, eval_hex_tile,
     eval_knurling, eval_marble_veins, eval_reaction_diffusion, eval_ripple, eval_scales_shingles,
     eval_scratches, eval_shape, eval_shape_splatter, eval_splatter, eval_spline_stroke,
-    eval_tile_gen, eval_weave, eval_wood_grain, ScratchMode, SplatterBlend,
+    eval_tile_gen, eval_tri_tile, eval_weave, eval_wood_grain, ScratchMode, SplatterBlend,
     SplatterParams, SplatterPattern, TileOutput, TileParams, TilePattern, WeavePattern,
 };
 use crate::dsl::{ArgVal, MaterialGraph, NodeDef};
@@ -561,6 +561,25 @@ fn eval_node(
             Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
                 eval_hex_tile(u, v, scale, grout, bevel, out_mode, seed)
             })))
+        }
+        "tri_tile" => {
+            let scale = node.get_u32("scale", 8);
+            let grout = node.get_f32("grout", 0.06);
+            let bevel = node.get_f32("bevel", 0.14);
+            let out_mode: u32 = match node.get_str("out", "height").to_ascii_lowercase().as_str() {
+                "id" => 1,
+                "dist" | "distance" => 2,
+                _ => 0,
+            };
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_tri_tile(u, v, scale, grout, bevel, out_mode, seed)
+            })))
+        }
+        "chromatic_shift" => {
+            let src = req_node(node, "src", bufs)?;
+            let offset = node.get_f32("offset", 0.008);
+            let angle = node.get_f32("angle", 0.0);
+            Ok(NodeBuf::Color(filters::chromatic_shift(src, offset, angle)))
         }
         "channel_mix" => {
             let src = req_node(node, "src", bufs)?;

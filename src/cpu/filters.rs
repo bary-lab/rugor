@@ -3314,6 +3314,45 @@ pub fn channel_mix(
     })
 }
 
+/// Periodic sub-pixel chromatic dispersion / print misregistration (`chromatic_shift`):
+/// Shifts R along `+(cos θ, sin θ) * offset`, B along `-(cos θ, sin θ) * offset`, and keeps G
+/// centered via exact periodic bilinear sampling.
+pub fn chromatic_shift(src: &NodeBuf, offset: f32, angle_deg: f32) -> ColorBuf {
+    let off = offset.clamp(-0.25, 0.25);
+    let rad = angle_deg.to_radians();
+    let du = rad.cos() * off;
+    let dv = rad.sin() * off;
+    let (w, h) = match src {
+        NodeBuf::Scalar(s) => (s.width, s.height),
+        NodeBuf::Color(c) => (c.width, c.height),
+    };
+    let inv_w = 1.0 / w.max(1) as f32;
+    let inv_h = 1.0 / h.max(1) as f32;
+    parallel_rows_color(w, h, |x, y| {
+        let u = x as f32 * inv_w;
+        let v = y as f32 * inv_h;
+        match src {
+            NodeBuf::Color(c) => {
+                let cr = c.sample_bilinear(u + du, v + dv);
+                let cg = c.sample_bilinear(u, v);
+                let cb = c.sample_bilinear(u - du, v - dv);
+                [
+                    cr[0].clamp(0.0, 1.0),
+                    cg[1].clamp(0.0, 1.0),
+                    cb[2].clamp(0.0, 1.0),
+                    1.0,
+                ]
+            }
+            NodeBuf::Scalar(s) => [
+                s.sample_bilinear(u + du, v + dv).clamp(0.0, 1.0),
+                s.sample_bilinear(u, v).clamp(0.0, 1.0),
+                s.sample_bilinear(u - du, v - dv).clamp(0.0, 1.0),
+                1.0,
+            ],
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4269,5 +4308,33 @@ mod tests {
         assert!((mix.data[0][0] - expected_luma).abs() < 1e-5);
         assert!((mix.data[0][1] - 0.4).abs() < 1e-5);
         assert!((mix.data[0][2] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_chromatic_shift_identity_and_symmetric_rb_split() {
+        let (w, h) = (32u32, 32u32);
+        let mut stripe = ColorBuf::new(w, h, [0.0, 0.0, 0.0, 1.0]);
+        for y in 0..h {
+            for x in 14..18 {
+                stripe.data[(y * w + x) as usize] = [1.0, 1.0, 1.0, 1.0];
+            }
+        }
+        let src = NodeBuf::Color(stripe.clone());
+        // Zero offset must preserve pixels identically
+        let id = chromatic_shift(&src, 0.0, 0.0);
+        for i in 0..stripe.data.len() {
+            assert!((id.data[i][0] - stripe.data[i][0]).abs() < 1e-5);
+            assert!((id.data[i][1] - stripe.data[i][1]).abs() < 1e-5);
+            assert!((id.data[i][2] - stripe.data[i][2]).abs() < 1e-5);
+        }
+        // Horizontal shift by 4/32 = 0.125: R samples u+0.125 (shifts stripe left to x=10..14),
+        // B samples u-0.125 (shifts stripe right to x=18..22), G stays at x=14..18!
+        let sh = chromatic_shift(&src, 0.125, 0.0);
+        let left_px = sh.data[(16 * w + 11) as usize];
+        let right_px = sh.data[(16 * w + 20) as usize];
+        let mid_px = sh.data[(16 * w + 15) as usize];
+        assert!(left_px[0] > 0.99 && left_px[1] < 0.01 && left_px[2] < 0.01, "expected pure R fringe: {left_px:?}");
+        assert!(mid_px[1] > 0.99 && mid_px[0] < 0.01 && mid_px[2] < 0.01, "expected pure G core: {mid_px:?}");
+        assert!(right_px[2] > 0.99 && right_px[0] < 0.01 && right_px[1] < 0.01, "expected pure B fringe: {right_px:?}");
     }
 }

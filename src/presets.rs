@@ -1116,6 +1116,89 @@ pub const PRESETS: &[PresetInfo] = &[
 }
 "#,
     },
+    PresetInfo {
+        id: "lunar_basalt_regolith",
+        category: "stone",
+        summary: "Airless lunar basalt regolith combining two-scale toroidal impact craters (macro basins + micro-meteorite pits with ejecta rims), fractured ridged basalt bedrock, and directional dust_accumulate regolith fines.",
+        dsl: r#"material "lunar_basalt_regolith" {
+  res: 1024
+  normal_format: opengl
+  seed: 2726
+
+  macro_c = crater(count=14, radius=0.12, scale_var=0.55, rim_height=0.42, depth=0.82, seed=27)
+  micro_c = crater(count=56, radius=0.036, scale_var=0.5, rim_height=0.28, depth=0.62, seed=79)
+  rock_n = fbm(mode=ridged, scale=10, octaves=5, gain=0.55, seed=103)
+  dust_n = fbm(mode=simplex, scale=24, octaves=4, gain=0.5, seed=149)
+
+  h_c = blend(a=macro_c, b=micro_c, mode=overlay, opacity=0.45)
+  h_r = blend(a=h_c, b=rock_n, mode=overlay, opacity=0.22)
+  height = blend(a=h_r, b=dust_n, mode=mix, opacity=0.14)
+
+  fines = dust_accumulate(src=height, azimuth=90, tilt=0.5, contrast=1.8, crevice_bias=0.65)
+  basalt = color_ramp(src=height, stops=[0.0:#3b3d42, 0.45:#5a5d64, 0.8:#7a7e86, 1.0:#979ca4])
+  regolith = color(#74777d)
+  albedo = blend(a=basalt, b=regolith, mask=fines, mode=mix, opacity=0.35)
+
+  normal = height_to_normal(src=height, strength=3.8, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.03, directions=10, steps=6, strength=1.18)
+  r_rock = levels(src=dust_n, in_low=0.0, in_high=1.0, out_low=0.72, out_high=0.88)
+  r_dust = constant(0.94)
+  roughness = blend(a=r_rock, b=r_dust, mask=fines, mode=mix, opacity=0.55)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#,
+    },
+    PresetInfo {
+        id: "hex_ceramic_mosaic",
+        category: "ceramic",
+        summary: "Kiln-fired glazed hexagonal ceramic wall mosaic uniting exact periodic hex_tile(height|id|dist), subtle kiln tonal glaze variation, matte sanded cement grout, and glossy vitreous clearcoat.",
+        dsl: r#"material "hex_ceramic_mosaic" {
+  res: 1024
+  normal_format: opengl
+  seed: 2826
+
+  hex_h = hex_tile(scale=8, grout=0.065, bevel=0.14, out=height, seed=28)
+  hex_id = hex_tile(scale=8, grout=0.065, bevel=0.14, out=id, seed=28)
+  hex_d = hex_tile(scale=8, grout=0.065, bevel=0.14, out=dist, seed=28)
+  kiln_n = fbm(mode=simplex, scale=14, octaves=4, gain=0.5, seed=64)
+  grout_m = histogram_scan(src=hex_d, position=0.09, contrast=0.82, invert=1)
+
+  height = blend(a=hex_h, b=kiln_n, mode=overlay, opacity=0.07)
+  tile_base = color_ramp(src=hex_id, stops=[0.0:#4a7c78, 0.45:#649894, 0.8:#88b5b0, 1.0:#b2cfc9])
+  kiln_tint = color_ramp(src=kiln_n, stops=[0.0:#d8e4e2, 1.0:#ffffff])
+  tile_col = blend(a=tile_base, b=kiln_tint, mode=mul, opacity=0.22)
+  grout_col = color(#c6c3ba)
+  albedo = blend(a=tile_col, b=grout_col, mask=grout_m, mode=mix, opacity=0.92)
+
+  normal = height_to_normal(src=height, strength=3.1, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.024, directions=10, steps=6, strength=1.1)
+  r_glaze = levels(src=kiln_n, in_low=0.0, in_high=1.0, out_low=0.15, out_high=0.26)
+  r_grout = constant(0.84)
+  roughness = blend(a=r_glaze, b=r_grout, mask=grout_m, mode=mix, opacity=0.95)
+  metallic = constant(0.0)
+  clearcoat = levels(src=grout_m, in_low=0.0, in_high=1.0, out_low=0.9, out_high=0.05)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+    clearcoat: clearcoat
+  }
+}
+"#,
+    },
 ];
 
 pub fn find_preset(name: &str) -> Option<&'static PresetInfo> {

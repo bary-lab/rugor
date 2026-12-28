@@ -3189,6 +3189,34 @@ mod inner {
                 params.p0[1] = node.get_f32("bevel", 0.14);
                 Ok(push_s("op_hex_tile", params, None, None, None, None, pool, dispatches))
             }
+            "tri_tile" => {
+                params.u_extra[0] = node.get_u32("scale", 8);
+                params.u_extra[1] =
+                    match node.get_str("out", "height").to_ascii_lowercase().as_str() {
+                        "id" => 1,
+                        "dist" | "distance" => 2,
+                        _ => 0,
+                    };
+                params.p0[0] = node.get_f32("grout", 0.06);
+                params.p0[1] = node.get_f32("bevel", 0.14);
+                Ok(push_s("op_tri_tile", params, None, None, None, None, pool, dispatches))
+            }
+            "chromatic_shift" => {
+                let src_id = node.get_ref("src").ok_or("chromatic_shift requires src")?;
+                let src = *slots.get(src_id).ok_or("chromatic_shift missing src")?;
+                params.p0[0] = node.get_f32("offset", 0.008);
+                params.p0[1] = node.get_f32("angle", 0.0);
+                match src.kind {
+                    SlotKind::Color => {
+                        params.dims[3] = 1;
+                        Ok(push_c("op_chromatic_shift", params, None, None, None, Some(src.pool_idx), None, pool, dispatches))
+                    }
+                    SlotKind::Scalar => {
+                        params.dims[3] = 0;
+                        Ok(push_c("op_chromatic_shift", params, Some(src.pool_idx), None, None, None, None, pool, dispatches))
+                    }
+                }
+            }
             "channel_mix" => {
                 let src_id = node.get_ref("src").ok_or("channel_mix requires src")?;
                 let src = *slots.get(src_id).ok_or("channel_mix missing src")?;

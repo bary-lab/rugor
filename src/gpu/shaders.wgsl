@@ -3424,3 +3424,90 @@ fn op_hex_tile(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rand_h = 0.90 + 0.10 * hash_f32(hash_u32(h0 + 0x9e3779b9u));
     out_s[idx] = clamp(prof * rand_h, 0.0, 1.0);
 }
+
+// ---------- Exact Periodic Equilateral Triangular Mosaic (tri_tile) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_tri_tile(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let tri_y = 0.8660254;
+    let uu = fract1((f32(gid.x) + 0.5) / f32(P.dims.x));
+    let vv = fract1((f32(gid.y) + 0.5) / f32(P.dims.y));
+    let cols = i32(clamp(P.u_extra.x, 2u, 64u));
+    let raw_r = max(i32(round(f32(cols) / tri_y)), 2);
+    let rows = max((raw_r + 1) & (~1), 2);
+    let out_mode = P.u_extra.y;
+
+    let py = vv * f32(rows);
+    let ry = i32(floor(py));
+    let wy = rem_i32(ry, rows);
+    let fy = py - f32(ry);
+
+    let shift = select(0.0, 0.5, (wy & 1) == 1);
+    let px = uu * f32(cols) + shift;
+    let rx = i32(floor(px));
+    let fx = px - f32(rx);
+
+    var wx = rem_i32(rx, cols);
+    var sub = 0;
+    var lx = fx;
+    var ly = fy;
+    if (fx < 0.5 * fy) {
+        wx = rem_i32(rx - 1, cols);
+        sub = 1;
+        lx = fx + 0.5;
+        ly = 1.0 - fy;
+    } else if (fx > 1.0 - 0.5 * fy) {
+        wx = rem_i32(rx, cols);
+        sub = 1;
+        lx = fx - 0.5;
+        ly = 1.0 - fy;
+    }
+
+    let idx = gid.y * P.dims.x + gid.x;
+    let h0 = hash2(wx * 2 + sub, wy, P.dims.z);
+    if (out_mode == 1u) {
+        out_s[idx] = hash_f32(h0);
+        return;
+    }
+
+    let e0 = ly;
+    let e1 = lx - 0.5 * ly;
+    let e2 = 1.0 - lx - 0.5 * ly;
+    let norm_dist = clamp(3.0 * min(e0, min(e1, e2)), 0.0, 1.0);
+    if (out_mode == 2u) {
+        out_s[idx] = norm_dist;
+        return;
+    }
+
+    let g = clamp(P.p0.x, 0.0, 0.35);
+    let b = clamp(P.p0.y, 0.01, 0.5);
+    let prof = smoothstep(g, g + b, norm_dist);
+    let rand_h = 0.88 + 0.12 * hash_f32(hash_u32(h0 + 0x9e3779b9u));
+    out_s[idx] = clamp(prof * rand_h, 0.0, 1.0);
+}
+
+// ---------- Periodic Sub-Pixel Chromatic Dispersion Shift (chromatic_shift) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_chromatic_shift(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let u = f32(gid.x) / f32(P.dims.x);
+    let v = f32(gid.y) / f32(P.dims.y);
+    let off = clamp(P.p0.x, -0.25, 0.25);
+    let rad = P.p0.y * (PI / 180.0);
+    let du = cos(rad) * off;
+    let dv = sin(rad) * off;
+    let idx = gid.y * P.dims.x + gid.x;
+    if (P.dims.w == 1u) {
+        let cr = c0_bilerp(u + du, v + dv).x;
+        let cg = c0_bilerp(u, v).y;
+        let cb = c0_bilerp(u - du, v - dv).z;
+        out_c[idx] = pack_rgba(vec4<f32>(clamp(cr, 0.0, 1.0), clamp(cg, 0.0, 1.0), clamp(cb, 0.0, 1.0), 1.0));
+    } else {
+        let cr = s0_bilerp(u + du, v + dv);
+        let cg = s0_bilerp(u, v);
+        let cb = s0_bilerp(u - du, v - dv);
+        out_c[idx] = pack_rgba(vec4<f32>(clamp(cr, 0.0, 1.0), clamp(cg, 0.0, 1.0), clamp(cb, 0.0, 1.0), 1.0));
+    }
+}

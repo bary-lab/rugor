@@ -610,6 +610,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "ripple"
             | "crater"
             | "hex_tile"
+            | "tri_tile"
             | "image_input"
             | "dir_warp"
             | "multi_dir_warp"
@@ -651,6 +652,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "hsl_adjust"
             | "color_balance"
             | "channel_mix"
+            | "chromatic_shift"
             | "transform"
             | "invert"
             | "math"
@@ -673,6 +675,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("scales", "generator", "cols(2..64), rows(2..64), overlap(0..0.8), bevel(0.02..0.8), jitter(0..0.45), out(height|id), seed (overlapping periodic shingles/scales)"),
         ("herringbone", "generator", "scale(1..16), ratio(2..6), grout(0..0.35), bevel(0.01..0.45), out(height|id|orient), seed (periodic herringbone planks/bricks)"),
         ("hex_tile", "generator", "scale(2..64), grout(0..0.35), bevel(0.01..0.5), out(height|id|dist), seed (exact periodic hexagonal honeycomb tiles)"),
+        ("tri_tile", "generator", "scale(2..64), grout(0..0.35), bevel(0.01..0.5), out(height|id|dist), seed (exact periodic equilateral triangular mosaic)"),
         ("knurling", "generator", "cells_x(2..128), cells_y(2..128), mode(diamond|straight), flat_top(0..0.85), bevel(0.02..0.95) (CNC machined knurling)"),
         ("caustics", "generator", "scale(2..32), sharpness(0.8..16), distortion(0..1), octaves(1..4), seed (periodic refractive caustics network)"),
         ("crystal_facets", "generator", "scale(2..64), jitter(0..1), tilt(0..1.5), seed (Voronoi planar facets for hammered metal & crystals)"),
@@ -732,6 +735,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("hsl_adjust", "color", "src, hue(-360..360), sat(0..3), light(-1..1), contrast(0..4), exposure(-4..4)"),
         ("color_balance", "color", "src, shadow_r/g/b, mid_r/g/b, high_r/g/b (-1..1), preserve_luma(0|1) (3-way shadows/midtones/highlights color grading)"),
         ("channel_mix", "color", "src, r/g/b(r|g|b|luma|inv_r|inv_g|inv_b|inv_luma|zero|one), gain_r/g/b(0..4) (color channel swizzle & gain)"),
+        ("chromatic_shift", "color", "src, offset(-0.25..0.25), angle(deg) (periodic sub-pixel R/B chromatic dispersion shift)"),
         ("transform", "filter", "src, offset_x, offset_y, tile_x, tile_y, rot_90"),
         ("invert", "math", "src"),
         ("math", "math", "a, b, op(add|sub|mul|div|pow|min|max|abs|clamp|smoothstep), value, min, max"),
@@ -1982,7 +1986,9 @@ mod tests {
         assert!(is_known_op("channel_mix"));
         assert!(is_known_op("crater"));
         assert!(is_known_op("hex_tile"));
-        assert!(all_op_specs().len() >= 76);
+        assert!(is_known_op("tri_tile"));
+        assert!(is_known_op("chromatic_shift"));
+        assert!(all_op_specs().len() >= 78);
 
         let g1 = parse_rgm(MINIMAL_VALID).unwrap();
         let mut g2 = g1.clone();
@@ -2093,7 +2099,7 @@ mod tests {
     #[test]
     fn test_dsl_70_ops_milestone_registry() {
         let specs = all_op_specs();
-        assert_eq!(specs.len(), 76);
+        assert_eq!(specs.len(), 78);
         let mut names = std::collections::HashSet::new();
         for &(op, _, _) in specs {
             assert!(is_known_op(op), "op '{op}' missing from is_known_op");
