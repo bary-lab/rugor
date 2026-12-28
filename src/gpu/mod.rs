@@ -1508,6 +1508,17 @@ mod inner {
                 params.p1[0] = node.get_f32("depth", 0.45);
                 Ok(push_s("op_aniso_scratch", params, None, None, None, None, pool, dispatches))
             }
+            "scratches" => {
+                params.u_extra[0] = node.get_u32("count", 24).clamp(4, 256);
+                params.p0 = [
+                    node.get_f32("length", 0.22),
+                    node.get_f32("width", 0.004),
+                    node.get_f32("angle", 35.0),
+                    node.get_f32("jitter", 0.35),
+                ];
+                params.p1[0] = node.get_f32("curvature", 0.18);
+                Ok(push_s("op_scratches", params, None, None, None, None, pool, dispatches))
+            }
             "gradient" => {
                 params.dims[3] = match node.get_str("mode", "linear").to_ascii_lowercase().as_str() {
                     "radial" => 1,
@@ -2207,6 +2218,52 @@ mod inner {
                     push_s("op_blend", params, in_s0, in_s1, mask_idx, None, pool, dispatches)
                 };
                 if let Some(t) = tm { pool.free_s(t); }
+                Ok(out)
+            }
+            "height_blend" => {
+                let a_id = node.get_ref("a").ok_or("height_blend requires a")?;
+                let b_id = node.get_ref("b").ok_or("height_blend requires b")?;
+                let sa = *slots.get(a_id).ok_or("height_blend missing a")?;
+                let sb = *slots.get(b_id).ok_or("height_blend missing b")?;
+                let (ha_s, tha) = get_scalar_input(node, "ha", slots, pool, dispatches, w, h)?;
+                let (hb_s, thb) = get_scalar_input(node, "hb", slots, pool, dispatches, w, h)?;
+                let (mask_idx, tm) = if node.get_ref("mask").is_some() {
+                    let (mi, t) = get_scalar_input(node, "mask", slots, pool, dispatches, w, h)?;
+                    (Some(mi), t)
+                } else {
+                    (None, None)
+                };
+
+                // Pass 1: compute physical height-competition blend mask `t_w`
+                let mut mp = params;
+                mp.u_extra[0] = u32::from(mask_idx.is_some());
+                mp.p0[0] = node.get_f32("contrast", 0.15);
+                let t_slot = push_s("op_height_blend_mask", mp, Some(ha_s), Some(hb_s), mask_idx, None, pool, dispatches);
+                if let Some(t) = tha { pool.free_s(t); }
+                if let Some(t) = thb { pool.free_s(t); }
+                if let Some(t) = tm { pool.free_s(t); }
+
+                // Pass 2: mix layer A and B (Scalar or Color) using `t_slot`
+                let mut bp = params;
+                bp.dims[3] = 0; // mix
+                let is_col = matches!(sa.kind, SlotKind::Color) || matches!(sb.kind, SlotKind::Color);
+                bp.u_extra[0] = u32::from(is_col);
+                bp.u_extra[1] = 1; // has mask
+                bp.u_extra[2] = u32::from(matches!(sa.kind, SlotKind::Color))
+                    | (u32::from(matches!(sb.kind, SlotKind::Color)) << 1);
+                bp.p0[0] = 1.0; // opacity = 1.0
+
+                let in_s0 = matches!(sa.kind, SlotKind::Scalar).then_some(sa.pool_idx);
+                let in_s1 = matches!(sb.kind, SlotKind::Scalar).then_some(sb.pool_idx);
+                let in_c0 = matches!(sa.kind, SlotKind::Color).then_some(sa.pool_idx);
+                let in_c1 = matches!(sb.kind, SlotKind::Color).then_some(sb.pool_idx);
+
+                let out = if is_col {
+                    push_c("op_blend", bp, in_s0, in_s1, Some(t_slot.pool_idx), in_c0, in_c1, pool, dispatches)
+                } else {
+                    push_s("op_blend", bp, in_s0, in_s1, Some(t_slot.pool_idx), None, pool, dispatches)
+                };
+                pool.free_s(t_slot.pool_idx);
                 Ok(out)
             }
             "color_ramp" => {

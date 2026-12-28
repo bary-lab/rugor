@@ -161,6 +161,8 @@ impl NodeDef {
                     | "base"
                     | "detail"
                     | "gradient"
+                    | "ha"
+                    | "hb"
             ) && let ArgVal::Ident(id) = v
             {
                 refs.push(id.as_str());
@@ -604,6 +606,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "fabric_weave"
             | "wood_grain"
             | "aniso_scratch"
+            | "scratches"
             | "gradient"
             | "shape"
             | "splatter"
@@ -639,6 +642,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "curvature_ms"
             | "weathering"
             | "blend"
+            | "height_blend"
             | "color_ramp"
             | "gradient_dynamic"
             | "hsl_adjust"
@@ -664,6 +668,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("fabric_weave", "generator", "pattern(plain|twill|twill_3_1|satin|basket), warp_count, weft_count, thread_width, crimp, twist, gap, out(height|warp_mask|weft_mask|crevice)"),
         ("wood_grain", "generator", "rings(2..64), distortion(0..1), knots(0..8), fiber_scale(4..96), seed (periodic annual-ring wood grain)"),
         ("aniso_scratch", "generator", "mode(linear|concentric|crosshatch), scale, angle, density, length, depth, roughness_var, seed"),
+        ("scratches", "generator", "count(4..256), length(0.02..0.6), width(0.0005..0.04), angle(deg), jitter(0..1), curvature(0..1), seed (periodic micro-scratches)"),
         ("gradient", "generator", "mode(linear|radial|axial|saw|checker), scale, angle"),
         ("shape", "generator", "kind(circle|square|polygon|star|capsule|paraboloid|thorn), sides, repeat_x, repeat_y, radius, roundness, falloff, rotation"),
         ("splatter", "generator", "pattern(splat|chip|flake|circle|square|diamond), count, layers, scale, scale_var, rot_var, lum_var, jitter, density, softness, blend_mode(max|add|height), seed"),
@@ -699,6 +704,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("curvature_ms", "pbr", "src, radius(0.002..0.08), strength(0.1..10), mode(both|convex|concave) (4-scale curvature baker)"),
         ("weathering", "pbr", "kind(moss|rust|water|dust), height, ao, curv, amount, seed"),
         ("blend", "composite", "a, b, mask, opacity, mode(mix|add|sub|mul|screen|overlay|min|max|height_blend|soft_light), contrast"),
+        ("height_blend", "composite", "a, b, ha, hb, mask, contrast(0..1) (Substance/Quixel height-priority material blend)"),
         ("color_ramp", "color", "src, stops([pos:#RRGGBB,...]), hue_shift, sat, val"),
         ("gradient_dynamic", "color", "src, gradient(Color), axis(u|v), v_pos(0..1) (2D palette lookup)"),
         ("hsl_adjust", "color", "src, hue(-360..360), sat(0..3), light(-1..1), contrast(0..4), exposure(-4..4)"),
@@ -1556,7 +1562,9 @@ mod tests {
         assert!(is_known_op("kuwahara"));
         assert!(is_known_op("wood_grain"));
         assert!(is_known_op("fabric_weave"));
-        assert_eq!(all_op_specs().len(), 55);
+        assert!(is_known_op("height_blend"));
+        assert!(is_known_op("scratches"));
+        assert_eq!(all_op_specs().len(), 57);
 
         let g1 = parse_rgm(MINIMAL_VALID).unwrap();
         let mut g2 = g1.clone();
@@ -1588,6 +1596,6 @@ mod tests {
         let g = parse_rgm(dsl).unwrap();
         let g2 = parse_rgm(&g.to_dsl()).unwrap();
         assert_eq!(g2.nodes.len(), g.nodes.len());
-        assert_eq!(all_op_specs().len(), 55);
+        assert_eq!(all_op_specs().len(), 57);
     }
 }

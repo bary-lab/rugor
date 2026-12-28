@@ -225,6 +225,7 @@ fn tool_schemas() -> JsonValue {
                 ("mtlx", "boolean", "Also export ASWF MaterialX v1.38 .mtlx XML (OpenPBR + Standard Surface)"),
                 ("usd", "boolean", "Also export OpenUSD #usda 1.0 UsdPreviewSurface material + ShaderBall (.usda)"),
                 ("normal_16bit", "boolean", "Export 16-bit RGB PNG tangent-space normals to eliminate specular banding"),
+                ("normal_format", "string", "Optional normal map green-channel convention: gl (+Y OpenGL/glTF) or dx (-Y DirectX/Unreal)"),
             ], vec![])),
         ]),
         JsonValue::obj(vec![
@@ -395,6 +396,14 @@ fn dispatch_tool(name: &str, args: &JsonValue) -> Result<JsonValue, String> {
                     .map(PackTarget::from_str_name)
                     .transpose()?
                     .unwrap_or(PackTarget::Unreal);
+                let normal_format = args
+                    .get("normal_format")
+                    .and_then(|v| v.as_str())
+                    .map(|s| {
+                        crate::image::NormalFormat::from_str_name(s)
+                            .ok_or_else(|| format!("unknown normal_format '{s}' (expected gl|dx)"))
+                    })
+                    .transpose()?;
                 let opts = ExportOptions {
                     png: true,
                     exr: args.get("exr").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -406,6 +415,7 @@ fn dispatch_tool(name: &str, args: &JsonValue) -> Result<JsonValue, String> {
                     mtlx: args.get("mtlx").and_then(|v| v.as_bool()).unwrap_or(false),
                     usd: args.get("usd").and_then(|v| v.as_bool()).unwrap_or(false),
                     normal_16bit: args.get("normal_16bit").and_then(|v| v.as_bool()).unwrap_or(false),
+                    normal_format,
                 };
                 let summary = export_pbr_maps(&maps, &PathBuf::from(dir), &opts)?;
                 export_ms = summary.export_ms;

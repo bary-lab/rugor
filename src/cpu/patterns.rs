@@ -1346,6 +1346,98 @@ pub fn eval_wood_grain(
     val.clamp(0.0, 1.0)
 }
 
+/// Seamless Periodic Micro-Scratches / Brushed Wear Generator (`scratches`).
+/// Scatters tapered linear or gently curved micro-scratches across a 2-layer periodic torus grid
+/// with controlled density (`count`), length, line width, primary angle, directional jitter,
+/// parabolic arc curvature, and deterministic seed.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_scratches(
+    u: f32,
+    v: f32,
+    count: u32,
+    length: f32,
+    width: f32,
+    angle_deg: f32,
+    jitter: f32,
+    curvature: f32,
+    seed: u32,
+) -> f32 {
+    let uu = u.rem_euclid(1.0);
+    let vv = v.rem_euclid(1.0);
+    let cnt = count.clamp(4, 256);
+    let grid = ((cnt as f32 * 0.5).sqrt().round() as i32).clamp(2, 16);
+    let gf = grid as f32;
+    let half_len = (length.clamp(0.02, 0.6) * 0.5 * gf).clamp(0.08, 1.10);
+    let w_base = (width.clamp(0.0005, 0.04) * gf).max(0.004);
+    let base_rad = angle_deg.to_radians();
+    let jit = jitter.clamp(0.0, 1.0);
+    let curv = curvature.clamp(0.0, 1.0);
+    let dens = (cnt as f32 / (2.0 * gf * gf)).clamp(0.15, 1.0);
+
+    let mut acc = 0.0f32;
+    for lay in 0..2i32 {
+        let lay_seed = seed.wrapping_add((lay as u32).wrapping_mul(2654_4357));
+        let gx = (uu + lay as f32 * 0.371).rem_euclid(1.0) * gf;
+        let gy = (vv + lay as f32 * 0.619).rem_euclid(1.0) * gf;
+        let cx = gx.floor() as i32;
+        let cy = gy.floor() as i32;
+        let fx = gx - cx as f32;
+        let fy = gy - cy as f32;
+
+        for oy in -1..=1 {
+            for ox in -1..=1 {
+                let nx = (cx + ox).rem_euclid(grid);
+                let ny = (cy + oy).rem_euclid(grid);
+                let h0 = hash2(nx, ny, lay_seed);
+                if hash_f32(h0) > dens {
+                    continue;
+                }
+                let h1 = hash_u32(h0.wrapping_add(0x9e37_79b9));
+                let h2 = hash_u32(h1.wrapping_add(0x85eb_ca6b));
+                let h3 = hash_u32(h2.wrapping_add(0xc2b2_ae35));
+                let h4 = hash_u32(h3.wrapping_add(0x27d4_eb2f));
+                let h5 = hash_u32(h4.wrapping_add(0x1656_67b1));
+
+                let jx = 0.15 + hash_f32(h1) * 0.70;
+                let jy = 0.15 + hash_f32(h2) * 0.70;
+                let dx = fx - (ox as f32 + jx);
+                let dy = fy - (oy as f32 + jy);
+                let l_i = half_len * (0.60 + 0.40 * hash_f32(h5));
+                let bound = l_i + w_base + 0.15;
+                if dx * dx + dy * dy > bound * bound {
+                    continue;
+                }
+
+                let ang = base_rad + (hash_f32(h3) - 0.5) * PI * jit;
+                let (sa, ca) = ang.sin_cos();
+                let lx = dx * ca + dy * sa;
+                let ly = -dx * sa + dy * ca;
+
+                let bend = (hash_f32(h4) - 0.5) * 2.0 * curv * 0.55;
+                let s = (lx / l_i).clamp(-1.0, 1.0);
+                let d_seg = if lx.abs() <= l_i {
+                    (ly - bend * l_i * (s * s - 0.333_333_34)).abs()
+                } else {
+                    let ex = lx.abs() - l_i;
+                    let ey = ly - bend * l_i * 0.666_666_7;
+                    (ex * ex + ey * ey).sqrt()
+                };
+
+                let tip = (1.0 - s * s).max(0.0).sqrt();
+                let w_eff = (w_base * (0.35 + 0.65 * tip)).max(0.002);
+                let mask = 1.0 - smoothstep(0.0, w_eff, d_seg);
+                let val = mask * (0.55 + 0.45 * hash_f32(h0 ^ 0x517c_c1b7)) * (0.25 + 0.75 * tip);
+                if val > acc {
+                    acc = val;
+                }
+            }
+        }
+    }
+
+    acc.clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1668,5 +1760,37 @@ mod tests {
                 assert!(diff > 15.0, "weave patterns {i} and {j} not distinct: diff={diff}");
             }
         }
+    }
+
+    #[test]
+    fn test_scratches_periodic_density_angle_and_curvature() {
+        for i in 0..32 {
+            let t = (i as f32 + 0.5) / 32.0;
+            let u0 = eval_scratches(0.0, t, 32, 0.25, 0.006, 30.0, 0.4, 0.25, 42);
+            let u1 = eval_scratches(1.0, t, 32, 0.25, 0.006, 30.0, 0.4, 0.25, 42);
+            let v0 = eval_scratches(t, 0.0, 32, 0.25, 0.006, 30.0, 0.4, 0.25, 42);
+            let v1 = eval_scratches(t, 1.0, 32, 0.25, 0.006, 30.0, 0.4, 0.25, 42);
+            assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+            assert!((u0 - u1).abs() < 1e-5, "scratches u seam mismatch: {u0} vs {u1}");
+            assert!((v0 - v1).abs() < 1e-5, "scratches v seam mismatch: {v0} vs {v1}");
+        }
+        let mut hits_lo = 0usize;
+        let mut hits_hi = 0usize;
+        let mut diff_curv = 0.0f32;
+        for y in 0..64 {
+            for x in 0..64 {
+                let u = (x as f32 + 0.5) / 64.0;
+                let v = (y as f32 + 0.5) / 64.0;
+                let a = eval_scratches(u, v, 10, 0.22, 0.008, 0.0, 0.1, 0.0, 99);
+                let b = eval_scratches(u, v, 64, 0.22, 0.008, 0.0, 0.1, 0.0, 99);
+                let c = eval_scratches(u, v, 64, 0.22, 0.008, 0.0, 0.1, 0.7, 99);
+                if a > 0.15 { hits_lo += 1; }
+                if b > 0.15 { hits_hi += 1; }
+                diff_curv += (b - c).abs();
+            }
+        }
+        assert!(hits_lo > 20, "scratches must generate visible streaks: hits_lo={hits_lo}");
+        assert!(hits_hi > hits_lo, "higher count should raise coverage: hi={hits_hi} vs lo={hits_lo}");
+        assert!(diff_curv > 10.0, "curvature must visibly bend scratches: diff_curv={diff_curv}");
     }
 }

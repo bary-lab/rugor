@@ -9,9 +9,9 @@ pub mod mtlx;
 pub mod png;
 pub mod usd;
 
-use crate::image::{f32_to_u8, PbrMaps};
+use crate::image::{f32_to_u16, f32_to_u8, ColorBuf, NormalFormat, PbrMaps};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::image::{f32_to_u16, linear_to_srgb, NormalFormat};
+use crate::image::linear_to_srgb;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::json::JsonValue;
 #[cfg(not(target_arch = "wasm32"))]
@@ -88,6 +88,43 @@ pub fn encode_packed_unity_maskmap_png(maps: &PbrMaps) -> Vec<u8> {
         rgba.push(f32_to_u8(1.0 - maps.roughness.data[i]));
     }
     png::encode_rgba8(maps.width, maps.height_px, &rgba)
+}
+
+/// Encode a tangent-space normal buffer as 8-bit or 16-bit RGB PNG with exact discrete Green-channel
+/// inversion (`255 - g` / `65535 - g`) when `flip_green` is true (OpenGL `+Y` <-> DirectX `-Y`).
+pub fn encode_normal_buf_png(buf: &ColorBuf, flip_green: bool, normal_16bit: bool) -> Vec<u8> {
+    let n = (buf.width as usize) * (buf.height as usize);
+    if normal_16bit {
+        let mut rgb16 = Vec::with_capacity(n * 3);
+        for p in &buf.data {
+            let g_raw = f32_to_u16(p[1]);
+            let g = if flip_green { 65535u16 - g_raw } else { g_raw };
+            rgb16.push(f32_to_u16(p[0]));
+            rgb16.push(g);
+            rgb16.push(f32_to_u16(p[2]));
+        }
+        png::encode_rgb16(buf.width, buf.height, &rgb16)
+    } else {
+        let mut rgb = Vec::with_capacity(n * 3);
+        for p in &buf.data {
+            let g_raw = f32_to_u8(p[1]);
+            let g = if flip_green { 255u8 - g_raw } else { g_raw };
+            rgb.push(f32_to_u8(p[0]));
+            rgb.push(g);
+            rgb.push(f32_to_u8(p[2]));
+        }
+        png::encode_rgb8(buf.width, buf.height, &rgb)
+    }
+}
+
+/// Encode `maps.normal` as 8-bit or 16-bit RGB PNG converted to `target_format` (`OpenGl` `+Y` or `DirectX` `-Y`).
+pub fn encode_normal_png(
+    maps: &PbrMaps,
+    target_format: NormalFormat,
+    normal_16bit: bool,
+) -> Vec<u8> {
+    let flip = target_format != maps.normal_format;
+    encode_normal_buf_png(&maps.normal, flip, normal_16bit)
 }
 
 /// Encode any real-time engine channel-packed PNG in memory.
@@ -216,6 +253,7 @@ pub struct ExportOptions {
     pub mtlx: bool,
     pub usd: bool,
     pub normal_16bit: bool,
+    pub normal_format: Option<NormalFormat>,
 }
 
 impl Default for ExportOptions {
@@ -231,6 +269,7 @@ impl Default for ExportOptions {
             mtlx: false,
             usd: false,
             normal_16bit: false,
+            normal_format: None,
         }
     }
 }
@@ -268,6 +307,9 @@ pub fn export_pbr_maps(
 
     let mut files: Vec<PathBuf> = Vec::new();
 
+    let out_normal_fmt = opts.normal_format.unwrap_or(maps.normal_format);
+    let flip_normal_y = out_normal_fmt != maps.normal_format;
+
     if opts.png {
         let want_orm = opts.orm && opts.pack.want_orm();
         let want_rma = opts.orm && opts.pack.want_rma();
@@ -286,25 +328,7 @@ pub fn export_pbr_maps(
                     }
                     png::encode_rgb8(w, h, &rgb)
                 });
-                let t_nrm = s.spawn(|| {
-                    if opts.normal_16bit {
-                        let mut rgb16 = Vec::with_capacity(n * 3);
-                        for p in &maps.normal.data {
-                            rgb16.push(f32_to_u16(p[0]));
-                            rgb16.push(f32_to_u16(p[1]));
-                            rgb16.push(f32_to_u16(p[2]));
-                        }
-                        png::encode_rgb16(w, h, &rgb16)
-                    } else {
-                        let mut rgb = Vec::with_capacity(n * 3);
-                        for p in &maps.normal.data {
-                            rgb.push(f32_to_u8(p[0]));
-                            rgb.push(f32_to_u8(p[1]));
-                            rgb.push(f32_to_u8(p[2]));
-                        }
-                        png::encode_rgb8(w, h, &rgb)
-                    }
-                });
+                let t_nrm = s.spawn(|| encode_normal_png(maps, out_normal_fmt, opts.normal_16bit));
                 let t_rgh = s.spawn(|| {
                     let gray: Vec<u8> = maps.roughness.data.iter().map(|&v| f32_to_u8(v)).collect();
                     png::encode_gray8(w, h, &gray)
@@ -344,26 +368,7 @@ pub fn export_pbr_maps(
                     if !want_godot_gl_nrm {
                         return Vec::new();
                     }
-                    let flip = maps.normal_format == NormalFormat::DirectX;
-                    if opts.normal_16bit {
-                        let mut rgb16 = Vec::with_capacity(n * 3);
-                        for p in &maps.normal.data {
-                            let g = if flip { 1.0 - p[1] } else { p[1] };
-                            rgb16.push(f32_to_u16(p[0]));
-                            rgb16.push(f32_to_u16(g));
-                            rgb16.push(f32_to_u16(p[2]));
-                        }
-                        png::encode_rgb16(w, h, &rgb16)
-                    } else {
-                        let mut rgb = Vec::with_capacity(n * 3);
-                        for p in &maps.normal.data {
-                            let g = if flip { 1.0 - p[1] } else { p[1] };
-                            rgb.push(f32_to_u8(p[0]));
-                            rgb.push(f32_to_u8(g));
-                            rgb.push(f32_to_u8(p[2]));
-                        }
-                        png::encode_rgb8(w, h, &rgb)
-                    }
+                    encode_normal_png(maps, NormalFormat::OpenGl, opts.normal_16bit)
                 });
                 let t_emi = s.spawn(|| {
                     maps.emissive.as_ref().map(|em| {
@@ -383,25 +388,9 @@ pub fn export_pbr_maps(
                     })
                 });
                 let t_bn = s.spawn(|| {
-                    maps.bent_normal.as_ref().map(|bn| {
-                        if opts.normal_16bit {
-                            let mut rgb16 = Vec::with_capacity(n * 3);
-                            for p in &bn.data {
-                                rgb16.push(f32_to_u16(p[0]));
-                                rgb16.push(f32_to_u16(p[1]));
-                                rgb16.push(f32_to_u16(p[2]));
-                            }
-                            png::encode_rgb16(w, h, &rgb16)
-                        } else {
-                            let mut rgb = Vec::with_capacity(n * 3);
-                            for p in &bn.data {
-                                rgb.push(f32_to_u8(p[0]));
-                                rgb.push(f32_to_u8(p[1]));
-                                rgb.push(f32_to_u8(p[2]));
-                            }
-                            png::encode_rgb8(w, h, &rgb)
-                        }
-                    })
+                    maps.bent_normal
+                        .as_ref()
+                        .map(|bn| encode_normal_buf_png(bn, flip_normal_y, opts.normal_16bit))
                 });
                 let t_an = s.spawn(|| {
                     maps.anisotropy.as_ref().map(|an| {
@@ -485,7 +474,19 @@ pub fn export_pbr_maps(
         let (alb_e, nrm_e, hgt_e, rgh_e, met_e, ao_e, emi_e, cc_e, bn_e, an_e, sss_e) =
             std::thread::scope(|s| -> Result<_, String> {
                 let t1 = s.spawn(|| exr::encode_exr_rgb_f32(w, h, &maps.albedo.data));
-                let t2 = s.spawn(|| exr::encode_exr_rgb_f32(w, h, &maps.normal.data));
+                let t2 = s.spawn(|| {
+                    if flip_normal_y {
+                        let flipped: Vec<[f32; 4]> = maps
+                            .normal
+                            .data
+                            .iter()
+                            .map(|p| [p[0], (1.0 - p[1]).clamp(0.0, 1.0), p[2], p[3]])
+                            .collect();
+                        exr::encode_exr_rgb_f32(w, h, &flipped)
+                    } else {
+                        exr::encode_exr_rgb_f32(w, h, &maps.normal.data)
+                    }
+                });
                 let t3 = s.spawn(|| exr::encode_exr_scalar_f32(w, h, &maps.height.data));
                 let t4 = s.spawn(|| exr::encode_exr_scalar_f32(w, h, &maps.roughness.data));
                 let t5 = s.spawn(|| exr::encode_exr_scalar_f32(w, h, &maps.metallic.data));
@@ -607,7 +608,7 @@ pub fn export_pbr_maps(
         ("material", JsonValue::s(maps.name.clone())),
         ("width", JsonValue::u(w as usize)),
         ("height", JsonValue::u(h as usize)),
-        ("normal_format", JsonValue::s(maps.normal_format.as_str())),
+        ("normal_format", JsonValue::s(out_normal_fmt.as_str())),
         ("normal_16bit", JsonValue::b(opts.normal_16bit)),
         ("pack_target", JsonValue::s(opts.pack.as_str())),
         ("has_emissive", JsonValue::b(maps.emissive.is_some())),
@@ -742,6 +743,77 @@ mod tests {
                 f32_to_u8(1.0 - rough.data[i]),
                 "Unity A!=Smoothness(1-Rough) at {i}"
             );
+        }
+    }
+
+    #[test]
+    fn test_normal_format_gl_vs_dx_exact_8bit_and_16bit_inversion() {
+        let (w, h) = (4u32, 2u32);
+        let n = (w * h) as usize;
+        let mut nrm = ColorBuf::new(w, h, [0.5, 0.5, 1.0, 1.0]);
+        for i in 0..n {
+            let nx = 0.2 + (i as f32) * 0.08;
+            let ny = 0.1 + (i as f32) * 0.11;
+            let nz = 0.85 + (i as f32) * 0.015;
+            nrm.data[i] = [nx, ny, nz, 1.0];
+        }
+        let maps = PbrMaps {
+            name: "nrm_fmt_test".to_string(),
+            width: w,
+            height_px: h,
+            normal_format: NormalFormat::OpenGl,
+            albedo: ColorBuf::new(w, h, [0.5, 0.5, 0.5, 1.0]),
+            normal: nrm,
+            roughness: ScalarBuf::new(w, h, 0.5),
+            metallic: ScalarBuf::new(w, h, 0.0),
+            height: ScalarBuf::new(w, h, 0.5),
+            ao: ScalarBuf::new(w, h, 1.0),
+            emissive: None,
+            clearcoat: None,
+            bent_normal: None,
+            anisotropy: None,
+            subsurface: None,
+            backend: "cpu-simd".to_string(),
+            compute_ms: 0.1,
+            kernel_ms: 0.1,
+        };
+
+        // 8-bit exact G_dx == 255 - G_gl, R & B unchanged!
+        let gl8 = png::decode_png(&encode_normal_png(&maps, NormalFormat::OpenGl, false)).unwrap();
+        let dx8 = png::decode_png(&encode_normal_png(&maps, NormalFormat::DirectX, false)).unwrap();
+        for i in 0..n {
+            let (rg, gg, bg) = (
+                (gl8.rgba[i][0] * 255.0).round() as u32,
+                (gl8.rgba[i][1] * 255.0).round() as u32,
+                (gl8.rgba[i][2] * 255.0).round() as u32,
+            );
+            let (rd, gd, bd) = (
+                (dx8.rgba[i][0] * 255.0).round() as u32,
+                (dx8.rgba[i][1] * 255.0).round() as u32,
+                (dx8.rgba[i][2] * 255.0).round() as u32,
+            );
+            assert_eq!(rd, rg, "8-bit R changed at {i}");
+            assert_eq!(bd, bg, "8-bit B changed at {i}");
+            assert_eq!(gd, 255 - gg, "8-bit G_dx != 255 - G_gl at {i}: {gd} vs {}", 255 - gg);
+        }
+
+        // 16-bit exact G_dx == 65535 - G_gl, R & B unchanged!
+        let gl16 = png::decode_png(&encode_normal_png(&maps, NormalFormat::OpenGl, true)).unwrap();
+        let dx16 = png::decode_png(&encode_normal_png(&maps, NormalFormat::DirectX, true)).unwrap();
+        for i in 0..n {
+            let (rg, gg, bg) = (
+                (gl16.rgba[i][0] * 65535.0).round() as u32,
+                (gl16.rgba[i][1] * 65535.0).round() as u32,
+                (gl16.rgba[i][2] * 65535.0).round() as u32,
+            );
+            let (rd, gd, bd) = (
+                (dx16.rgba[i][0] * 65535.0).round() as u32,
+                (dx16.rgba[i][1] * 65535.0).round() as u32,
+                (dx16.rgba[i][2] * 65535.0).round() as u32,
+            );
+            assert_eq!(rd, rg, "16-bit R changed at {i}");
+            assert_eq!(bd, bg, "16-bit B changed at {i}");
+            assert_eq!(gd, 65535 - gg, "16-bit G_dx != 65535 - G_gl at {i}: {gd} vs {}", 65535 - gg);
         }
     }
 }

@@ -10,9 +10,9 @@ use crate::cpu::noise::{
 };
 use crate::cpu::patterns::{
     eval_aniso_scratch, eval_cracks, eval_fabric_weave, eval_gradient, eval_reaction_diffusion,
-    eval_shape, eval_splatter, eval_spline_stroke, eval_tile_gen, eval_weave, eval_wood_grain,
-    ScratchMode, SplatterBlend, SplatterParams, SplatterPattern, TileOutput, TileParams,
-    TilePattern, WeavePattern,
+    eval_scratches, eval_shape, eval_splatter, eval_spline_stroke, eval_tile_gen, eval_weave,
+    eval_wood_grain, ScratchMode, SplatterBlend, SplatterParams, SplatterPattern, TileOutput,
+    TileParams, TilePattern, WeavePattern,
 };
 use crate::dsl::{ArgVal, MaterialGraph, NodeDef};
 use crate::image::{ColorBuf, NodeBuf, NormalFormat, PbrMaps, ScalarBuf};
@@ -260,6 +260,17 @@ fn eval_node(
             let depth = node.get_f32("depth", 0.45);
             Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
                 eval_aniso_scratch(u, v, mode, scale, angle, density, length, depth, seed)
+            })))
+        }
+        "scratches" => {
+            let count = node.get_u32("count", 24);
+            let length = node.get_f32("length", 0.22);
+            let width_f = node.get_f32("width", 0.004);
+            let angle = node.get_f32("angle", 35.0);
+            let jitter = node.get_f32("jitter", 0.35);
+            let curvature = node.get_f32("curvature", 0.18);
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_scratches(u, v, count, length, width_f, angle, jitter, curvature, seed)
             })))
         }
         "gradient" => {
@@ -602,6 +613,18 @@ fn eval_node(
             let mode = node.get_str("mode", "mix");
             let contrast = node.get_f32("contrast", 0.2);
             Ok(filters::blend(a, b, mask.as_ref(), opacity, mode, contrast))
+        }
+        "height_blend" => {
+            let a = req_node(node, "a", bufs)?;
+            let b = req_node(node, "b", bufs)?;
+            let ha = req_scalar(node, "ha", bufs)?;
+            let hb = req_scalar(node, "hb", bufs)?;
+            let mask = node
+                .get_ref("mask")
+                .and_then(|id| bufs.get(id))
+                .map(|m| m.as_scalar());
+            let contrast = node.get_f32("contrast", 0.15);
+            Ok(filters::height_blend(a, b, &ha, &hb, mask.as_ref(), contrast))
         }
         "color_ramp" => {
             let src = req_scalar(node, "src", bufs)?;

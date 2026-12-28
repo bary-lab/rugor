@@ -4,7 +4,8 @@
 
 use crate::audit::{analyze_pbr_histograms, audit_pbr_maps, diff_pbr_maps};
 use crate::dsl::{diff_graphs, parse_rgm};
-use crate::export::{encode_packed_png, glb, mtlx, usd, PackFormat};
+use crate::export::{encode_normal_png, encode_packed_png, glb, mtlx, usd, PackFormat};
+use crate::image::NormalFormat;
 use crate::json::JsonValue;
 use crate::preview::render_material_ball_png;
 use crate::{evaluate, EvalBackend};
@@ -193,6 +194,21 @@ pub fn export_packed_png_bytes(dsl: &str, res: u32, pack_format: &str) -> Result
     Ok(encode_packed_png(&maps, fmt))
 }
 
+/// Synthesize a `.rgm` DSL at `res x res` and encode the tangent-space normal map PNG (8-bit or 16-bit)
+/// in either OpenGL (`gl`/`opengl`, `+Y`) or DirectX (`dx`/`directx`, `-Y`) green-channel convention.
+pub fn export_normal_png_bytes(
+    dsl: &str,
+    res: u32,
+    normal_format: &str,
+    normal_16bit: bool,
+) -> Result<Vec<u8>, String> {
+    let target = NormalFormat::from_str_name(normal_format)
+        .ok_or_else(|| format!("unknown normal_format '{normal_format}' (expected gl|dx)"))?;
+    let graph = parse_rgm(dsl)?;
+    let maps = evaluate(&graph, Some(res.clamp(64, 2048)), EvalBackend::Auto)?;
+    Ok(encode_normal_png(&maps, target, normal_16bit))
+}
+
 /// Synthesize a `.rgm` DSL and encode an ASWF MaterialX v1.38 `.mtlx` XML document in memory.
 pub fn export_mtlx_string(dsl: &str, res: u32) -> Result<String, String> {
     let graph = parse_rgm(dsl)?;
@@ -239,6 +255,14 @@ mod tests {
             assert_eq!(&p_bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         }
         assert!(export_packed_png_bytes(dsl, 64, "bogus").is_err());
+
+        for nf in ["gl", "dx"] {
+            let n8 = export_normal_png_bytes(dsl, 64, nf, false).unwrap();
+            let n16 = export_normal_png_bytes(dsl, 64, nf, true).unwrap();
+            assert_eq!(&n8[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+            assert_eq!(&n16[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        }
+        assert!(export_normal_png_bytes(dsl, 64, "invalid", false).is_err());
 
         let mtlx_s = export_mtlx_string(dsl, 64).unwrap();
         assert!(mtlx_s.contains("<materialx version=\"1.38\">"));

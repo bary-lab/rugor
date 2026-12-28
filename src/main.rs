@@ -4,6 +4,7 @@
 use rugor::audit::{analyze_pbr_histograms, audit_pbr_maps, autofix_graph, diff_pbr_maps};
 use rugor::dsl::{all_op_specs, diff_graphs, parse_res_spec, parse_rgm, MaterialGraph};
 use rugor::export::{export_pbr_maps, sanitize_name, ExportOptions, PackTarget};
+use rugor::image::NormalFormat;
 use rugor::photo::{photo_to_pbr, PhotoToPbrOptions};
 use rugor::presets::{find_preset, PRESETS};
 use rugor::preview::{render_contact_sheet_png, render_material_ball_png, render_tiled_2x2_png};
@@ -50,6 +51,7 @@ COMMON OPTIONS:
   --mtlx                   Export ASWF MaterialX v1.38 .mtlx XML (OpenPBR + Standard Surface)
   --usd                    Export OpenUSD #usda 1.0 scene + UsdPreviewSurface PBR material (.usda)
   --normal-16bit           Export 16-bit RGB PNG tangent-space normals (zero specular banding)
+  --normal-format <gl|dx>  Convert exported normal Green channel: gl (+Y OpenGL/glTF) or dx (-Y DirectX/Unreal)
   --variants <N>           (generate) Synthesize N seed variations in one warm GPU session + batch_manifest.json
   --exr                    Export lossless 32-bit float OpenEXR channels
   --no-glb                 Skip Khronos glTF 2.0 .glb material sphere export
@@ -471,6 +473,13 @@ fn run() -> Result<(), String> {
                 .map(|s| PackTarget::from_str_name(&s))
                 .transpose()?
                 .unwrap_or(PackTarget::Unreal);
+            let normal_format = flag_val(rest, "", "--normal-format")
+                .map(|s| {
+                    NormalFormat::from_str_name(&s).ok_or_else(|| {
+                        format!("unknown --normal-format '{s}' (expected gl|dx|opengl|directx)")
+                    })
+                })
+                .transpose()?;
             let opts = ExportOptions {
                 png: !has_flag(rest, "--no-png"),
                 exr: has_flag(rest, "--exr"),
@@ -484,6 +493,7 @@ fn run() -> Result<(), String> {
                 mtlx: has_flag(rest, "--mtlx"),
                 usd: has_flag(rest, "--usd"),
                 normal_16bit: has_flag(rest, "--normal-16bit"),
+                normal_format,
             };
 
             let variants: u32 = flag_val(rest, "", "--variants")
@@ -703,6 +713,13 @@ fn run() -> Result<(), String> {
                 .map(|s| PackTarget::from_str_name(&s))
                 .transpose()?
                 .unwrap_or(PackTarget::Unreal);
+            let normal_format = flag_val(rest, "", "--normal-format")
+                .map(|s| {
+                    NormalFormat::from_str_name(&s).ok_or_else(|| {
+                        format!("unknown --normal-format '{s}' (expected gl|dx|opengl|directx)")
+                    })
+                })
+                .transpose()?;
             let export_opts = ExportOptions {
                 png: !has_flag(rest, "--no-png"),
                 exr: has_flag(rest, "--exr"),
@@ -716,6 +733,7 @@ fn run() -> Result<(), String> {
                 mtlx: has_flag(rest, "--mtlx"),
                 usd: has_flag(rest, "--usd"),
                 normal_16bit: has_flag(rest, "--normal-16bit"),
+                normal_format,
             };
 
             let (graph, maps, audit) = photo_to_pbr(&input_path, &photo_opts, backend)?;

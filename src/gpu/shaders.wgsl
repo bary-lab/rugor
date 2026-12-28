@@ -2307,3 +2307,97 @@ fn op_fabric_weave(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     out_s[gid.y * P.dims.x + gid.x] = res;
 }
+
+// ---------- Substance/Quixel Physical Height-Priority Blend Mask (height_blend) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_height_blend_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let ha = clamp(in_s0[idx], 0.0, 1.0);
+    let hb = clamp(in_s1[idx], 0.0, 1.0);
+    let m = select(0.5, clamp(in_s2[idx], 0.0, 1.0), P.u_extra.x == 1u);
+    let depth = 0.005 + (1.0 - clamp(P.p0.x, 0.0, 1.0)) * 0.495;
+    let ma = ha + (1.0 - m);
+    let mb = hb + m;
+    let top = max(ma, mb) - depth;
+    let wa = max(ma - top, 0.0);
+    let wb = max(mb - top, 0.0);
+    out_s[idx] = clamp(wb / max(wa + wb, 1e-6), 0.0, 1.0);
+}
+
+// ---------- Seamless Periodic Micro-Scratches / Brushed Wear (scratches) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_scratches(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let uu = fract1((f32(gid.x) + 0.5) / f32(P.dims.x));
+    let vv = fract1((f32(gid.y) + 0.5) / f32(P.dims.y));
+    let cnt = clamp(P.u_extra.x, 4u, 256u);
+    let grid = clamp(i32(round(sqrt(f32(cnt) * 0.5))), 2, 16);
+    let gf = f32(grid);
+    let half_len = clamp(clamp(P.p0.x, 0.02, 0.6) * 0.5 * gf, 0.08, 1.10);
+    let w_base = max(clamp(P.p0.y, 0.0005, 0.04) * gf, 0.004);
+    let base_rad = P.p0.z * (PI / 180.0);
+    let jit = clamp(P.p0.w, 0.0, 1.0);
+    let curv = clamp(P.p1.x, 0.0, 1.0);
+    let dens = clamp(f32(cnt) / (2.0 * gf * gf), 0.15, 1.0);
+
+    var acc = 0.0;
+    for (var lay = 0; lay < 2; lay = lay + 1) {
+        let lay_seed = P.dims.z + u32(lay) * 26544357u;
+        let gx = fract1(uu + f32(lay) * 0.371) * gf;
+        let gy = fract1(vv + f32(lay) * 0.619) * gf;
+        let cx = i32(floor(gx));
+        let cy = i32(floor(gy));
+        let fx = gx - f32(cx);
+        let fy = gy - f32(cy);
+
+        for (var oy = -1; oy <= 1; oy = oy + 1) {
+            for (var ox = -1; ox <= 1; ox = ox + 1) {
+                let nx = rem_i32(cx + ox, grid);
+                let ny = rem_i32(cy + oy, grid);
+                let h0 = hash2(nx, ny, lay_seed);
+                if (hash_f32(h0) > dens) { continue; }
+                let h1 = hash_u32(h0 + 0x9e3779b9u);
+                let h2 = hash_u32(h1 + 0x85ebca6bu);
+                let h3 = hash_u32(h2 + 0xc2b2ae35u);
+                let h4 = hash_u32(h3 + 0x27d4eb2fu);
+                let h5 = hash_u32(h4 + 0x165667b1u);
+
+                let jx = 0.15 + hash_f32(h1) * 0.70;
+                let jy = 0.15 + hash_f32(h2) * 0.70;
+                let dx = fx - (f32(ox) + jx);
+                let dy = fy - (f32(oy) + jy);
+                let l_i = half_len * (0.60 + 0.40 * hash_f32(h5));
+                let bound = l_i + w_base + 0.15;
+                if (dx * dx + dy * dy > bound * bound) { continue; }
+
+                let ang = base_rad + (hash_f32(h3) - 0.5) * PI * jit;
+                let sa = sin(ang);
+                let ca = cos(ang);
+                let lx = dx * ca + dy * sa;
+                let ly = -dx * sa + dy * ca;
+
+                let bend = (hash_f32(h4) - 0.5) * 2.0 * curv * 0.55;
+                let s = clamp(lx / l_i, -1.0, 1.0);
+                var d_seg: f32;
+                if (abs(lx) <= l_i) {
+                    d_seg = abs(ly - bend * l_i * (s * s - 0.33333334));
+                } else {
+                    let ex = abs(lx) - l_i;
+                    let ey = ly - bend * l_i * 0.6666667;
+                    d_seg = sqrt(ex * ex + ey * ey);
+                }
+
+                let tip = sqrt(max(1.0 - s * s, 0.0));
+                let w_eff = max(w_base * (0.35 + 0.65 * tip), 0.002);
+                let mask = 1.0 - smoothstep(0.0, w_eff, d_seg);
+                let val = mask * (0.55 + 0.45 * hash_f32(h0 ^ 0x517cc1b7u)) * (0.25 + 0.75 * tip);
+                acc = max(acc, val);
+            }
+        }
+    }
+
+    out_s[gid.y * P.dims.x + gid.x] = clamp(acc, 0.0, 1.0);
+}

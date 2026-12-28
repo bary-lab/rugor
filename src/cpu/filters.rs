@@ -2436,6 +2436,59 @@ pub fn quantize(src: &NodeBuf, steps: u32, dither: f32, softness: f32) -> NodeBu
     }
 }
 
+/// Substance/Quixel industrial height-priority material blend (`height_blend`).
+/// Competes `ma = ha + (1 - mask)` against `mb = hb + mask` across a contrast-sharpened
+/// transition depth `depth = 0.005 + (1 - contrast) * 0.495`, allowing moss/snow/grime/rust
+/// to settle physically into crevices before covering raised surfaces. Supports Scalar & Color.
+pub fn height_blend(
+    a: &NodeBuf,
+    b: &NodeBuf,
+    ha: &ScalarBuf,
+    hb: &ScalarBuf,
+    mask: Option<&ScalarBuf>,
+    contrast: f32,
+) -> NodeBuf {
+    let w = ha.width;
+    let h = ha.height;
+    let depth = 0.005 + (1.0 - contrast.clamp(0.0, 1.0)) * 0.495;
+
+    let weight_at = |idx: usize| -> f32 {
+        let m = mask.map(|mb| mb.data[idx]).unwrap_or(0.5).clamp(0.0, 1.0);
+        let ma = ha.data[idx].clamp(0.0, 1.0) + (1.0 - m);
+        let mb = hb.data[idx].clamp(0.0, 1.0) + m;
+        let top = ma.max(mb) - depth;
+        let wa = (ma - top).max(0.0);
+        let wb = (mb - top).max(0.0);
+        (wb / (wa + wb).max(1e-6)).clamp(0.0, 1.0)
+    };
+
+    match (a, b) {
+        (NodeBuf::Scalar(sa), NodeBuf::Scalar(sb)) => {
+            NodeBuf::Scalar(parallel_rows_scalar(w, h, |x, y| {
+                let idx = (y * w + x) as usize;
+                let t = weight_at(idx);
+                (sa.data[idx] * (1.0 - t) + sb.data[idx] * t).clamp(0.0, 1.0)
+            }))
+        }
+        _ => {
+            let ca = a.as_color();
+            let cb = b.as_color();
+            NodeBuf::Color(parallel_rows_color(w, h, |x, y| {
+                let idx = (y * w + x) as usize;
+                let t = weight_at(idx);
+                let pa = ca.data[idx];
+                let pb = cb.data[idx];
+                [
+                    (pa[0] * (1.0 - t) + pb[0] * t).clamp(0.0, 1.0),
+                    (pa[1] * (1.0 - t) + pb[1] * t).clamp(0.0, 1.0),
+                    (pa[2] * (1.0 - t) + pb[2] * t).clamp(0.0, 1.0),
+                    1.0,
+                ]
+            }))
+        }
+    }
+}
+
 /// Periodic 4-Quadrant Edge-Preserving Kuwahara Stylization Filter (`kuwahara`).
 /// Evaluates mean and variance over 4 overlapping `(r+1)x(r+1)` torus-wrapping quadrants
 /// and outputs the lowest-variance quadrant's mean — smoothing interior noise into painterly
@@ -3247,5 +3300,41 @@ mod tests {
         // Color Kuwahara finite & bounded
         let kc = kuwahara(&NodeBuf::Color(s.to_color()), 3).as_color();
         assert!(kc.data.iter().all(|p| p[0].is_finite() && (0.0..=1.0).contains(&p[0])));
+    }
+
+    #[test]
+    fn test_height_blend_crevice_priority_and_contrast_sharpness() {
+        // Layer A = raised brick (ha=0.85) with recessed mortar crevice (ha=0.10)
+        // Layer B = moss/grit (hb=0.50), uniform mask = 0.50
+        let (w, h) = (16u32, 16u32);
+        let a_col = NodeBuf::Color(ColorBuf::new(w, h, [0.8, 0.2, 0.2, 1.0]));
+        let b_col = NodeBuf::Color(ColorBuf::new(w, h, [0.2, 0.7, 0.2, 1.0]));
+        let mut ha = ScalarBuf::new(w, h, 0.85);
+        for x in 0..w {
+            ha.data[(8 * w + x) as usize] = 0.10; // recessed mortar row
+        }
+        let hb = ScalarBuf::new(w, h, 0.50);
+        let mask = ScalarBuf::new(w, h, 0.50);
+
+        // High contrast (0.95): crevice is 100% Layer B (moss), raised brick is 100% Layer A (brick)!
+        let sharp = height_blend(&a_col, &b_col, &ha, &hb, Some(&mask), 0.95).as_color();
+        let on_brick = sharp.get_wrap(4, 2);
+        let in_mortar = sharp.get_wrap(4, 8);
+        assert!(on_brick[0] > 0.79 && on_brick[1] < 0.21, "raised brick must stay pure A: {on_brick:?}");
+        assert!(in_mortar[1] > 0.69 && in_mortar[0] < 0.21, "crevice must fill with pure B: {in_mortar:?}");
+
+        // Contrast 0.0 (soft) produces intermediate blending vs contrast 1.0 (hard step)
+        let mut ha_ramp = ScalarBuf::new(w, h, 0.0);
+        for x in 0..w {
+            ha_ramp.data[x as usize] = x as f32 / (w - 1) as f32;
+        }
+        let sa = NodeBuf::Scalar(ScalarBuf::new(w, h, 0.0));
+        let sb = NodeBuf::Scalar(ScalarBuf::new(w, h, 1.0));
+        let soft_s = height_blend(&sa, &sb, &ha_ramp, &hb, Some(&mask), 0.0).as_scalar();
+        let hard_s = height_blend(&sa, &sb, &ha_ramp, &hb, Some(&mask), 1.0).as_scalar();
+        let soft_mid = soft_s.get_wrap(7, 0);
+        let hard_mid = hard_s.get_wrap(7, 0);
+        assert!(soft_mid > 0.1 && soft_mid < 0.9, "soft contrast should blend smoothly: {soft_mid}");
+        assert!(!(0.05..=0.95).contains(&hard_mid), "contrast=1.0 should snap sharply: {hard_mid}");
     }
 }

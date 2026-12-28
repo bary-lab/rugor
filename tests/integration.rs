@@ -274,6 +274,7 @@ fn test_export_png_exr_glb_and_preview() {
         mtlx: false,
         usd: false,
         normal_16bit: false,
+        normal_format: None,
     };
     let summary = export_pbr_maps(&maps, &tmp_dir, &opts).unwrap();
     assert!(summary.files.len() >= 15);
@@ -503,6 +504,7 @@ fn test_non_square_trim_sheet_and_extended_pbr_pipeline() {
         mtlx: false,
         usd: false,
         normal_16bit: false,
+        normal_format: None,
     };
     let summary = export_pbr_maps(&maps, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("lacquered_carbon_emissive_emissive.png").exists());
@@ -602,6 +604,7 @@ fn test_image_input_multi_engine_pack_and_html_inspector() {
         mtlx: false,
         usd: false,
         normal_16bit: false,
+        normal_format: None,
     };
     export_pbr_maps(&maps_cpu, &out_all, &opts_all).unwrap();
     assert!(out_all.join("img_pack_test_orm.png").exists());
@@ -631,6 +634,7 @@ fn test_image_input_multi_engine_pack_and_html_inspector() {
         mtlx: false,
         usd: false,
         normal_16bit: false,
+        normal_format: None,
     };
     export_pbr_maps(&maps_cpu, &out_godot, &opts_godot).unwrap();
     assert!(out_godot.join("img_pack_test_orm.png").exists());
@@ -719,6 +723,7 @@ fn test_bent_normal_multi_dir_warp_parity_and_mtlx_export() {
         mtlx: true,
         usd: false,
         normal_16bit: false,
+        normal_format: None,
     };
     export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("vfx_bent_mtlx_bent_normal.png").exists());
@@ -831,6 +836,7 @@ fn test_stochastic_tile_delight_gpu_parity_and_photo_to_pbr() {
         mtlx: true,
         usd: false,
         normal_16bit: false,
+        normal_format: None,
     };
     export_pbr_maps(&maps_cpu, &out_dir, &exp_opts).unwrap();
     assert!(out_dir.join("brick_photo_pbr_sphere.glb").exists());
@@ -970,6 +976,7 @@ fn test_spline_stroke_anisotropy_parity_and_usd_export() {
         mtlx: true,
         usd: true,
         normal_16bit: false,
+        normal_format: None,
     };
     export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("welded_brushed_panel_anisotropy.png").exists());
@@ -1107,6 +1114,7 @@ fn test_height_to_thickness_subsurface_and_cli_inspect() {
         mtlx: true,
         usd: true,
         normal_16bit: false,
+        normal_format: None,
     };
     export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("carved_jade_sss_subsurface.png").exists());
@@ -1219,6 +1227,7 @@ fn test_normal_blend_rnm_16bit_normal_and_variants_cli() {
         mtlx: false,
         usd: false,
         normal_16bit: true,
+        normal_format: None,
     };
     export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
     let n16_bytes = fs::read(tmp_dir.join("rnm_detail_panel_normal.png")).unwrap();
@@ -2081,4 +2090,146 @@ fn test_presets_14_walnut_and_15_denim_cpu_gpu_parity() {
             assert!(rgh_mae < 0.015, "{id} CPU/GPU roughness drift: {rgh_mae:.5}");
         }
     }
+}
+
+#[test]
+fn test_height_blend_and_scratches_cpu_gpu_parity() {
+    let dsl = r#"material "scratched_mossy_cobble_57ops" {
+  res: 128
+  normal_format: opengl
+  seed: 1412
+
+  stone_h = tile_gen(pattern=brick, tiles_x=4, tiles_y=8, mortar=0.06, bevel=0.07, rand_height=0.22)
+  moss_h = fbm(mode=simplex, scale=6, octaves=4, gain=0.55, seed=19)
+  mask_n = fbm(mode=perlin, scale=3, octaves=3, gain=0.5, seed=31)
+  wear_scr = scratches(count=42, length=0.26, width=0.006, angle=25, jitter=0.45, curvature=0.28, seed=77)
+
+  stone_col = color_ramp(src=stone_h, stops=[0.0:#534d47, 0.6:#7f776e, 1.0:#a69d92])
+  moss_col = color_ramp(src=moss_h, stops=[0.0:#3b5234, 1.0:#68844c])
+
+  // Physical height_blend: moss settles into recessed mortar joints before raised brick tops!
+  albedo = height_blend(a=stone_col, b=moss_col, ha=stone_h, hb=moss_h, mask=mask_n, contrast=0.82)
+  blended_h = height_blend(a=stone_h, b=moss_h, ha=stone_h, hb=moss_h, mask=mask_n, contrast=0.82)
+  height = blend(a=blended_h, b=wear_scr, mode=sub, opacity=0.18)
+
+  normal = height_to_normal(src=height, strength=3.6, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.025, directions=8, steps=6, strength=1.1)
+  r_stone = levels(src=wear_scr, in_low=0.0, in_high=1.0, out_low=0.62, out_high=0.88)
+  r_moss = constant(0.86)
+  roughness = height_blend(a=r_stone, b=r_moss, ha=stone_h, hb=moss_h, mask=mask_n, contrast=0.82)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#;
+
+    let g = parse_rgm(dsl).expect("parse 57ops");
+    let g_rt = parse_rgm(&g.to_dsl()).expect("roundtrip 57ops");
+    let cpu = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu eval 57ops");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(
+        audit.passed && audit.score == 100,
+        "scratched_mossy_cobble_57ops audit failed: {}/100 {:?}",
+        audit.score,
+        audit.issues
+    );
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g_rt, Some(128), EvalBackend::Gpu).expect("gpu eval 57ops");
+        let h_mae = cpu
+            .height
+            .data
+            .iter()
+            .zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let alb_mae = cpu
+            .albedo
+            .data
+            .iter()
+            .zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>()
+            / cpu.albedo.data.len() as f32;
+        let rgh_mae = cpu
+            .roughness
+            .data
+            .iter()
+            .zip(gpu.roughness.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / cpu.roughness.data.len() as f32;
+        assert!(h_mae < 0.015, "height_blend+scratches CPU/GPU height drift: {h_mae:.5}");
+        assert!(alb_mae < 0.015, "height_blend CPU/GPU albedo drift: {alb_mae:.5}");
+        assert!(rgh_mae < 0.015, "height_blend+scratches CPU/GPU roughness drift: {rgh_mae:.5}");
+    }
+}
+
+#[test]
+fn test_cli_normal_format_gl_vs_dx_8bit_and_16bit_exact_inversion() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp_dir = std::env::temp_dir().join("rugor_test_v1412_nrm_fmt");
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    for (tag, extra_16) in [("8bit", false), ("16bit", true)] {
+        let out_gl = tmp_dir.join(format!("gl_{tag}"));
+        let out_dx = tmp_dir.join(format!("dx_{tag}"));
+
+        for (fmt, dir) in [("gl", &out_gl), ("dx", &out_dx)] {
+            let mut args = vec![
+                "build",
+                "--preset",
+                "weathered_brick",
+                "-r",
+                "64",
+                "--normal-format",
+                fmt,
+                "--no-glb",
+                "--backend",
+                "cpu",
+                "-o",
+                dir.to_str().unwrap(),
+            ];
+            if extra_16 {
+                args.push("--normal-16bit");
+            }
+            let st = std::process::Command::new(bin)
+                .args(&args)
+                .output()
+                .expect("run rugor build --normal-format");
+            assert!(st.status.success(), "rugor build --normal-format {fmt} failed: {}", String::from_utf8_lossy(&st.stderr));
+        }
+
+        let gl_png = rugor::export::png::decode_png(&fs::read(out_gl.join("weathered_brick_normal.png")).unwrap()).unwrap();
+        let dx_png = rugor::export::png::decode_png(&fs::read(out_dx.join("weathered_brick_normal.png")).unwrap()).unwrap();
+        let max_v: u32 = if extra_16 { 65535 } else { 255 };
+        let scale: f32 = max_v as f32;
+
+        for i in 0..gl_png.rgba.len() {
+            let rg = (gl_png.rgba[i][0] * scale).round() as u32;
+            let gg = (gl_png.rgba[i][1] * scale).round() as u32;
+            let bg = (gl_png.rgba[i][2] * scale).round() as u32;
+
+            let rd = (dx_png.rgba[i][0] * scale).round() as u32;
+            let gd = (dx_png.rgba[i][1] * scale).round() as u32;
+            let bd = (dx_png.rgba[i][2] * scale).round() as u32;
+
+            assert_eq!(rd, rg, "{tag} R mismatch at {i}");
+            assert_eq!(bd, bg, "{tag} B mismatch at {i}");
+            assert_eq!(gd, max_v - gg, "{tag} G_dx != {max_v} - G_gl at {i}");
+        }
+
+        let man_dx = fs::read_to_string(out_dx.join("weathered_brick_manifest.json")).unwrap();
+        assert!(man_dx.contains("\"normal_format\": \"directx\""));
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
 }
