@@ -1884,6 +1884,57 @@ mod inner {
                 if let Some(t) = t0 { pool.free_s(t); }
                 Ok(NodeSlot { kind: SlotKind::Scalar, pool_idx: final_s })
             }
+            "morphology" => {
+                let src_id = node.get_ref("src").ok_or("morphology requires src")?;
+                let src = *slots.get(src_id).ok_or("morphology missing src")?;
+                let rad = node.get_u32("radius", 2).clamp(1, 8);
+                let is_box = node.get_str("kernel", "disk").eq_ignore_ascii_case("box");
+                let mode = node.get_str("mode", "dilate").to_ascii_lowercase();
+                params.u_extra[0] = rad;
+                params.u_extra[2] = u32::from(is_box);
+
+                let run_one = |in_slot: NodeSlot,
+                               is_erode: bool,
+                               mut p: GpuParams,
+                               pool: &mut PoolTracker,
+                               dispatches: &mut Vec<GpuStep>|
+                 -> NodeSlot {
+                    p.u_extra[1] = u32::from(is_erode);
+                    match in_slot.kind {
+                        SlotKind::Color => {
+                            p.dims[3] = 1;
+                            push_c("op_morph_pass", p, None, None, None, Some(in_slot.pool_idx), None, pool, dispatches)
+                        }
+                        SlotKind::Scalar => {
+                            p.dims[3] = 0;
+                            push_s("op_morph_pass", p, Some(in_slot.pool_idx), None, None, None, pool, dispatches)
+                        }
+                    }
+                };
+
+                match mode.as_str() {
+                    "erode" => Ok(run_one(src, true, params, pool, dispatches)),
+                    "open" => {
+                        let tmp = run_one(src, true, params, pool, dispatches);
+                        let out = run_one(tmp, false, params, pool, dispatches);
+                        match tmp.kind {
+                            SlotKind::Color => pool.free_c(tmp.pool_idx),
+                            SlotKind::Scalar => pool.free_s(tmp.pool_idx),
+                        }
+                        Ok(out)
+                    }
+                    "close" => {
+                        let tmp = run_one(src, false, params, pool, dispatches);
+                        let out = run_one(tmp, true, params, pool, dispatches);
+                        match tmp.kind {
+                            SlotKind::Color => pool.free_c(tmp.pool_idx),
+                            SlotKind::Scalar => pool.free_s(tmp.pool_idx),
+                        }
+                        Ok(out)
+                    }
+                    _ => Ok(run_one(src, false, params, pool, dispatches)),
+                }
+            }
             "height_to_normal" => {
                 let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
                 params.dims[3] = u32::from(node.get_str("kernel", "scharr").eq_ignore_ascii_case("scharr"));

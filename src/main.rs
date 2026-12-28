@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 //! Rugor CLI — Zero-dependency command-line interface & MCP server for procedural 4K PBR synthesis.
 
-use rugor::audit::{audit_pbr_maps, autofix_graph};
-use rugor::dsl::{all_op_specs, parse_res_spec, parse_rgm, MaterialGraph};
+use rugor::audit::{audit_pbr_maps, autofix_graph, diff_pbr_maps};
+use rugor::dsl::{all_op_specs, diff_graphs, parse_res_spec, parse_rgm, MaterialGraph};
 use rugor::export::{export_pbr_maps, sanitize_name, ExportOptions, PackTarget};
 use rugor::photo::{photo_to_pbr, PhotoToPbrOptions};
 use rugor::presets::{find_preset, PRESETS};
@@ -27,6 +27,7 @@ COMMANDS:
   from-image  Convert ANY PNG photo into seamless 4K PBR maps + .glb/.mtlx/.html (Deliot-Heitz + delight)
   eval        Run deterministic PBR physics & seamless-MSE audit (with optional --autofix)
   inspect     Static DAG diagnostics (depth, op histogram, tokens, channels, est. CPU/GPU RAM)
+  diff        Semantic .rgm graph diff + optional --res N visual PSNR/MAE & PBR score delta
   preview     Render Cook-Torrance GGX raytraced studio material ball + 2x2 tiled & contact sheets
   patch       Semantically patch parameters (<node>.<param>=<val>) in a .rgm graph
   bench       Benchmark 1K/2K/4K PBR synthesis speed across GPU & CPU SIMD backends
@@ -230,6 +231,198 @@ fn run() -> Result<(), String> {
                 println!("  Op Histogram:");
                 for (op, cnt) in &stats.op_histogram {
                     println!("    {:<22} {}", op, cnt);
+                }
+            }
+            Ok(())
+        }
+        "diff" => {
+            let mut specs: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                let a = rest[i].as_str();
+                if matches!(a, "-r" | "--res" | "--width" | "--height" | "--backend") {
+                    i += 2;
+                    continue;
+                }
+                if !a.starts_with('-') {
+                    specs.push(a.to_string());
+                }
+                i += 1;
+            }
+            if specs.len() < 2 {
+                return Err(
+                    "diff requires two .rgm files or presets: `rugor diff <old.rgm> <new.rgm> [--res 256] [--json]`"
+                        .to_string(),
+                );
+            }
+            let load_one = |spec: &str| -> Result<MaterialGraph, String> {
+                if spec.ends_with(".rgm") || PathBuf::from(spec).exists() {
+                    let src = fs::read_to_string(spec)
+                        .map_err(|e| format!("read '{spec}' failed: {e}"))?;
+                    parse_rgm(&src)
+                } else if let Some(p) = find_preset(spec) {
+                    parse_rgm(p.dsl)
+                } else {
+                    Err(format!("cannot find file or preset '{spec}'"))
+                }
+            };
+            let old_g = load_one(&specs[0])?;
+            let new_g = load_one(&specs[1])?;
+            let gdiff = diff_graphs(&old_g, &new_g);
+
+            let dims = parse_dims_flags(rest, &new_g)?;
+            let visual = if let Some((w, h)) = dims {
+                let backend = flag_val(rest, "", "--backend")
+                    .map(|s| EvalBackend::from_str_name(&s))
+                    .transpose()?
+                    .unwrap_or(EvalBackend::Auto);
+                let old_maps = evaluate_dims(&old_g, Some((w, h)), backend)?;
+                let new_maps = evaluate_dims(&new_g, Some((w, h)), backend)?;
+                Some(diff_pbr_maps(&old_maps, &new_maps))
+            } else {
+                None
+            };
+
+            if has_flag(rest, "--json") {
+                let mod_arr = rugor::json::JsonValue::arr(
+                    gdiff
+                        .modified_nodes
+                        .iter()
+                        .map(|m| {
+                            rugor::json::JsonValue::obj(vec![
+                                ("id", rugor::json::JsonValue::s(m.id.clone())),
+                                ("old_op", rugor::json::JsonValue::s(m.old_op.clone())),
+                                ("new_op", rugor::json::JsonValue::s(m.new_op.clone())),
+                                (
+                                    "changed_params",
+                                    rugor::json::JsonValue::arr(
+                                        m.changed_params
+                                            .iter()
+                                            .cloned()
+                                            .map(rugor::json::JsonValue::s)
+                                            .collect(),
+                                    ),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                );
+                let vis_val = match &visual {
+                    Some(v) => rugor::json::JsonValue::obj(vec![
+                        ("width", rugor::json::JsonValue::u(v.width as usize)),
+                        ("height", rugor::json::JsonValue::u(v.height as usize)),
+                        ("old_score", rugor::json::JsonValue::u(v.old_score as usize)),
+                        ("new_score", rugor::json::JsonValue::u(v.new_score as usize)),
+                        ("score_delta", rugor::json::JsonValue::i(v.score_delta as i64)),
+                        (
+                            "channels",
+                            rugor::json::JsonValue::arr(
+                                v.channels
+                                    .iter()
+                                    .map(|c| {
+                                        rugor::json::JsonValue::obj(vec![
+                                            ("channel", rugor::json::JsonValue::s(c.channel.clone())),
+                                            ("mae", rugor::json::JsonValue::n(c.mae)),
+                                            ("rmse", rugor::json::JsonValue::n(c.rmse)),
+                                            ("psnr_db", rugor::json::JsonValue::n(c.psnr_db)),
+                                        ])
+                                    })
+                                    .collect(),
+                            ),
+                        ),
+                    ]),
+                    None => rugor::json::JsonValue::Null,
+                };
+                let obj = rugor::json::JsonValue::obj(vec![
+                    ("old_material", rugor::json::JsonValue::s(gdiff.old_material)),
+                    ("new_material", rugor::json::JsonValue::s(gdiff.new_material)),
+                    (
+                        "header_changes",
+                        rugor::json::JsonValue::arr(
+                            gdiff
+                                .header_changes
+                                .into_iter()
+                                .map(rugor::json::JsonValue::s)
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "added_nodes",
+                        rugor::json::JsonValue::arr(
+                            gdiff
+                                .added_nodes
+                                .into_iter()
+                                .map(rugor::json::JsonValue::s)
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "removed_nodes",
+                        rugor::json::JsonValue::arr(
+                            gdiff
+                                .removed_nodes
+                                .into_iter()
+                                .map(rugor::json::JsonValue::s)
+                                .collect(),
+                        ),
+                    ),
+                    ("modified_nodes", mod_arr),
+                    (
+                        "output_changes",
+                        rugor::json::JsonValue::arr(
+                            gdiff
+                                .output_changes
+                                .into_iter()
+                                .map(rugor::json::JsonValue::s)
+                                .collect(),
+                        ),
+                    ),
+                    ("old_tokens", rugor::json::JsonValue::u(gdiff.old_tokens)),
+                    ("new_tokens", rugor::json::JsonValue::u(gdiff.new_tokens)),
+                    ("token_delta", rugor::json::JsonValue::i(gdiff.token_delta as i64)),
+                    ("visual", vis_val),
+                ]);
+                println!("{}", obj.to_json_pretty());
+            } else {
+                println!(
+                    "Diff: '{}' -> '{}' | tokens: {} -> {} ({:+})",
+                    gdiff.old_material,
+                    gdiff.new_material,
+                    gdiff.old_tokens,
+                    gdiff.new_tokens,
+                    gdiff.token_delta
+                );
+                if !gdiff.header_changes.is_empty() {
+                    println!("  Headers: {}", gdiff.header_changes.join(", "));
+                }
+                if !gdiff.added_nodes.is_empty() {
+                    println!("  + Added nodes ({}): {}", gdiff.added_nodes.len(), gdiff.added_nodes.join(", "));
+                }
+                if !gdiff.removed_nodes.is_empty() {
+                    println!("  - Removed nodes ({}): {}", gdiff.removed_nodes.len(), gdiff.removed_nodes.join(", "));
+                }
+                for m in &gdiff.modified_nodes {
+                    let op_s = if m.old_op == m.new_op {
+                        m.new_op.clone()
+                    } else {
+                        format!("{} -> {}", m.old_op, m.new_op)
+                    };
+                    println!("  ~ {} ({}): {}", m.id, op_s, m.changed_params.join(", "));
+                }
+                if !gdiff.output_changes.is_empty() {
+                    println!("  Outputs: {}", gdiff.output_changes.join(", "));
+                }
+                if let Some(ref v) = visual {
+                    println!(
+                        "  Visual Diff ({}x{}) | Audit Score: {} -> {} ({:+})",
+                        v.width, v.height, v.old_score, v.new_score, v.score_delta
+                    );
+                    for c in &v.channels {
+                        println!(
+                            "    {:<12} MAE={:.5}  RMSE={:.5}  PSNR={:>6.2} dB",
+                            c.channel, c.mae, c.rmse, c.psnr_db
+                        );
+                    }
                 }
             }
             Ok(())

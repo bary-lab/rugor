@@ -1320,3 +1320,107 @@ fn test_hsl_adjust_cpu_gpu_parity() {
         assert!(alb_mae < 0.015, "hsl_adjust CPU/GPU albedo drift: {alb_mae:.5}");
     }
 }
+
+#[test]
+fn test_morphology_gpu_parity_and_cli_diff() {
+    let dsl_v1 = r#"material "morph_ceramic" {
+  res: 128
+  normal_format: opengl
+  seed: 31
+
+  tiles = tile_gen(pattern=hex, tiles_x=4, tiles_y=6, mortar=0.06, bevel=0.04, rand_height=0.15)
+  dil = morphology(src=tiles, mode=dilate, radius=2, kernel=disk)
+  ero = morphology(src=tiles, mode=erode, radius=2, kernel=box)
+  opn = morphology(src=tiles, mode=open, radius=1, kernel=disk)
+  cls = morphology(src=tiles, mode=close, radius=1, kernel=box)
+  h_a = blend(a=dil, b=ero, mode=mix, opacity=0.45)
+  h_b = blend(a=opn, b=cls, mode=mix, opacity=0.5)
+  height = blend(a=h_a, b=h_b, mode=mix, opacity=0.5)
+  normal = height_to_normal(src=height, strength=3.2, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.03, directions=8, steps=6, strength=1.1)
+  raw_alb = color_ramp(src=height, stops=[0.0:#4c565e, 0.5:#768894, 1.0:#a6bac6])
+  albedo = morphology(src=raw_alb, mode=open, radius=1, kernel=disk)
+  roughness = levels(src=height, in_low=0.0, in_high=1.0, out_low=0.68, out_high=0.28)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#;
+
+    let g1 = parse_rgm(dsl_v1).expect("parse morph_ceramic");
+    let cpu = evaluate(&g1, Some(128), EvalBackend::Cpu).expect("cpu morph eval");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(
+        audit.passed && audit.score == 100,
+        "morphology material audit failed: {}/100 {:?}",
+        audit.score,
+        audit.issues
+    );
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g1, Some(128), EvalBackend::Gpu).expect("gpu morph eval");
+        let h_mae = cpu
+            .height
+            .data
+            .iter()
+            .zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let alb_mae = cpu
+            .albedo
+            .data
+            .iter()
+            .zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>()
+            / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "morphology scalar CPU/GPU drift: {h_mae:.5}");
+        assert!(alb_mae < 0.015, "morphology color CPU/GPU drift: {alb_mae:.5}");
+    }
+
+    // Create modified v2 graph and test `rugor diff <v1> <v2> --res 64 --json`
+    let mut g2 = g1.clone();
+    g2.apply_patch("seed", "99").unwrap();
+    g2.apply_patch("dil.radius", "4").unwrap();
+    let tmp_dir = std::env::temp_dir().join("rugor_test_v144_diff");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let p1 = tmp_dir.join("v1.rgm");
+    let p2 = tmp_dir.join("v2.rgm");
+    fs::write(&p1, g1.to_dsl()).unwrap();
+    fs::write(&p2, g2.to_dsl()).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let out = std::process::Command::new(bin)
+        .args([
+            "diff",
+            p1.to_str().unwrap(),
+            p2.to_str().unwrap(),
+            "--res",
+            "64",
+            "--json",
+        ])
+        .output()
+        .expect("run rugor diff --json");
+    assert!(out.status.success(), "rugor diff failed: {:?}", out.stderr);
+    let parsed = parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+    assert_eq!(parsed.get("modified_nodes").unwrap().as_array().unwrap().len(), 1);
+    let vis = parsed.get("visual").unwrap();
+    assert_eq!(vis.get("old_score").unwrap().as_u64(), Some(100));
+    assert_eq!(vis.get("new_score").unwrap().as_u64(), Some(100));
+    let chs = vis.get("channels").unwrap().as_array().unwrap();
+    assert_eq!(chs.len(), 6);
+    let h_ch = chs.iter().find(|c| c.get("channel").unwrap().as_str() == Some("height")).unwrap();
+    assert!(h_ch.get("mae").unwrap().as_f64().unwrap() > 0.001, "radius change should alter height");
+    assert!(h_ch.get("psnr_db").unwrap().as_f64().unwrap() < 90.0);
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

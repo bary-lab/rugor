@@ -647,6 +647,110 @@ fn unique_id(graph: &MaterialGraph, base: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ChannelDelta {
+    pub channel: String,
+    pub mae: f64,
+    pub rmse: f64,
+    pub psnr_db: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct VisualDiff {
+    pub width: u32,
+    pub height: u32,
+    pub old_score: u32,
+    pub new_score: u32,
+    pub score_delta: i32,
+    pub channels: Vec<ChannelDelta>,
+}
+
+fn mse_to_psnr(mse: f64) -> f64 {
+    if mse <= 1e-10 {
+        99.99
+    } else {
+        (-10.0 * mse.log10()).min(99.99)
+    }
+}
+
+fn scalar_delta(channel: &str, a: &ScalarBuf, b: &ScalarBuf) -> ChannelDelta {
+    let n = a.data.len().min(b.data.len()).max(1);
+    let mut sum_abs = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    for (&x, &y) in a.data.iter().zip(b.data.iter()) {
+        let d = x as f64 - y as f64;
+        sum_abs += d.abs();
+        sum_sq += d * d;
+    }
+    let mae = sum_abs / n as f64;
+    let mse = sum_sq / n as f64;
+    ChannelDelta {
+        channel: channel.to_string(),
+        mae: round6(mae),
+        rmse: round6(mse.sqrt()),
+        psnr_db: (mse_to_psnr(mse) * 100.0).round() / 100.0,
+    }
+}
+
+fn color_delta(channel: &str, a: &ColorBuf, b: &ColorBuf) -> ChannelDelta {
+    let n = a.data.len().min(b.data.len()).max(1);
+    let mut sum_abs = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    for (x, y) in a.data.iter().zip(b.data.iter()) {
+        for c in 0..3 {
+            let d = x[c] as f64 - y[c] as f64;
+            sum_abs += d.abs();
+            sum_sq += d * d;
+        }
+    }
+    let denom = (n * 3) as f64;
+    let mae = sum_abs / denom;
+    let mse = sum_sq / denom;
+    ChannelDelta {
+        channel: channel.to_string(),
+        mae: round6(mae),
+        rmse: round6(mse.sqrt()),
+        psnr_db: (mse_to_psnr(mse) * 100.0).round() / 100.0,
+    }
+}
+
+/// Quantitative per-channel PSNR/MAE and PBR audit score delta between two evaluated `PbrMaps`.
+pub fn diff_pbr_maps(old: &PbrMaps, new: &PbrMaps) -> VisualDiff {
+    let old_audit = audit_pbr_maps(old);
+    let new_audit = audit_pbr_maps(new);
+    let mut channels = vec![
+        color_delta("albedo", &old.albedo, &new.albedo),
+        color_delta("normal", &old.normal, &new.normal),
+        scalar_delta("roughness", &old.roughness, &new.roughness),
+        scalar_delta("metallic", &old.metallic, &new.metallic),
+        scalar_delta("height", &old.height, &new.height),
+        scalar_delta("ao", &old.ao, &new.ao),
+    ];
+    if let (Some(a), Some(b)) = (&old.emissive, &new.emissive) {
+        channels.push(color_delta("emissive", a, b));
+    }
+    if let (Some(a), Some(b)) = (&old.clearcoat, &new.clearcoat) {
+        channels.push(scalar_delta("clearcoat", a, b));
+    }
+    if let (Some(a), Some(b)) = (&old.bent_normal, &new.bent_normal) {
+        channels.push(color_delta("bent_normal", a, b));
+    }
+    if let (Some(a), Some(b)) = (&old.anisotropy, &new.anisotropy) {
+        channels.push(scalar_delta("anisotropy", a, b));
+    }
+    if let (Some(a), Some(b)) = (&old.subsurface, &new.subsurface) {
+        channels.push(scalar_delta("subsurface", a, b));
+    }
+    VisualDiff {
+        width: new.width,
+        height: new.height_px,
+        old_score: old_audit.score,
+        new_score: new_audit.score,
+        score_delta: new_audit.score as i32 - old_audit.score as i32,
+        channels,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,5 +842,20 @@ mod tests {
         let id = unique_id(&g, "height");
         assert_eq!(id, "height_2");
         assert_eq!(unique_id(&g, "brand_new_node"), "brand_new_node");
+    }
+
+    #[test]
+    fn test_diff_pbr_maps_identical_and_perturbed_psnr() {
+        let a = clean_maps(16, 16);
+        let d_same = diff_pbr_maps(&a, &a);
+        assert_eq!(d_same.score_delta, 0);
+        assert!(d_same.channels.iter().all(|c| c.mae == 0.0 && c.psnr_db >= 99.0));
+
+        let mut b = a.clone();
+        b.roughness = ScalarBuf::new(16, 16, 0.7);
+        let d_diff = diff_pbr_maps(&a, &b);
+        let r_ch = d_diff.channels.iter().find(|c| c.channel == "roughness").unwrap();
+        assert!((r_ch.mae - 0.2).abs() < 1e-4);
+        assert!(r_ch.psnr_db > 13.0 && r_ch.psnr_db < 15.0); // -10*log10(0.04) = 13.98 dB
     }
 }

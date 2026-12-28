@@ -2119,6 +2119,80 @@ pub fn hsl_adjust(
     })
 }
 
+/// Periodic 2D Morphological Filter (`dilate`, `erode`, `open`, `close`) with `disk` or `box` kernel (`1..=8` px).
+/// Works seamlessly across all 4 torus boundaries on both Scalar masks and Color maps.
+pub fn morphology(src: &NodeBuf, mode: &str, radius: u32, kernel: &str) -> NodeBuf {
+    let r = radius.clamp(1, 8) as i32;
+    let is_disk = !kernel.eq_ignore_ascii_case("box");
+
+    let morph_step = |buf: &NodeBuf, is_erode: bool| -> NodeBuf {
+        let mut offsets: Vec<(i32, i32)> = Vec::with_capacity(((2 * r + 1) * (2 * r + 1)) as usize);
+        let r2 = r * r;
+        for oy in -r..=r {
+            for ox in -r..=r {
+                if !is_disk || ox * ox + oy * oy <= r2 {
+                    offsets.push((ox, oy));
+                }
+            }
+        }
+        match buf {
+            NodeBuf::Scalar(s) => NodeBuf::Scalar(parallel_rows_scalar(s.width, s.height, |x, y| {
+                let xi = x as i32;
+                let yi = y as i32;
+                let mut acc = if is_erode { f32::INFINITY } else { f32::NEG_INFINITY };
+                for &(ox, oy) in &offsets {
+                    let v = s.get_wrap(xi + ox, yi + oy);
+                    if is_erode {
+                        if v < acc {
+                            acc = v;
+                        }
+                    } else if v > acc {
+                        acc = v;
+                    }
+                }
+                acc.clamp(0.0, 1.0)
+            })),
+            NodeBuf::Color(c) => NodeBuf::Color(parallel_rows_color(c.width, c.height, |x, y| {
+                let xi = x as i32;
+                let yi = y as i32;
+                let init = if is_erode { f32::INFINITY } else { f32::NEG_INFINITY };
+                let mut acc = [init, init, init, 1.0];
+                for &(ox, oy) in &offsets {
+                    let p = c.get_wrap(xi + ox, yi + oy);
+                    if is_erode {
+                        acc[0] = acc[0].min(p[0]);
+                        acc[1] = acc[1].min(p[1]);
+                        acc[2] = acc[2].min(p[2]);
+                    } else {
+                        acc[0] = acc[0].max(p[0]);
+                        acc[1] = acc[1].max(p[1]);
+                        acc[2] = acc[2].max(p[2]);
+                    }
+                }
+                [
+                    acc[0].clamp(0.0, 1.0),
+                    acc[1].clamp(0.0, 1.0),
+                    acc[2].clamp(0.0, 1.0),
+                    1.0,
+                ]
+            })),
+        }
+    };
+
+    match mode.to_ascii_lowercase().as_str() {
+        "erode" => morph_step(src, true),
+        "open" => {
+            let tmp = morph_step(src, true);
+            morph_step(&tmp, false)
+        }
+        "close" => {
+            let tmp = morph_step(src, false);
+            morph_step(&tmp, true)
+        }
+        _ => morph_step(src, false), // dilate
+    }
+}
+
 /// Deliot & Heitz (2019) Hex-Tile Stochastic Seamless Tiling with variance-preserving blending.
 /// Guarantees exact 4-way periodicity on [0, 1)^2 and breaks visible repetition on ANY photo or procedural texture!
 pub fn stochastic_tile(
@@ -2696,5 +2770,37 @@ mod tests {
         // Contrast & Exposure stay strictly bounded in [0, 1]
         let hot = hsl_adjust(&sample, 30.0, 2.0, 0.3, 2.5, 2.0);
         assert!(hot.data.iter().all(|p| (0.0..=1.0).contains(&p[0]) && (0.0..=1.0).contains(&p[1]) && (0.0..=1.0).contains(&p[2])));
+    }
+
+    #[test]
+    fn test_morphology_dilate_erode_open_close_and_periodic_wrap() {
+        // 1. Dilate expands, Erode shrinks a centered 8x8 square
+        let sq = synthetic_square_buf(32, 32); // 16x16 square in 32x32
+        let sq_sum: f32 = sq.data.iter().sum();
+        let dil = morphology(&NodeBuf::Scalar(sq.clone()), "dilate", 2, "disk").as_scalar();
+        let ero = morphology(&NodeBuf::Scalar(sq.clone()), "erode", 2, "disk").as_scalar();
+        let dil_sum: f32 = dil.data.iter().sum();
+        let ero_sum: f32 = ero.data.iter().sum();
+        assert!(dil_sum > sq_sum + 20.0, "dilate must expand mask: {dil_sum} vs {sq_sum}");
+        assert!(ero_sum < sq_sum - 20.0, "erode must shrink mask: {ero_sum} vs {sq_sum}");
+
+        // 2. Open removes isolated 1px white noise speckle while keeping main block
+        let mut noisy = sq.clone();
+        noisy.data[2 * 32 + 2] = 1.0; // isolated 1px white spike
+        let opened = morphology(&NodeBuf::Scalar(noisy), "open", 1, "box").as_scalar();
+        assert!(opened.get_wrap(2, 2) < 0.01, "open must remove 1px speckle");
+        assert!(opened.get_wrap(16, 16) > 0.99, "open must keep interior block");
+
+        // 3. Close fills isolated 1px black pinhole inside white block
+        let mut pinhole = sq.clone();
+        pinhole.data[16 * 32 + 16] = 0.0; // isolated 1px pinhole
+        let closed = morphology(&NodeBuf::Scalar(pinhole), "close", 1, "box").as_scalar();
+        assert!(closed.get_wrap(16, 16) > 0.99, "close must fill 1px pinhole");
+
+        // 4. Periodic wrap: white pixel at x=0 dilates into x=31!
+        let mut edge_dot = ScalarBuf::new(32, 32, 0.0);
+        edge_dot.data[10 * 32] = 1.0;
+        let wrap_dil = morphology(&NodeBuf::Scalar(edge_dot), "dilate", 2, "disk").as_scalar();
+        assert!(wrap_dil.get_wrap(31, 10) > 0.99, "dilate must wrap across x=0/31 seam");
     }
 }

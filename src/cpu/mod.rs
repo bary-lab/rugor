@@ -427,6 +427,13 @@ fn eval_node(
             let radius = node.get_f32("radius", 0.006);
             Ok(NodeBuf::Scalar(filters::gaussian_blur(&src, radius)))
         }
+        "morphology" => {
+            let src = req_node(node, "src", bufs)?;
+            let mode = node.get_str("mode", "dilate");
+            let radius = node.get_u32("radius", 2);
+            let kernel = node.get_str("kernel", "disk");
+            Ok(filters::morphology(src, mode, radius, kernel))
+        }
         "height_to_normal" => {
             let src = req_scalar(node, "src", bufs)?;
             let strength = node.get_f32("strength", 3.5);

@@ -1769,3 +1769,42 @@ fn op_hsl_adjust(@builtin(global_invocation_id) gid: vec3<u32>) {
     let graded = clamp(((rgb1 + vec3<f32>(m) - vec3<f32>(0.5)) * con + vec3<f32>(0.5)) * exp_mul, vec3<f32>(0.0), vec3<f32>(1.0));
     out_c[idx] = pack_rgba(vec4<f32>(graded, 1.0));
 }
+
+// ---------- Periodic 2D Morphological Filter (Dilate / Erode pass; Open & Close compose 2 passes) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_morph_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let xi = i32(gid.x);
+    let yi = i32(gid.y);
+    let r = clamp(i32(P.u_extra.x), 1, 8);
+    let r2 = r * r;
+    let is_erode = P.u_extra.y != 0u;
+    let is_disk = P.u_extra.z == 0u;
+    let is_col = P.dims.w == 1u;
+
+    if (is_col) {
+        var acc = select(vec3<f32>(-1e9), vec3<f32>(1e9), is_erode);
+        for (var oy = -r; oy <= r; oy = oy + 1) {
+            for (var ox = -r; ox <= r; ox = ox + 1) {
+                if (is_disk && ox * ox + oy * oy > r2) { continue; }
+                let sx = u32(rem_i32(xi + ox, i32(P.dims.x)));
+                let sy = u32(rem_i32(yi + oy, i32(P.dims.y)));
+                let p = unpack_rgba(in_c0[sy * P.dims.x + sx]).xyz;
+                acc = select(max(acc, p), min(acc, p), is_erode);
+            }
+        }
+        out_c[idx] = pack_rgba(vec4<f32>(clamp(acc, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+    } else {
+        var acc = select(-1e9, 1e9, is_erode);
+        for (var oy = -r; oy <= r; oy = oy + 1) {
+            for (var ox = -r; ox <= r; ox = ox + 1) {
+                if (is_disk && ox * ox + oy * oy > r2) { continue; }
+                let v = s0_wrap(xi + ox, yi + oy);
+                acc = select(max(acc, v), min(acc, v), is_erode);
+            }
+        }
+        out_s[idx] = clamp(acc, 0.0, 1.0);
+    }
+}

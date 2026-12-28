@@ -621,6 +621,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "curve"
             | "bevel"
             | "blur"
+            | "morphology"
             | "height_to_normal"
             | "height_to_ao"
             | "height_to_bent_normal"
@@ -671,6 +672,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("curve", "filter", "src, points([(x:y,...)] cubic Hermite)"),
         ("bevel", "filter", "src, distance, smoothness, profile(linear|round|step)"),
         ("blur", "filter", "src, radius"),
+        ("morphology", "filter", "src, mode(dilate|erode|open|close), radius(1..8 px), kernel(disk|box)"),
         ("height_to_normal", "pbr", "src, strength, kernel(sobel|scharr), format(opengl|directx)"),
         ("height_to_ao", "pbr", "src, radius, directions, steps, strength, bias"),
         ("height_to_bent_normal", "pbr", "src, radius, directions, steps, strength, bias, format(opengl|directx)"),
@@ -1197,6 +1199,157 @@ pub fn parse_standalone_arg_val(raw: &str) -> Result<ArgVal, String> {
     p.parse_arg_val()
 }
 
+#[derive(Debug, Clone)]
+pub struct NodeChange {
+    pub id: String,
+    pub old_op: String,
+    pub new_op: String,
+    pub changed_params: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GraphDiff {
+    pub old_material: String,
+    pub new_material: String,
+    pub header_changes: Vec<String>,
+    pub added_nodes: Vec<String>,
+    pub removed_nodes: Vec<String>,
+    pub modified_nodes: Vec<NodeChange>,
+    pub output_changes: Vec<String>,
+    pub old_tokens: usize,
+    pub new_tokens: usize,
+    pub token_delta: isize,
+}
+
+fn format_arg_canonical(v: &ArgVal) -> String {
+    let mut s = String::new();
+    format_arg_val(v, &mut s);
+    s
+}
+
+/// Structural semantic diff between two `.rgm` MaterialGraphs.
+pub fn diff_graphs(old: &MaterialGraph, new: &MaterialGraph) -> GraphDiff {
+    let mut header_changes = Vec::new();
+    if old.name != new.name {
+        header_changes.push(format!("name: \"{}\" -> \"{}\"", old.name, new.name));
+    }
+    if (old.width, old.height) != (new.width, new.height) {
+        header_changes.push(format!(
+            "res: {}x{} -> {}x{}",
+            old.width, old.height, new.width, new.height
+        ));
+    }
+    if old.normal_format != new.normal_format {
+        header_changes.push(format!(
+            "normal_format: {} -> {}",
+            old.normal_format.as_str(),
+            new.normal_format.as_str()
+        ));
+    }
+    if old.seed != new.seed {
+        header_changes.push(format!("seed: {} -> {}", old.seed, new.seed));
+    }
+
+    let old_map: HashMap<&str, &NodeDef> = old.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let new_map: HashMap<&str, &NodeDef> = new.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+
+    let mut added_nodes: Vec<String> = new
+        .nodes
+        .iter()
+        .filter(|n| !old_map.contains_key(n.id.as_str()))
+        .map(|n| n.id.clone())
+        .collect();
+    added_nodes.sort();
+
+    let mut removed_nodes: Vec<String> = old
+        .nodes
+        .iter()
+        .filter(|n| !new_map.contains_key(n.id.as_str()))
+        .map(|n| n.id.clone())
+        .collect();
+    removed_nodes.sort();
+
+    let mut modified_nodes = Vec::new();
+    for new_n in &new.nodes {
+        if let Some(old_n) = old_map.get(new_n.id.as_str()) {
+            let mut changed_params = Vec::new();
+            let old_args: HashMap<&str, String> = old_n
+                .args
+                .iter()
+                .map(|(k, v)| (k.as_str(), format_arg_canonical(v)))
+                .collect();
+            let new_args: HashMap<&str, String> = new_n
+                .args
+                .iter()
+                .map(|(k, v)| (k.as_str(), format_arg_canonical(v)))
+                .collect();
+            for (k, nv) in &new_args {
+                match old_args.get(k) {
+                    None => changed_params.push(format!("+{k}={nv}")),
+                    Some(ov) if ov != nv => changed_params.push(format!("{k}: {ov} -> {nv}")),
+                    _ => {}
+                }
+            }
+            for (k, ov) in &old_args {
+                if !new_args.contains_key(k) {
+                    changed_params.push(format!("-{k}={ov}"));
+                }
+            }
+            changed_params.sort();
+            if old_n.op != new_n.op || !changed_params.is_empty() {
+                modified_nodes.push(NodeChange {
+                    id: new_n.id.clone(),
+                    old_op: old_n.op.clone(),
+                    new_op: new_n.op.clone(),
+                    changed_params,
+                });
+            }
+        }
+    }
+
+    let mut output_changes = Vec::new();
+    let cmp_req = |ch: &str, a: &str, b: &str, out: &mut Vec<String>| {
+        if a != b {
+            out.push(format!("{ch}: {a} -> {b}"));
+        }
+    };
+    let cmp_opt = |ch: &str, a: &Option<String>, b: &Option<String>, out: &mut Vec<String>| {
+        if a != b {
+            out.push(format!(
+                "{ch}: {} -> {}",
+                a.as_deref().unwrap_or("none"),
+                b.as_deref().unwrap_or("none")
+            ));
+        }
+    };
+    cmp_req("albedo", &old.output.albedo, &new.output.albedo, &mut output_changes);
+    cmp_req("normal", &old.output.normal, &new.output.normal, &mut output_changes);
+    cmp_req("roughness", &old.output.roughness, &new.output.roughness, &mut output_changes);
+    cmp_req("metallic", &old.output.metallic, &new.output.metallic, &mut output_changes);
+    cmp_req("height", &old.output.height, &new.output.height, &mut output_changes);
+    cmp_req("ao", &old.output.ao, &new.output.ao, &mut output_changes);
+    cmp_opt("emissive", &old.output.emissive, &new.output.emissive, &mut output_changes);
+    cmp_opt("clearcoat", &old.output.clearcoat, &new.output.clearcoat, &mut output_changes);
+    cmp_opt("bent_normal", &old.output.bent_normal, &new.output.bent_normal, &mut output_changes);
+    cmp_opt("anisotropy", &old.output.anisotropy, &new.output.anisotropy, &mut output_changes);
+    cmp_opt("subsurface", &old.output.subsurface, &new.output.subsurface, &mut output_changes);
+
+    let old_tokens = old.estimated_tokens();
+    let new_tokens = new.estimated_tokens();
+    GraphDiff {
+        old_material: old.name.clone(),
+        new_material: new.name.clone(),
+        header_changes,
+        added_nodes,
+        removed_nodes,
+        modified_nodes,
+        output_changes,
+        old_tokens,
+        new_tokens,
+        token_delta: new_tokens as isize - old_tokens as isize,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1374,6 +1527,16 @@ mod tests {
         assert!(is_known_op("height_to_thickness"));
         assert!(is_known_op("normal_blend"));
         assert!(is_known_op("hsl_adjust"));
-        assert_eq!(all_op_specs().len(), 45);
+        assert!(is_known_op("morphology"));
+        assert_eq!(all_op_specs().len(), 46);
+
+        let g1 = parse_rgm(MINIMAL_VALID).unwrap();
+        let mut g2 = g1.clone();
+        g2.apply_patch("seed", "99").unwrap();
+        g2.apply_patch("h.scale", "8").unwrap();
+        let d = diff_graphs(&g1, &g2);
+        assert!(d.header_changes.iter().any(|s| s.contains("seed: 7 -> 99")));
+        assert_eq!(d.modified_nodes.len(), 1);
+        assert_eq!(d.modified_nodes[0].id, "h");
     }
 }
