@@ -4,26 +4,28 @@
 >
 > **English** | **[简体中文](./README.zh-CN.md)**
 >
-> Replace multi-gigabyte, subscription-locked Adobe Substance 3D Designer with a **2.20 MiB** (`wgpu` Metal/Vulkan/DX12) / **686 KB** (`lite` CPU SIMD) **100% safe (`#![forbid(unsafe_code)]`), zero-panic** Rust binary — generating 100% seamless **4K/8K up-to-10-channel PBR maps** (incl. `emissive`, `clearcoat`, horizon-baked `bent_normal`, and Burley GGX `anisotropy`) from compact `.rgm` node graphs OR **any raw PNG photograph** (`rugor from-image`), with native **OpenUSD `#usda 1.0` (`--usd`)**, **ASWF MaterialX v1.38 `.mtlx` (`--mtlx`)**, multi-engine packing (`unreal`/`unity`/`godot`), zero-CDN interactive HTML5 PBR inspector (`--html`), deterministic `eval --autofix`, Khronos glTF 2.0 `.glb`, built-in anisotropic GGX raytraced material balls, and a Slim 5-tool MCP server.
+> Replace multi-gigabyte, subscription-locked Adobe Substance 3D Designer with a **2.21 MiB** (`wgpu` Metal/Vulkan/DX12) / **703 KB** (`lite` CPU SIMD) **100% safe (`#![forbid(unsafe_code)]`), zero-panic** Rust binary — generating 100% seamless **4K/8K up-to-11-channel PBR maps** (incl. `emissive`, `clearcoat`, horizon-baked `bent_normal`, Burley GGX `anisotropy`, and inverted-height `subsurface` thickness) from compact `.rgm` node graphs OR **any raw PNG photograph** (`rugor from-image`), with native **OpenUSD `#usda 1.0` (`--usd`)**, **ASWF MaterialX v1.38 `.mtlx` (`--mtlx`)**, multi-engine packing (`unreal`/`unity`/`godot`), zero-CDN interactive HTML5 PBR inspector (`--html`), instant static DAG diagnostics (`rugor inspect`), deterministic `eval --autofix`, Khronos glTF 2.0 `.glb`, built-in GGX raytraced material balls, and a Slim 5-tool MCP server.
 
 ---
 
-## Key Highlights & Verified Metrics (`v1.4.0` — Apple M1, 8-Core GPU / 8-Core CPU)
+## Key Highlights & Verified Metrics (`v1.4.1` — Apple M1, 8-Core GPU / 8-Core CPU)
 
-| Capability | Target | **Measured (`rugor v1.4.0`)** |
+| Capability | Target | **Measured (`rugor v1.4.1`)** |
 |---|---|---|
-| **`lite` Binary (`release-lite`, zero GPU, multi-core CPU SIMD)** | `<= 780 KB` | **`686 KB`** (`702,960 bytes`) |
-| **Full GPU Binary (`release-lite`, `wgpu 31` Metal/Vulkan/DX12)** | `<= 2.45 MiB` | **`2.20 MiB`** (`2,304,784 bytes`) |
+| **`lite` Binary (`release-lite`, zero GPU, multi-core CPU SIMD)** | `<= 795 KB` | **`703 KB`** (`719,568 bytes`) |
+| **Full GPU Binary (`release-lite`, `wgpu 31` Metal/Vulkan/DX12)** | `<= 2.48 MiB` | **`2.21 MiB`** (`2,321,392 bytes`) |
 | **100% Memory-Safe & Zero-Panic Production Hardening** | 0 `unsafe`, 0 `.unwrap()` | **`#![forbid(unsafe_code)]`** (`0` `unsafe` blocks) + **`0` prod `.unwrap()/.expect()`** + 8K GPU limit guards |
 | **8K (`8192×8192`, 67.1M px) Metal GPU Synthesis** | Memory-safe 8K | **`1,247 ms` warm (`841 ms` GPU kernel)** on `brushed_titanium` (`seam_mse=0.000299`, `100/100`) |
+| **Subsurface Thickness Baking (`height_to_thickness`) + `subsurface` Channel** | Up to 11 PBR channels | Inverted-height horizon thickness baker (CPU & WGSL GPU `< 0.015` MAE) + PNG/EXR/MaterialX/USD + SSS wrap-backlighting raytracer |
+| **Static DAG Diagnostics CLI (`rugor inspect`)** | Instant zero-eval | Prints DAG depth, live/total nodes, op histogram, token count, channels & est. CPU/GPU RAM (`--json` supported) |
 | **OpenUSD `#usda 1.0` Native PBR Export (`--usd`)** | Solaris / Omniverse / VisionOS | `UsdPreviewSurface` + `UsdUVTexture` + UV-mapped `ShaderBall` mesh across all core & extended channels |
 | **Periodic Procedural Spline Stroke (`spline_stroke`)** | CPU & WGSL GPU parity | Toroidal Cubic Bézier / Catmull-Rom / Polyline SDF (`< 0.015` MAE parity) for weld seams, circuit traces & grooves |
-| **Extended `anisotropy` PBR Channel + Anisotropic GGX Raytracer** | Up to 10 PBR channels | `output { anisotropy: ... }` across DSL, CPU/GPU, PNG/EXR/MaterialX/USD & Burley anisotropic GGX raytracer |
+| **Extended `anisotropy` PBR Channel + Anisotropic GGX Raytracer** | Brushed metals / weave | `output { anisotropy: ... }` across DSL, CPU/GPU, PNG/EXR/MaterialX/USD & Burley anisotropic GGX raytracer |
 | **Deliot & Heitz (2019) Hex Stochastic Tiling + `from-image` Photo-to-PBR** | Any PNG → 100/100 PBR | `stochastic_tile` (`seam_mse < 0.001`) + `delight` + `rugor from-image` + MCP `image_path` (`100/100`) |
-| **ASWF MaterialX v1.38 `.mtlx` Export (`--mtlx`)** | VFX / USD standard | `<open_pbr_surface>` + `<standard_surface>` + `<displacement>` + `<tiledimage>` (incl. `specular_roughness_anisotropy`) |
-| **Substance-Grade Procedural Ops (CPU↔GPU `< 0.015` MAE)** | 40+ periodic ops | **42 ops** (incl. `spline_stroke`, `stochastic_tile`, `delight`, `height_to_bent_normal`, `multi_dir_warp`, `flood_fill_*`, `image_input`, `edge_detect`, `splatter`) |
+| **ASWF MaterialX v1.38 `.mtlx` Export (`--mtlx`)** | VFX / USD standard | `<open_pbr_surface>` + `<standard_surface>` + `<displacement>` + `<tiledimage>` (incl. `subsurface_weight`, `specular_roughness_anisotropy`) |
+| **Substance-Grade Procedural Ops (CPU↔GPU `< 0.015` MAE)** | 40+ periodic ops | **43 ops** (incl. `height_to_thickness`, `spline_stroke`, `stochastic_tile`, `delight`, `height_to_bent_normal`, `multi_dir_warp`, `flood_fill_*`, `image_input`, `edge_detect`, `splatter`) |
 | **Declarative `.rgm` DSL Token Footprint** | `< 1,000` tokens | **`202 – 627` tokens** across all 11 AAA presets |
-| **Automated Test Coverage (`RUSTFLAGS="-D warnings"`)** | Cross-platform CI | **72/72 PASS** (60 unit + 12 integration tests; Linux + macOS + Windows CI + automated release binaries) |
+| **Automated Test Coverage (`RUSTFLAGS="-D warnings"`)** | Cross-platform CI | **74/74 PASS** (61 unit + 13 integration tests; Linux + macOS + Windows CI + automated release binaries) |
 | **MCP Integration** | Slim 5-tool stdio | `rugor_describe`, `rugor_generate` (DSL/preset/`image_path` + `usd`/`mtlx`/`html`), `rugor_eval`, `rugor_preview`, `rugor_patch` |
 
 ---
@@ -47,16 +49,19 @@
 ### 1. Build Both Compact Tiers
 
 ```bash
-# Full GPU Compute edition (wgpu Metal/Vulkan/DX12, 100% safe Rust) -> ~2.20 MiB
+# Full GPU Compute edition (wgpu Metal/Vulkan/DX12, 100% safe Rust) -> ~2.21 MiB
 cargo build --profile release-lite --features gpu
 
-# Zero-GPU pure-CPU multi-core SIMD lite edition -> ~686 KB
+# Zero-GPU pure-CPU multi-core SIMD lite edition -> ~703 KB
 cargo build --profile release-lite --no-default-features
 ```
 
-### 2. Generate 4K/8K PBR Maps, Photo-to-PBR (`from-image`), OpenUSD (`.usda`) & MaterialX (`.mtlx`)
+### 2. Generate 4K/8K PBR Maps, Photo-to-PBR (`from-image`), Inspect DAG & OpenUSD (`.usda`)
 
 ```bash
+# Instant static DAG diagnostics (depth, op histogram, token count, est. CPU/GPU RAM) without synthesis
+./target/release-lite/rugor inspect --preset weathered_brick -r 4096 --json
+
 # 4K/8K PBR + OpenEXR + OpenUSD (.usda) + MaterialX (.mtlx OpenPBR) + raytraced preview
 ./target/release-lite/rugor generate --preset weathered_brick -r 4096 -o ./out/brick --exr --usd --mtlx --preview
 
@@ -77,7 +82,7 @@ Outputs:
   - `unity`: `*_maskmap.png` (HDRP/URP RGBA8: R=Metallic, G=AO, B=Detail/Height, A=Smoothness `1 - Roughness`)
   - `godot`: `*_orm.png` + guaranteed OpenGL `+Y` `*_normal_gl.png`
   - `all`: both `*_orm.png` and `*_maskmap.png`
-- Optional extended channels (auto-exported when declared in `output { ... }`): `*_emissive.png` (sRGB), `*_clearcoat.png` (8-bit grayscale), `*_bent_normal.png` (tangent-space unoccluded sky direction), `*_anisotropy.png` (8-bit linear anisotropy)
+- Optional extended channels (auto-exported when declared in `output { ... }`): `*_emissive.png` (sRGB), `*_clearcoat.png` (8-bit grayscale), `*_bent_normal.png` (tangent-space unoccluded sky direction), `*_anisotropy.png` (8-bit linear anisotropy), `*_subsurface.png` (8-bit linear subsurface/thickness weight)
 - `*_*.exr` (OpenEXR 2.0 float32 ZIPS scanline across all active channels when `--exr` is set)
 - `*.usda` (OpenUSD `#usda 1.0` scene with UV-mapped `ShaderBall`, `UsdPreviewSurface`, `UsdPrimvarReader_float2`, and `UsdUVTexture` bindings for Solaris / Omniverse / RealityKit / Blender / UE5 when `--usd` is set)
 - `*.mtlx` (ASWF MaterialX v1.38 XML with `<open_pbr_surface>`, `<standard_surface>`, `<displacement>`, and `<tiledimage>` bindings when `--mtlx` is set)
@@ -154,8 +159,8 @@ material "lacquered_carbon_emissive" {
 ```
 
 Supports both LSP `Content-Length` framing and NDJSON JSON-RPC 2.0 over stdio:
-1. `rugor_describe` — Inspect all 42 procedural node ops (incl. `spline_stroke`, `stochastic_tile`, `delight`, `height_to_bent_normal`, `multi_dir_warp`, `flood_fill_*` & `image_input`), parameters, backend status, and 11 built-in presets
-2. `rugor_generate` — Synthesize up-to-10-channel PBR maps from `.rgm` DSL, preset, or raw PNG (`image_path` Photo-to-PBR), exporting OpenUSD `.usda`, MaterialX `.mtlx`, engine packs (`unreal`/`unity`/`godot`/`all`), `.glb`, EXR, and `--html` viewer at square or non-square `width`/`height` (`64..8192`)
+1. `rugor_describe` — Inspect all 43 procedural node ops (incl. `height_to_thickness`, `spline_stroke`, `stochastic_tile`, `delight`, `height_to_bent_normal`, `multi_dir_warp`, `flood_fill_*` & `image_input`), parameters, backend status, and 11 built-in presets
+2. `rugor_generate` — Synthesize up-to-11-channel PBR maps from `.rgm` DSL, preset, or raw PNG (`image_path` Photo-to-PBR), exporting OpenUSD `.usda`, MaterialX `.mtlx`, engine packs (`unreal`/`unity`/`godot`/`all`), `.glb`, EXR, and `--html` viewer at square or non-square `width`/`height` (`64..8192`)
 3. `rugor_eval` — Audit seamlessness & PBR physics, with `autofix: true` DSL repair
 4. `rugor_preview` — Render raytraced studio material ball (with clearcoat & emissive), 2×2 tiled sheet, and 6/8-channel contact sheet
 5. `rugor_patch` — Semantically patch `<node>.<param>`, `res`, `width`/`height`, `seed`, or `output.*` without regenerating the full graph

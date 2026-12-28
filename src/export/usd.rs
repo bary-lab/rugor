@@ -195,6 +195,12 @@ pub fn encode_usda(maps: &PbrMaps, ext: &str) -> String {
             "                custom float inputs:anisotropy.connect = <{mat_path}/TexAnisotropy.outputs:r>"
         );
     }
+    if maps.subsurface.is_some() {
+        let _ = writeln!(
+            out,
+            "                custom float inputs:subsurface.connect = <{mat_path}/TexSubsurface.outputs:r>"
+        );
+    }
     out.push_str("                int inputs:useSpecularWorkflow = 0\n");
     out.push_str("                token outputs:surface\n");
     out.push_str("            }\n\n");
@@ -248,6 +254,9 @@ pub fn encode_usda(maps: &PbrMaps, ext: &str) -> String {
     if maps.anisotropy.is_some() {
         write_tex(&mut out, "TexAnisotropy", "anisotropy", "raw", false, false);
     }
+    if maps.subsurface.is_some() {
+        write_tex(&mut out, "TexSubsurface", "subsurface", "raw", false, false);
+    }
 
     out.push_str("        }\n");
     out.push_str("    }\n");
@@ -285,6 +294,11 @@ mod tests {
             bent_normal: None,
             anisotropy: if extended {
                 Some(ScalarBuf::new(64, 64, 0.75))
+            } else {
+                None
+            },
+            subsurface: if extended {
+                Some(ScalarBuf::new(64, 64, 0.5))
             } else {
                 None
             },
@@ -346,8 +360,10 @@ mod tests {
         assert!(ext.contains("@./brushed_titanium_emissive.exr@"));
         assert!(ext.contains("@./brushed_titanium_clearcoat.exr@"));
         assert!(ext.contains("@./brushed_titanium_anisotropy.exr@"));
+        assert!(ext.contains("@./brushed_titanium_subsurface.exr@"));
         assert!(ext.contains("inputs:emissiveColor.connect"));
         assert!(ext.contains("inputs:clearcoat.connect"));
         assert!(ext.contains("inputs:anisotropy.connect"));
+        assert!(ext.contains("inputs:subsurface.connect"));
     }
 }

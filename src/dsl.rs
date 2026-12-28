@@ -77,6 +77,7 @@ pub struct PbrOutputRefs {
     pub clearcoat: Option<String>,
     pub bent_normal: Option<String>,
     pub anisotropy: Option<String>,
+    pub subsurface: Option<String>,
 }
 
 impl NodeDef {
@@ -212,6 +213,11 @@ impl MaterialGraph {
         {
             return Err(format!("output.anisotropy references unknown node '{an}'"));
         }
+        if let Some(ref sss) = self.output.subsurface
+            && !id_to_idx.contains_key(sss.as_str())
+        {
+            return Err(format!("output.subsurface references unknown node '{sss}'"));
+        }
 
         // DFS topological sort with cycle detection
         let n = self.nodes.len();
@@ -314,6 +320,9 @@ impl MaterialGraph {
         if let Some(ref an) = self.output.anisotropy {
             let _ = writeln!(out, "    anisotropy: {an}");
         }
+        if let Some(ref sss) = self.output.subsurface {
+            let _ = writeln!(out, "    subsurface: {sss}");
+        }
         out.push_str("  }\n");
         out.push_str("}\n");
         out
@@ -406,6 +415,13 @@ impl MaterialGraph {
                         Some(v.to_string())
                     };
                 }
+                "subsurface" | "sss" | "thickness" => {
+                    self.output.subsurface = if v.eq_ignore_ascii_case("none") {
+                        None
+                    } else {
+                        Some(v.to_string())
+                    };
+                }
                 _ => return Err(format!("unknown output channel '{ch}'")),
             }
             self.topo_order()?;
@@ -450,6 +466,9 @@ impl MaterialGraph {
         if let Some(ref an) = self.output.anisotropy {
             stack.push(an.clone());
         }
+        if let Some(ref sss) = self.output.subsurface {
+            stack.push(sss.clone());
+        }
         while let Some(id) = stack.pop() {
             if live.insert(id.clone())
                 && let Some(node) = self.node(&id)
@@ -461,6 +480,101 @@ impl MaterialGraph {
         }
         live
     }
+
+    /// Static DAG diagnostic summary (depth, op histogram, token estimate, channels, working memory)
+    /// without running texture evaluation.
+    pub fn inspect_stats(&self, dims_override: Option<(u32, u32)>) -> Result<GraphStats, String> {
+        let order = self.topo_order()?;
+        let live = self.live_nodes();
+        let (w, h) = dims_override.unwrap_or((self.width, self.height));
+
+        let mut depth_map: HashMap<&str, usize> = HashMap::with_capacity(self.nodes.len());
+        let mut max_depth = 0usize;
+        let mut op_counts: HashMap<String, usize> = HashMap::new();
+        for &idx in &order {
+            let node = &self.nodes[idx];
+            *op_counts.entry(node.op.clone()).or_insert(0) += 1;
+            let d = node
+                .input_refs()
+                .into_iter()
+                .filter_map(|dep| depth_map.get(dep).copied())
+                .max()
+                .map(|m| m + 1)
+                .unwrap_or(1);
+            depth_map.insert(node.id.as_str(), d);
+            if live.contains(&node.id) && d > max_depth {
+                max_depth = d;
+            }
+        }
+        let mut op_histogram: Vec<(String, usize)> = op_counts.into_iter().collect();
+        op_histogram.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut channels = vec![
+            "albedo".to_string(),
+            "normal".to_string(),
+            "roughness".to_string(),
+            "metallic".to_string(),
+            "height".to_string(),
+            "ao".to_string(),
+        ];
+        if self.output.emissive.is_some() {
+            channels.push("emissive".to_string());
+        }
+        if self.output.clearcoat.is_some() {
+            channels.push("clearcoat".to_string());
+        }
+        if self.output.bent_normal.is_some() {
+            channels.push("bent_normal".to_string());
+        }
+        if self.output.anisotropy.is_some() {
+            channels.push("anisotropy".to_string());
+        }
+        if self.output.subsurface.is_some() {
+            channels.push("subsurface".to_string());
+        }
+
+        // Estimate working memory:
+        // - CPU holds live intermediate buffers + final PBR channels (~4 bytes scalar / 16 bytes color per pixel)
+        // - GPU pools live buffers via topological liveness (~4-6 scalar + 3-4 f16-RGBA + staging)
+        let px = (w as f64) * (h as f64);
+        let mb = 1024.0 * 1024.0;
+        let active_n = live.len().max(1);
+        let est_cpu_mb = px * (active_n as f64 * 6.5 + channels.len() as f64 * 7.0) / mb;
+        let est_gpu_mb = px * ((active_n.min(8) as f64) * 5.5 + (channels.len() as f64) * 6.0) / mb;
+
+        Ok(GraphStats {
+            material: self.name.clone(),
+            width: w,
+            height: h,
+            normal_format: self.normal_format.as_str().to_string(),
+            seed: self.seed,
+            total_nodes: self.nodes.len(),
+            live_nodes: live.len(),
+            dag_depth: max_depth,
+            estimated_tokens: self.estimated_tokens(),
+            channels,
+            op_histogram,
+            est_cpu_mem_mb: (est_cpu_mb * 100.0).round() / 100.0,
+            est_gpu_mem_mb: (est_gpu_mb * 100.0).round() / 100.0,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GraphStats {
+    pub material: String,
+    pub width: u32,
+    pub height: u32,
+    pub normal_format: String,
+    pub seed: u32,
+    pub total_nodes: usize,
+    pub live_nodes: usize,
+    pub dag_depth: usize,
+    pub estimated_tokens: usize,
+    pub channels: Vec<String>,
+    pub op_histogram: Vec<(String, usize)>,
+    pub est_cpu_mem_mb: f64,
+    pub est_gpu_mem_mb: f64,
 }
 
 pub fn estimate_tokens(text: &str) -> usize {
@@ -508,6 +622,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "height_to_normal"
             | "height_to_ao"
             | "height_to_bent_normal"
+            | "height_to_thickness"
             | "curvature"
             | "weathering"
             | "blend"
@@ -555,6 +670,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("height_to_normal", "pbr", "src, strength, kernel(sobel|scharr), format(opengl|directx)"),
         ("height_to_ao", "pbr", "src, radius, directions, steps, strength, bias"),
         ("height_to_bent_normal", "pbr", "src, radius, directions, steps, strength, bias, format(opengl|directx)"),
+        ("height_to_thickness", "pbr", "src, radius, directions, steps, strength, bias, invert (subsurface thickness baker)"),
         ("curvature", "pbr", "src, radius, intensity, mode(laplacian|convex|cavity|edge_wear)"),
         ("weathering", "pbr", "kind(moss|rust|water|dust), height, ao, curv, amount, seed"),
         ("blend", "composite", "a, b, mask, opacity, mode(mix|add|sub|mul|screen|overlay|min|max|height_blend|soft_light), contrast"),
@@ -922,6 +1038,7 @@ impl DslParser {
         let mut clearcoat = None;
         let mut bent_normal = None;
         let mut anisotropy = None;
+        let mut subsurface = None;
         let mut closed = false;
 
         while let Some(tok) = self.peek() {
@@ -953,6 +1070,7 @@ impl DslParser {
                 "clearcoat" | "coat" => clearcoat = Some(node_ref),
                 "bent_normal" => bent_normal = Some(node_ref),
                 "anisotropy" => anisotropy = Some(node_ref),
+                "subsurface" | "sss" | "thickness" => subsurface = Some(node_ref),
                 other => return Err(format!("unknown output channel '{other}'")),
             }
         }
@@ -971,6 +1089,7 @@ impl DslParser {
             clearcoat,
             bent_normal,
             anisotropy,
+            subsurface,
         })
     }
 
@@ -1246,6 +1365,7 @@ mod tests {
         assert!(is_known_op("stochastic_tile"));
         assert!(is_known_op("delight"));
         assert!(is_known_op("spline_stroke"));
-        assert_eq!(all_op_specs().len(), 42);
+        assert!(is_known_op("height_to_thickness"));
+        assert_eq!(all_op_specs().len(), 43);
     }
 }

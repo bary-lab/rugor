@@ -231,6 +231,8 @@ pub struct PbrMaps {
     pub bent_normal: Option<ColorBuf>,
     /// Optional linear anisotropy intensity map [0, 1] (for brushed metals, carbon weave, vinyl grooves).
     pub anisotropy: Option<ScalarBuf>,
+    /// Optional linear subsurface scattering / thickness weight map [0, 1] (marble, jade, wax, foliage, ceramics).
+    pub subsurface: Option<ScalarBuf>,
     /// Execution backend name ("gpu-metal", "gpu-vulkan", "cpu-simd", etc.)
     pub backend: String,
     /// Total synthesis time (compute + readback) in milliseconds.

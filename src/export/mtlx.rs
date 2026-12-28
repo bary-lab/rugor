@@ -87,6 +87,12 @@ pub fn encode_mtlx(maps: &PbrMaps, ext: &str) -> String {
             "    <tiledimage name=\"img_anisotropy\" type=\"float\">\n      <input name=\"file\" type=\"filename\" value=\"{id}_anisotropy.{e}\" colorspace=\"none\" />\n    </tiledimage>"
         );
     }
+    if maps.subsurface.is_some() {
+        let _ = writeln!(
+            out,
+            "    <tiledimage name=\"img_subsurface\" type=\"float\">\n      <input name=\"file\" type=\"filename\" value=\"{id}_subsurface.{e}\" colorspace=\"none\" />\n    </tiledimage>"
+        );
+    }
 
     // NodeGraph output ports
     out.push_str("    <output name=\"out_albedo\" type=\"color3\" nodename=\"img_albedo\" />\n");
@@ -106,6 +112,9 @@ pub fn encode_mtlx(maps: &PbrMaps, ext: &str) -> String {
     }
     if maps.anisotropy.is_some() {
         out.push_str("    <output name=\"out_anisotropy\" type=\"float\" nodename=\"img_anisotropy\" />\n");
+    }
+    if maps.subsurface.is_some() {
+        out.push_str("    <output name=\"out_subsurface\" type=\"float\" nodename=\"img_subsurface\" />\n");
     }
     out.push_str("  </nodegraph>\n");
 
@@ -148,6 +157,12 @@ pub fn encode_mtlx(maps: &PbrMaps, ext: &str) -> String {
             "    <input name=\"specular_roughness_anisotropy\" type=\"float\" nodegraph=\"NG_{id}\" output=\"out_anisotropy\" />"
         );
     }
+    if maps.subsurface.is_some() {
+        let _ = writeln!(
+            out,
+            "    <input name=\"subsurface_weight\" type=\"float\" nodegraph=\"NG_{id}\" output=\"out_subsurface\" />"
+        );
+    }
     out.push_str("  </open_pbr_surface>\n");
 
     // 3. Companion Autodesk Standard Surface shader (Arnold / Maya / UE5 Interchange compatibility)
@@ -187,6 +202,12 @@ pub fn encode_mtlx(maps: &PbrMaps, ext: &str) -> String {
         let _ = writeln!(
             out,
             "    <input name=\"specular_anisotropy\" type=\"float\" nodegraph=\"NG_{id}\" output=\"out_anisotropy\" />"
+        );
+    }
+    if maps.subsurface.is_some() {
+        let _ = writeln!(
+            out,
+            "    <input name=\"subsurface\" type=\"float\" nodegraph=\"NG_{id}\" output=\"out_subsurface\" />"
         );
     }
     out.push_str("  </standard_surface>\n");
@@ -265,6 +286,7 @@ mod tests {
             clearcoat: Some(ScalarBuf::new(4, 4, 0.9)),
             bent_normal: Some(ColorBuf::new(4, 4, [0.5, 0.5, 1.0, 1.0])),
             anisotropy: Some(ScalarBuf::new(4, 4, 0.7)),
+            subsurface: Some(ScalarBuf::new(4, 4, 0.45)),
             backend: "cpu-simd".to_string(),
             compute_ms: 1.0,
             kernel_ms: 1.0,
@@ -281,6 +303,8 @@ mod tests {
         assert!(xml.contains("img_bent_normal"));
         assert!(xml.contains("img_anisotropy"));
         assert!(xml.contains("specular_roughness_anisotropy"));
+        assert!(xml.contains("img_subsurface"));
+        assert!(xml.contains("subsurface_weight"));
         assert!(xml.contains("coat_weight"));
         assert!(xml.contains("emission_color"));
     }

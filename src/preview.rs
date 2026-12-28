@@ -367,6 +367,25 @@ pub fn render_material_ball_png(maps: &PbrMaps, size: u32) -> Vec<u8> {
                                         total = total.add(V3(em[0], em[1], em[2]).mul(2.6));
                                     }
 
+                                    // Optional Subsurface Scattering (wrap-diffuse + rim backlighting tint for marble/jade/wax/ceramics)
+                                    if let Some(ref sss_buf) = maps.subsurface {
+                                        let sss = sss_buf.sample_bilinear(u, vv).clamp(0.0, 1.0) * (1.0 - met);
+                                        if sss > 1e-3 {
+                                            let scatter_tint = V3(
+                                                (albedo.0 * 1.15 + 0.12).min(1.0),
+                                                (albedo.1 * 0.92 + 0.06).min(1.0),
+                                                (albedo.2 * 0.72 + 0.03).min(1.0),
+                                            );
+                                            let wrap_key = ((n.dot(key_l) + 0.55) / 1.55).clamp(0.0, 1.0);
+                                            let back_rim = (v.dot(rim_l.mul(-1.0)).max(0.0)).powf(2.5) * 0.85
+                                                + (v.dot(key_l.mul(-1.0)).max(0.0)).powf(3.0) * 0.55;
+                                            let sss_contrib = scatter_tint
+                                                .mul3(key_col.mul(wrap_key * 0.28).add(rim_col.mul(back_rim * 0.55)))
+                                                .mul(sss);
+                                            total = total.add(sss_contrib);
+                                        }
+                                    }
+
                                     total
                                 } else if let Some(tp) = t_plane {
                                     // Studio cyclorama matte floor with soft ambient occlusion & key shadow

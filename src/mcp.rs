@@ -422,6 +422,7 @@ fn dispatch_tool(name: &str, args: &JsonValue) -> Result<JsonValue, String> {
                 ("has_clearcoat", JsonValue::b(maps.clearcoat.is_some())),
                 ("has_bent_normal", JsonValue::b(maps.bent_normal.is_some())),
                 ("has_anisotropy", JsonValue::b(maps.anisotropy.is_some())),
+                ("has_subsurface", JsonValue::b(maps.subsurface.is_some())),
                 ("backend", JsonValue::s(maps.backend)),
                 ("compute_ms", JsonValue::n((maps.compute_ms * 100.0).round() / 100.0)),
                 ("export_ms", JsonValue::n((export_ms * 100.0).round() / 100.0)),

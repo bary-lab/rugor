@@ -26,6 +26,7 @@ COMMANDS:
   generate    Evaluate .rgm or --preset and export 6-to-9-ch PBR maps (PNG/EXR/ORM/.glb/.mtlx)
   from-image  Convert ANY PNG photo into seamless 4K PBR maps + .glb/.mtlx/.html (Deliot-Heitz + delight)
   eval        Run deterministic PBR physics & seamless-MSE audit (with optional --autofix)
+  inspect     Static DAG diagnostics (depth, op histogram, tokens, channels, est. CPU/GPU RAM)
   preview     Render Cook-Torrance GGX raytraced studio material ball + 2x2 tiled & contact sheets
   patch       Semantically patch parameters (<node>.<param>=<val>) in a .rgm graph
   bench       Benchmark 1K/2K/4K PBR synthesis speed across GPU & CPU SIMD backends
@@ -175,6 +176,60 @@ fn run() -> Result<(), String> {
         "fmt" => {
             let graph = load_graph(rest)?;
             print!("{}", graph.to_dsl());
+            Ok(())
+        }
+        "inspect" => {
+            let graph = load_graph(rest)?;
+            let dims = parse_dims_flags(rest, &graph)?;
+            let stats = graph.inspect_stats(dims)?;
+            if has_flag(rest, "--json") {
+                let hist = rugor::json::JsonValue::obj(
+                    stats
+                        .op_histogram
+                        .iter()
+                        .map(|(op, cnt)| (op.as_str(), rugor::json::JsonValue::u(*cnt)))
+                        .collect(),
+                );
+                let obj = rugor::json::JsonValue::obj(vec![
+                    ("material", rugor::json::JsonValue::s(stats.material)),
+                    ("width", rugor::json::JsonValue::u(stats.width as usize)),
+                    ("height", rugor::json::JsonValue::u(stats.height as usize)),
+                    ("normal_format", rugor::json::JsonValue::s(stats.normal_format)),
+                    ("seed", rugor::json::JsonValue::u(stats.seed as usize)),
+                    ("total_nodes", rugor::json::JsonValue::u(stats.total_nodes)),
+                    ("live_nodes", rugor::json::JsonValue::u(stats.live_nodes)),
+                    ("dag_depth", rugor::json::JsonValue::u(stats.dag_depth)),
+                    ("estimated_tokens", rugor::json::JsonValue::u(stats.estimated_tokens)),
+                    (
+                        "channels",
+                        rugor::json::JsonValue::arr(
+                            stats.channels.into_iter().map(rugor::json::JsonValue::s).collect(),
+                        ),
+                    ),
+                    ("op_histogram", hist),
+                    ("est_cpu_mem_mb", rugor::json::JsonValue::n(stats.est_cpu_mem_mb)),
+                    ("est_gpu_mem_mb", rugor::json::JsonValue::n(stats.est_gpu_mem_mb)),
+                ]);
+                println!("{}", obj.to_json_pretty());
+            } else {
+                println!(
+                    "Material: {} ({}x{}, normal={}, seed={})",
+                    stats.material, stats.width, stats.height, stats.normal_format, stats.seed
+                );
+                println!(
+                    "  Nodes: {} total ({} live) | DAG Depth: {} | Est. Tokens: ~{}",
+                    stats.total_nodes, stats.live_nodes, stats.dag_depth, stats.estimated_tokens
+                );
+                println!("  Channels ({}): {}", stats.channels.len(), stats.channels.join(", "));
+                println!(
+                    "  Est. Working Memory: GPU ~{:.2} MB | CPU ~{:.2} MB",
+                    stats.est_gpu_mem_mb, stats.est_cpu_mem_mb
+                );
+                println!("  Op Histogram:");
+                for (op, cnt) in &stats.op_histogram {
+                    println!("    {:<22} {}", op, cnt);
+                }
+            }
             Ok(())
         }
         "generate" => {

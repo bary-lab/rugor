@@ -1015,3 +1015,122 @@ fn test_spline_stroke_anisotropy_parity_and_usd_export() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_height_to_thickness_subsurface_and_cli_inspect() {
+    let dsl = r#"material "carved_jade_sss" {
+  res: 128
+  normal_format: opengl
+  seed: 88
+
+  cells = voronoi(scale=5, jitter=0.85, mode=f2_f1)
+  veins = fbm(mode=simplex, scale=6, octaves=4, gain=0.55)
+  height = blend(a=cells, b=veins, mode=mix, opacity=0.35)
+  normal = height_to_normal(src=height, strength=3.0, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.035, directions=10, steps=6, strength=1.1)
+  sss = height_to_thickness(src=height, radius=0.05, directions=10, steps=6, strength=1.4, invert=1)
+  albedo = color_ramp(src=height, stops=[0.0:#2c5e4b, 0.5:#4c8c6e, 1.0:#8cc4a2])
+  roughness = levels(src=height, in_low=0.0, in_high=1.0, out_low=0.28, out_high=0.14)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+    subsurface: sss
+  }
+}
+"#;
+
+    let g = parse_rgm(dsl).expect("parse carved_jade_sss");
+    let g_rt = parse_rgm(&g.to_dsl()).expect("roundtrip subsurface DSL");
+    assert_eq!(g_rt.output.subsurface.as_deref(), Some("sss"));
+
+    let stats = g_rt.inspect_stats(Some((2048, 2048))).expect("inspect_stats");
+    assert_eq!(stats.total_nodes, 9);
+    assert_eq!(stats.live_nodes, 9);
+    assert!(stats.dag_depth >= 3);
+    assert_eq!(stats.channels.len(), 7);
+    assert!(stats.channels.iter().any(|c| c == "subsurface"));
+    assert!(stats.est_gpu_mem_mb > 10.0 && stats.est_cpu_mem_mb > stats.est_gpu_mem_mb);
+
+    let cpu = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu sss eval");
+    assert!(cpu.subsurface.is_some());
+    let audit = audit_pbr_maps(&cpu);
+    assert!(
+        audit.passed && audit.score == 100,
+        "subsurface jade audit failed: {}/100 {:?}",
+        audit.score,
+        audit.issues
+    );
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g_rt, Some(128), EvalBackend::Gpu).expect("gpu sss eval");
+        let sss_mae = cpu
+            .subsurface
+            .as_ref()
+            .unwrap()
+            .data
+            .iter()
+            .zip(gpu.subsurface.as_ref().unwrap().data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / cpu.subsurface.as_ref().unwrap().data.len() as f32;
+        assert!(sss_mae < 0.015, "height_to_thickness CPU/GPU drift: {sss_mae:.5}");
+    }
+
+    // Raytraced SSS material ball PNG renders cleanly
+    let ball = render_material_ball_png(&cpu, 128);
+    assert_eq!(&ball[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    // Export PNG + EXR + MaterialX + OpenUSD
+    let tmp_dir = std::env::temp_dir().join("rugor_test_v141_sss");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let opts = ExportOptions {
+        png: true,
+        exr: true,
+        orm: true,
+        pack: PackTarget::Unreal,
+        glb: false,
+        glb_max_res: 128,
+        html: false,
+        mtlx: true,
+        usd: true,
+    };
+    export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
+    assert!(tmp_dir.join("carved_jade_sss_subsurface.png").exists());
+    assert!(tmp_dir.join("carved_jade_sss_subsurface.exr").exists());
+    let mtlx = fs::read_to_string(tmp_dir.join("carved_jade_sss.mtlx")).unwrap();
+    assert!(mtlx.contains("subsurface_weight"));
+    let usda = fs::read_to_string(tmp_dir.join("carved_jade_sss.usda")).unwrap();
+    assert!(usda.contains("@./carved_jade_sss_subsurface.png@"));
+
+    // Verify `rugor inspect` CLI binary on a real .rgm file (--json & human text)
+    let rgm_path = tmp_dir.join("jade.rgm");
+    fs::write(&rgm_path, dsl).unwrap();
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let out_json = std::process::Command::new(bin)
+        .args(["inspect", rgm_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run rugor inspect --json");
+    assert!(out_json.status.success(), "rugor inspect failed: {:?}", out_json.stderr);
+    let parsed = parse_json(std::str::from_utf8(&out_json.stdout).unwrap()).unwrap();
+    assert_eq!(parsed.get("material").unwrap().as_str(), Some("carved_jade_sss"));
+    assert_eq!(parsed.get("total_nodes").unwrap().as_u64(), Some(9));
+    assert!(parsed.get("dag_depth").unwrap().as_u64().unwrap() >= 3);
+    assert!(parsed.get("op_histogram").unwrap().get("height_to_thickness").is_some());
+
+    let out_txt = std::process::Command::new(bin)
+        .args(["inspect", "--preset", "weathered_brick"])
+        .output()
+        .expect("run rugor inspect --preset");
+    assert!(out_txt.status.success());
+    let txt_str = std::str::from_utf8(&out_txt.stdout).unwrap();
+    assert!(txt_str.contains("DAG Depth:"));
+    assert!(txt_str.contains("Op Histogram:"));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

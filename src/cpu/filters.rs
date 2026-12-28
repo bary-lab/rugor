@@ -755,6 +755,72 @@ pub fn height_to_ao(
     })
 }
 
+/// Multi-Directional Inverted-Height Subsurface Thickness Baker from Height map.
+/// Casts periodic horizon rays on the inverted height shell (`h0 - hs`) so thin protruding ridges/edges
+/// produce low thickness (high subsurface transmission) while thick valleys/slabs remain near `1.0`.
+/// Set `invert = true` to output transmission/subsurface weight directly (`1.0` = thinnest / strongest glow).
+pub fn height_to_thickness(
+    src: &ScalarBuf,
+    radius: f32,
+    directions: u32,
+    steps: u32,
+    strength: f32,
+    bias: f32,
+    invert: bool,
+) -> ScalarBuf {
+    let w = src.width;
+    let h = src.height;
+    let dirs = directions.clamp(4, 24);
+    let stps = steps.clamp(3, 16);
+    let rad_px = (radius.clamp(0.004, 0.15) * w.max(h) as f32).max(2.0);
+    let str_k = strength.clamp(0.1, 4.0);
+    let b = bias.clamp(0.0, 0.25);
+    let height_scale = rad_px * 0.28;
+
+    let mut dir_vecs = Vec::with_capacity(dirs as usize);
+    for d in 0..dirs {
+        let ang = (d as f32 / dirs as f32) * TAU;
+        dir_vecs.push((ang.cos(), ang.sin()));
+    }
+    let mut step_r = Vec::with_capacity(stps as usize);
+    for s in 1..=stps {
+        let t = s as f32 / stps as f32;
+        step_r.push((t * t * rad_px).max(1.0));
+    }
+
+    parallel_rows_scalar(w, h, |x, y| {
+        let h0 = src.data[(y * w + x) as usize];
+        let mut thin_sum = 0.0f32;
+
+        for &(dx, dy) in &dir_vecs {
+            let mut max_sin = 0.0f32;
+            for &r in &step_r {
+                let sx = (x as f32 + dx * r).round() as i32;
+                let sy = (y as f32 + dy * r).round() as i32;
+                let hs = src.get_wrap(sx, sy);
+                // Inverted-height horizon elevation: protruding point (h0 > hs) is thin!
+                let dh = (h0 - hs) * height_scale - b;
+                if dh > 0.0 {
+                    let sin_elev = dh / (dh * dh + r * r).sqrt();
+                    let atten = 1.0 - (r / (rad_px * 1.15)).clamp(0.0, 1.0) * 0.45;
+                    let s_eff = sin_elev * atten;
+                    if s_eff > max_sin {
+                        max_sin = s_eff;
+                    }
+                }
+            }
+            thin_sum += max_sin;
+        }
+        let avg_thin = (thin_sum / dirs as f32) * str_k;
+        let thick = (1.0 - avg_thin).clamp(0.04, 1.0);
+        if invert {
+            (1.0 - thick).clamp(0.0, 1.0)
+        } else {
+            thick
+        }
+    })
+}
+
 /// Multi-Directional Horizon Bent Normal Baker from Height map.
 /// Computes the normalized average unoccluded sky direction in tangent space (OpenGL +Y or DirectX -Y),
 /// eliminating indirect specular light-leaking in Unreal Engine 5 and Unity HDRP.
@@ -2386,5 +2452,27 @@ mod tests {
             "delight should lift shadow dip: orig={orig_center:.4}, after={new_center:.4}"
         );
         assert!(dl.data.iter().all(|p| p[0].is_finite() && (0.0..=1.0).contains(&p[0])));
+    }
+
+    #[test]
+    fn test_height_to_thickness_flat_ridge_pit_and_invert() {
+        let flat = ScalarBuf::new(32, 32, 0.5);
+        let th_flat = height_to_thickness(&flat, 0.08, 8, 6, 1.2, 0.01, false);
+        assert!(th_flat.data.iter().all(|&v| (v - 1.0).abs() < 1e-5));
+
+        // Protruding narrow ridge peak on low slab -> peak must be thin (< 0.7), base remains thick (> 0.95)
+        let mut ridge = ScalarBuf::new(64, 64, 0.1);
+        for y in 29..35 {
+            for x in 29..35 {
+                ridge.data[y * 64 + x] = 0.95;
+            }
+        }
+        let th = height_to_thickness(&ridge, 0.14, 10, 6, 1.6, 0.01, false);
+        let th_inv = height_to_thickness(&ridge, 0.14, 10, 6, 1.6, 0.01, true);
+        let peak_t = th.get_wrap(32, 32);
+        let base_t = th.get_wrap(0, 0);
+        assert!(peak_t < 0.72, "protruding ridge must be thin, got {peak_t}");
+        assert!(base_t > 0.95, "flat base slab must stay thick, got {base_t}");
+        assert!((th_inv.get_wrap(32, 32) - (1.0 - peak_t)).abs() < 1e-5);
     }
 }

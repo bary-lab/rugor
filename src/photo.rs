@@ -220,6 +220,7 @@ pub fn build_photo_to_pbr_graph(image_path: &str, opts: &PhotoToPbrOptions) -> M
             clearcoat: None,
             bent_normal: Some("bent_normal".to_string()),
             anisotropy: None,
+            subsurface: None,
         },
     }
 }

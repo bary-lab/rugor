@@ -107,7 +107,7 @@ pub fn export_pbr_maps(
         let want_godot_gl_nrm = opts.pack == PackTarget::Godot;
 
         // Encode PNG channels in parallel using std::thread::scope!
-        let (alb_b, nrm_b, rgh_b, met_b, hgt_b, ao_b, orm_b, mask_b, nrm_gl_b, emi_b, cc_b, bn_b, an_b) =
+        let (alb_b, nrm_b, rgh_b, met_b, hgt_b, ao_b, orm_b, mask_b, nrm_gl_b, emi_b, cc_b, bn_b, an_b, sss_b) =
             std::thread::scope(|s| -> Result<_, String> {
                 let t_alb = s.spawn(|| {
                     let mut rgb = Vec::with_capacity(n * 3);
@@ -218,6 +218,12 @@ pub fn export_pbr_maps(
                         png::encode_gray8(w, h, &gray)
                     })
                 });
+                let t_sss = s.spawn(|| {
+                    maps.subsurface.as_ref().map(|sss| {
+                        let gray: Vec<u8> = sss.data.iter().map(|&v| f32_to_u8(v)).collect();
+                        png::encode_gray8(w, h, &gray)
+                    })
+                });
 
                 let join_err = |lbl: &str| format!("PNG encoder worker '{lbl}' panicked");
                 Ok((
@@ -234,6 +240,7 @@ pub fn export_pbr_maps(
                     t_cc.join().map_err(|_| join_err("clearcoat"))?,
                     t_bn.join().map_err(|_| join_err("bent_normal"))?,
                     t_an.join().map_err(|_| join_err("anisotropy"))?,
+                    t_sss.join().map_err(|_| join_err("subsurface"))?,
                 ))
             })?;
 
@@ -271,10 +278,13 @@ pub fn export_pbr_maps(
         if let Some(ref an_bytes) = an_b {
             write_file("anisotropy.png", an_bytes)?;
         }
+        if let Some(ref sss_bytes) = sss_b {
+            write_file("subsurface.png", sss_bytes)?;
+        }
     }
 
     if opts.exr {
-        let (alb_e, nrm_e, hgt_e, rgh_e, met_e, ao_e, emi_e, cc_e, bn_e, an_e) =
+        let (alb_e, nrm_e, hgt_e, rgh_e, met_e, ao_e, emi_e, cc_e, bn_e, an_e, sss_e) =
             std::thread::scope(|s| -> Result<_, String> {
                 let t1 = s.spawn(|| exr::encode_exr_rgb_f32(w, h, &maps.albedo.data));
                 let t2 = s.spawn(|| exr::encode_exr_rgb_f32(w, h, &maps.normal.data));
@@ -302,6 +312,11 @@ pub fn export_pbr_maps(
                         .as_ref()
                         .map(|an| exr::encode_exr_scalar_f32(w, h, &an.data))
                 });
+                let t11 = s.spawn(|| {
+                    maps.subsurface
+                        .as_ref()
+                        .map(|sss| exr::encode_exr_scalar_f32(w, h, &sss.data))
+                });
                 let join_err = |lbl: &str| format!("EXR encoder worker '{lbl}' panicked");
                 Ok((
                     t1.join().map_err(|_| join_err("albedo"))?,
@@ -314,6 +329,7 @@ pub fn export_pbr_maps(
                     t8.join().map_err(|_| join_err("clearcoat"))?,
                     t9.join().map_err(|_| join_err("bent_normal"))?,
                     t10.join().map_err(|_| join_err("anisotropy"))?,
+                    t11.join().map_err(|_| join_err("subsurface"))?,
                 ))
             })?;
         for (suffix, bytes) in [
@@ -345,6 +361,11 @@ pub fn export_pbr_maps(
         }
         if let Some(bytes) = an_e {
             let p = out_dir.join(format!("{prefix}_anisotropy.exr"));
+            fs::write(&p, &bytes).map_err(|e| format!("write {} failed: {e}", p.display()))?;
+            files.push(p);
+        }
+        if let Some(bytes) = sss_e {
+            let p = out_dir.join(format!("{prefix}_subsurface.exr"));
             fs::write(&p, &bytes).map_err(|e| format!("write {} failed: {e}", p.display()))?;
             files.push(p);
         }
@@ -394,6 +415,7 @@ pub fn export_pbr_maps(
         ("has_clearcoat", JsonValue::b(maps.clearcoat.is_some())),
         ("has_bent_normal", JsonValue::b(maps.bent_normal.is_some())),
         ("has_anisotropy", JsonValue::b(maps.anisotropy.is_some())),
+        ("has_subsurface", JsonValue::b(maps.subsurface.is_some())),
         ("backend", JsonValue::s(maps.backend.clone())),
         ("compute_ms", JsonValue::n((maps.compute_ms * 100.0).round() / 100.0)),
         (

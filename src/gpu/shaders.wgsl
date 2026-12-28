@@ -1646,3 +1646,41 @@ fn op_spline_stroke(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sf = clamp(P.p0.y, 0.001, 0.15);
     out_s[idx] = clamp(1.0 - smoothstep(hw - sf, hw + sf, sqrt(min_d2)), 0.0, 1.0);
 }
+
+// ---------- Multi-Directional Inverted-Height Subsurface Thickness Baker ----------
+
+@compute @workgroup_size(16, 16)
+fn op_height_to_thickness(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let h0 = in_s0[idx];
+    let dirs = clamp(P.u_extra.x, 4u, 24u);
+    let steps = clamp(P.u_extra.y, 3u, 16u);
+    let inv_flag = P.u_extra.z != 0u;
+    let rad_px = max(clamp(P.p0.x, 0.004, 0.15) * f32(max(P.dims.x, P.dims.y)), 2.0);
+    let str_k = clamp(P.p0.y, 0.1, 4.0);
+    let bias = clamp(P.p0.z, 0.0, 0.25);
+    let h_scale = rad_px * 0.28;
+
+    var thin_sum = 0.0;
+    for (var d = 0u; d < dirs; d = d + 1u) {
+        let ang = (f32(d) / f32(dirs)) * TAU;
+        let dx = cos(ang);
+        let dy = sin(ang);
+        var max_sin = 0.0;
+        for (var s = 1u; s <= steps; s = s + 1u) {
+            let tf = f32(s) / f32(steps);
+            let r = max(tf * tf * rad_px, 1.0);
+            let sx = i32(round(f32(gid.x) + dx * r));
+            let sy = i32(round(f32(gid.y) + dy * r));
+            let dh = (h0 - s0_wrap(sx, sy)) * h_scale - bias;
+            if (dh > 0.0) {
+                let se = (dh / sqrt(dh * dh + r * r)) * (1.0 - clamp(r / (rad_px * 1.15), 0.0, 1.0) * 0.45);
+                max_sin = max(max_sin, se);
+            }
+        }
+        thin_sum += max_sin;
+    }
+    let thick = clamp(1.0 - (thin_sum / f32(dirs)) * str_k, 0.04, 1.0);
+    out_s[idx] = select(thick, clamp(1.0 - thick, 0.0, 1.0), inv_flag);
+}

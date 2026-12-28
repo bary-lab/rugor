@@ -403,6 +403,7 @@ mod tests {
             clearcoat: Some(ScalarBuf::new(32, 16, 0.8)),
             bent_normal: None,
             anisotropy: None,
+            subsurface: None,
             backend: "cpu-simd".to_string(),
             compute_ms: 1.0,
             kernel_ms: 1.0,

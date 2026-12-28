@@ -78,6 +78,10 @@ pub fn evaluate_cpu_dims(
         Some(ref id) => Some(get(id)?.as_scalar()),
         None => None,
     };
+    let subsurface = match graph.output.subsurface {
+        Some(ref id) => Some(get(id)?.as_scalar()),
+        None => None,
+    };
 
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     Ok(PbrMaps {
@@ -95,6 +99,7 @@ pub fn evaluate_cpu_dims(
         clearcoat,
         bent_normal,
         anisotropy,
+        subsurface,
         backend: "cpu-simd".to_string(),
         compute_ms: ms,
         kernel_ms: ms,
@@ -438,6 +443,19 @@ fn eval_node(
             let bias = node.get_f32("bias", 0.02);
             Ok(NodeBuf::Scalar(filters::height_to_ao(
                 &src, radius, dirs, steps, strength, bias,
+            )))
+        }
+        "height_to_thickness" => {
+            let src = req_scalar(node, "src", bufs)?;
+            let radius = node.get_f32("radius", 0.04);
+            let dirs = node.get_u32("directions", 10);
+            let steps = node.get_u32("steps", 8);
+            let strength = node.get_f32("strength", 1.25);
+            let bias = node.get_f32("bias", 0.02);
+            let inv = node.get_f32("invert", 0.0) > 0.5
+                || node.get_str("invert", "false").eq_ignore_ascii_case("true");
+            Ok(NodeBuf::Scalar(filters::height_to_thickness(
+                &src, radius, dirs, steps, strength, bias, inv,
             )))
         }
         "height_to_bent_normal" => {
