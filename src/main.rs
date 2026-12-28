@@ -3,7 +3,7 @@
 
 use rugor::audit::{
     analyze_pbr_histograms, analyze_tiling_repetition, audit_pbr_maps, autofix_graph, diff_pbr_maps,
-    validate_all_presets, validate_path, ValidatePolicy,
+    encode_diff_heatmap_png, validate_all_presets, validate_path, ValidatePolicy,
 };
 use rugor::cpu::profile_cpu_dims;
 use rugor::dsl::{
@@ -13,7 +13,7 @@ use rugor::dsl::{
 };
 use rugor::export::{
     export_pbr_maps, parse_param_sweep_spec, run_batch_dir, run_param_sweep, sanitize_name,
-    ExportOptions, PackTarget,
+    EngineTargets, ExportOptions, PackTarget,
 };
 use rugor::image::NormalFormat;
 use rugor::mix::{
@@ -51,7 +51,7 @@ COMMANDS:
   eval        Deterministic PBR physics & seamless-MSE audit (--autofix)
   inspect     DAG stats + channel dynamic-range quantiles + tiling repetition audit
   graph       Export DAG flowchart as Mermaid or Graphviz DOT (--format mermaid|dot [--optimize])
-  diff        Semantic .rgm diff + optional --res N visual PSNR/MAE & score delta
+  diff        Semantic .rgm diff + optional --res N visual PSNR/MAE & --heatmap <diff.png>
   preview     Cook-Torrance GGX raytraced material ball + 2x2 tiled & contact sheets
   patch       Semantically patch <node>.<param>=<val> in a .rgm graph
   bench       Per-node profiler (--res 512 [--json]) or multi-res 1K/2K/4K/8K benchmark
@@ -67,8 +67,9 @@ OPTIONS:
   -i, --input <file.rgm>   Input .rgm graph         --preset <id>           Built-in preset
   -o, --out <dir>          Output dir (./out)       -r, --res <px|WxH>      Resolution (64..8192)
   --width/--height <px>    Non-square trim sheets   --backend <auto|gpu|cpu> Execution backend
-  --pack <orm|rma|unity|godot|all>                  --normal-format <gl|dx> --normal-16bit
-  --mipmaps  --tile-check  --contact-sheet  --exr   --no-glb  --html  --mtlx  --usda/--usd
+  --pack <orm|rma|unity|godot|all>                  --engine <godot|unity|threejs|all>
+  --normal-format <gl|dx>  --normal-16bit           --mipmaps  --tile-check  --contact-sheet
+  --exr  --no-glb  --html  --mtlx  --usda/--usd
   --obj [--mesh-res 64] [--disp-scale 0.08]         (export displaced 3D relief .obj mesh)
   --stl [--mesh-res 64] [--size-mm 50] [--disp-mm 3.0] [--base-mm 2.0]  (watertight binary .stl solid)
   --variants <N>  --tile/--no-tile  --tileable  --autofix  --write-fixed <f>  --write-rgm <f>  --json
@@ -198,6 +199,10 @@ fn parse_export_options(args: &[String]) -> Result<ExportOptions, String> {
         size_mm: parse_f32_flag(args, "--size-mm", 50.0)?,
         disp_mm: parse_f32_flag(args, "--disp-mm", 3.0)?,
         base_mm: parse_f32_flag(args, "--base-mm", 2.0)?,
+        engine: flag_val(args, "", "--engine")
+            .map(|s| EngineTargets::from_str_name(&s))
+            .transpose()?
+            .unwrap_or(EngineTargets::NONE),
     })
 }
 
@@ -613,11 +618,15 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "diff" => {
+            let heatmap_path = flag_val(rest, "", "--heatmap");
             let mut specs: Vec<String> = Vec::new();
             let mut i = 0;
             while i < rest.len() {
                 let a = rest[i].as_str();
-                if matches!(a, "-r" | "--res" | "--width" | "--height" | "--backend") {
+                if matches!(
+                    a,
+                    "-r" | "--res" | "--width" | "--height" | "--backend" | "--heatmap"
+                ) {
                     i += 2;
                     continue;
                 }
@@ -628,7 +637,7 @@ fn run() -> Result<(), String> {
             }
             if specs.len() < 2 {
                 return Err(
-                    "diff requires two .rgm files or presets: `rugor diff <old.rgm> <new.rgm> [--res 256] [--json]`"
+                    "diff requires two .rgm files or presets: `rugor diff <old.rgm> <new.rgm> [--res 256] [--heatmap <diff.png>] [--json]`"
                         .to_string(),
                 );
             }
@@ -636,11 +645,16 @@ fn run() -> Result<(), String> {
             let new_g = load_graph_spec(&specs[1])?;
             let gdiff = diff_graphs(&old_g, &new_g);
 
-            let dims = parse_dims_flags(rest, &new_g)?;
+            let dims = parse_dims_flags(rest, &new_g)?
+                .or_else(|| heatmap_path.as_ref().map(|_| (256u32, 256u32)));
             let visual = if let Some((w, h)) = dims {
                 let backend = parse_backend(rest)?;
                 let old_maps = evaluate_dims(&old_g, Some((w, h)), backend)?;
                 let new_maps = evaluate_dims(&new_g, Some((w, h)), backend)?;
+                if let Some(ref hm_path) = heatmap_path {
+                    let png_bytes = encode_diff_heatmap_png(&old_maps, &new_maps);
+                    write_file(&PathBuf::from(hm_path), &png_bytes)?;
+                }
                 Some(diff_pbr_maps(&old_maps, &new_maps))
             } else {
                 None
@@ -687,7 +701,7 @@ fn run() -> Result<(), String> {
                     ]),
                     None => rugor::json::JsonValue::Null,
                 };
-                let obj = rugor::json::JsonValue::obj(vec![
+                let mut fields = vec![
                     ("old_material", rugor::json::JsonValue::s(gdiff.old_material)),
                     ("new_material", rugor::json::JsonValue::s(gdiff.new_material)),
                     ("header_changes", str_arr(gdiff.header_changes)),
@@ -699,7 +713,11 @@ fn run() -> Result<(), String> {
                     ("new_tokens", rugor::json::JsonValue::u(gdiff.new_tokens)),
                     ("token_delta", rugor::json::JsonValue::i(gdiff.token_delta as i64)),
                     ("visual", vis_val),
-                ]);
+                ];
+                if let Some(ref hm_path) = heatmap_path {
+                    fields.push(("heatmap", rugor::json::JsonValue::s(hm_path)));
+                }
+                let obj = rugor::json::JsonValue::obj(fields);
                 println!("{}", obj.to_json_pretty());
             } else {
                 println!(
@@ -741,6 +759,9 @@ fn run() -> Result<(), String> {
                             c.channel, c.mae, c.rmse, c.psnr_db
                         );
                     }
+                }
+                if let Some(ref hm_path) = heatmap_path {
+                    println!("  -> Diff heatmap: {hm_path}");
                 }
             }
             Ok(())

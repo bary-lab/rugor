@@ -751,6 +751,84 @@ pub fn diff_pbr_maps(old: &PbrMaps, new: &PbrMaps) -> VisualDiff {
     }
 }
 
+/// Encode a false-color per-pixel PBR material difference heatmap PNG in memory:
+/// - Exact zero delta (`0.0`) -> pure black `(0, 0, 0)`
+/// - Small delta (`0..0.11`) -> black -> cyan `(0, 220, 255)`
+/// - Medium delta (`0.11..0.22`) -> cyan -> yellow `(255, 235, 0)`
+/// - Large delta (`>= 0.22`) -> yellow -> red `(255, 32, 32)`
+///
+/// Takes the per-pixel maximum L1 delta across all 6 core PBR channels (`albedo`, `normal`,
+/// `roughness`, `metallic`, `height`, `ao`) so any single-channel tweak stands out immediately.
+pub fn encode_diff_heatmap_png(old: &PbrMaps, new: &PbrMaps) -> Vec<u8> {
+    let w = new.width;
+    let h = new.height_px;
+    let same_dims = old.width == w && old.height_px == h;
+    let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for y in 0..h {
+        let v = y as f32 / h.max(1) as f32;
+        for x in 0..w {
+            let i = (y * w + x) as usize;
+            let u = x as f32 / w.max(1) as f32;
+            let (oa, on, or, om, oh, oao) = if same_dims {
+                (
+                    old.albedo.data[i],
+                    old.normal.data[i],
+                    old.roughness.data[i],
+                    old.metallic.data[i],
+                    old.height.data[i],
+                    old.ao.data[i],
+                )
+            } else {
+                (
+                    old.albedo.sample_bilinear(u, v),
+                    old.normal.sample_bilinear(u, v),
+                    old.roughness.sample_bilinear(u, v),
+                    old.metallic.sample_bilinear(u, v),
+                    old.height.sample_bilinear(u, v),
+                    old.ao.sample_bilinear(u, v),
+                )
+            };
+            let na = new.albedo.data[i];
+            let nn = new.normal.data[i];
+            let da = ((oa[0] - na[0]).abs() + (oa[1] - na[1]).abs() + (oa[2] - na[2]).abs()) / 3.0;
+            let dn = ((on[0] - nn[0]).abs() + (on[1] - nn[1]).abs() + (on[2] - nn[2]).abs()) / 3.0;
+            let dr = (or - new.roughness.data[i]).abs();
+            let dm = (om - new.metallic.data[i]).abs();
+            let dh = (oh - new.height.data[i]).abs();
+            let dao = (oao - new.ao.data[i]).abs();
+            let delta = da.max(dn).max(dr).max(dm).max(dh).max(dao);
+
+            let (r, g, b) = if delta <= 1e-6 {
+                (0u8, 0u8, 0u8)
+            } else {
+                let t = (delta * 3.0).clamp(0.0, 1.0);
+                if t <= 0.3333 {
+                    let s = t / 0.3333;
+                    (0u8, (s * 220.0).round() as u8, (s * 255.0).round() as u8)
+                } else if t <= 0.6667 {
+                    let s = (t - 0.3333) / 0.3334;
+                    (
+                        (s * 255.0).round() as u8,
+                        (220.0 + s * 15.0).round() as u8,
+                        ((1.0 - s) * 255.0).round() as u8,
+                    )
+                } else {
+                    let s = (t - 0.6667) / 0.3333;
+                    (
+                        255u8,
+                        (235.0 * (1.0 - s) + 32.0 * s).round() as u8,
+                        (s * 32.0).round() as u8,
+                    )
+                }
+            };
+            rgb.push(r);
+            rgb.push(g);
+            rgb.push(b);
+        }
+    }
+    crate::export::png::encode_rgb8(w, h, &rgb)
+}
+
 /// Per-channel dynamic range & 256-bin histogram quantile statistics (`p05`, `p50`, `p95`, clip %).
 #[derive(Debug, Clone)]
 pub struct ChannelHistogram {
@@ -1659,5 +1737,38 @@ mod tests {
         assert!(strict_item.violations.iter().any(|v| v.contains("strict histogram clipping")));
         let summary = ValidationSummary::from_items(vec![ok_item, strict_item]);
         assert_eq!((summary.total, summary.passed, summary.failed, summary.all_passed), (2, 1, 1, false));
+    }
+
+    #[test]
+    fn test_diff_heatmap_identical_is_pure_black_and_changed_region_highlights() {
+        let a = clean_maps(16, 16);
+        let id_png = encode_diff_heatmap_png(&a, &a);
+        let id_dec = crate::export::png::decode_png(&id_png).unwrap();
+        assert_eq!((id_dec.width, id_dec.height), (16, 16));
+        assert!(
+            id_dec.rgba.iter().all(|p| p[0] == 0.0 && p[1] == 0.0 && p[2] == 0.0),
+            "identical materials must yield 100% pure-black heatmap pixels"
+        );
+
+        // Perturb only the right half (x >= 8) of roughness/albedo strongly
+        let mut b = a.clone();
+        for y in 0..16usize {
+            for x in 8..16usize {
+                b.roughness.data[y * 16 + x] = 0.95;
+                b.albedo.data[y * 16 + x] = [0.95, 0.1, 0.1, 1.0];
+            }
+        }
+        let diff_png = encode_diff_heatmap_png(&a, &b);
+        let dec = crate::export::png::decode_png(&diff_png).unwrap();
+        for y in 0..16usize {
+            for x in 0..8usize {
+                let p = dec.rgba[y * 16 + x];
+                assert!(p[0] == 0.0 && p[1] == 0.0 && p[2] == 0.0, "unchanged left half must stay black");
+            }
+            for x in 8..16usize {
+                let p = dec.rgba[y * 16 + x];
+                assert!(p[0] > 0.9, "strongly changed right half must highlight red/yellow, got {p:?}");
+            }
+        }
     }
 }

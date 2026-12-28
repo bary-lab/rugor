@@ -2,6 +2,7 @@
 //! - 8/16-bit PNG, OpenEXR float32, multi-engine packed textures (`unreal` ORM / `unity` HDRP MaskMap / `godot` ORM+OpenGL normal)
 //! - Khronos glTF 2.0 `.glb`, zero-CDN interactive HTML5 PBR inspector (`*_viewer.html`), and `manifest.json`.
 
+pub mod engine;
 pub mod exr;
 pub mod glb;
 pub mod html;
@@ -10,6 +11,8 @@ pub mod obj;
 pub mod png;
 pub mod stl;
 pub mod usd;
+
+pub use engine::EngineTargets;
 
 use crate::image::{f32_to_u16, f32_to_u8, linear_to_srgb, ColorBuf, NormalFormat, PbrMaps};
 use crate::json::JsonValue;
@@ -533,6 +536,7 @@ pub struct ExportOptions {
     pub size_mm: f32,
     pub disp_mm: f32,
     pub base_mm: f32,
+    pub engine: EngineTargets,
 }
 
 impl Default for ExportOptions {
@@ -559,6 +563,7 @@ impl Default for ExportOptions {
             size_mm: 50.0,
             disp_mm: 3.0,
             base_mm: 2.0,
+            engine: EngineTargets::NONE,
         }
     }
 }
@@ -813,6 +818,25 @@ pub fn export_pbr_maps(
         );
         let p = out_dir.join(format!("{prefix}_relief.stl"));
         fs::write(&p, &stl_bytes)
+            .map_err(|e| format!("write {} failed: {e}", p.display()))?;
+        files.push(p);
+    }
+
+    if opts.engine.has_godot() {
+        let p = out_dir.join(format!("{prefix}_godot.tres"));
+        fs::write(&p, engine::encode_godot_tres(maps).as_bytes())
+            .map_err(|e| format!("write {} failed: {e}", p.display()))?;
+        files.push(p);
+    }
+    if opts.engine.has_unity() {
+        let p = out_dir.join(format!("{prefix}_unity.mat"));
+        fs::write(&p, engine::encode_unity_mat(maps).as_bytes())
+            .map_err(|e| format!("write {} failed: {e}", p.display()))?;
+        files.push(p);
+    }
+    if opts.engine.has_threejs() {
+        let p = out_dir.join(format!("{prefix}_threejs.mjs"));
+        fs::write(&p, engine::encode_threejs_mjs(maps).as_bytes())
             .map_err(|e| format!("write {} failed: {e}", p.display()))?;
         files.push(p);
     }

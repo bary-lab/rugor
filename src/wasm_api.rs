@@ -400,6 +400,29 @@ pub fn export_displaced_stl_bytes(
     ))
 }
 
+/// Synthesize a `.rgm` DSL and emit a drop-in native game/web engine material file string
+/// (`godot` `.tres` | `unity` `.mat` YAML | `threejs` `.mjs` ES module).
+pub fn export_engine_material_str(dsl: &str, res: u32, engine: &str) -> Result<String, String> {
+    let graph = parse_rgm(dsl)?;
+    let maps = evaluate(&graph, Some(res.clamp(64, 1024)), EvalBackend::Auto)?;
+    crate::export::engine::export_engine_material_str(&maps, engine)
+}
+
+/// Synthesize two `.rgm` DSLs at `res x res` and encode a false-color PBR difference heatmap PNG
+/// (`black=0`, `cyan=minor`, `yellow/red=major`) in memory.
+pub fn diff_dsl_heatmap_png_bytes(
+    old_dsl: &str,
+    new_dsl: &str,
+    res: u32,
+) -> Result<Vec<u8>, String> {
+    let old_g = parse_rgm(old_dsl)?;
+    let new_g = parse_rgm(new_dsl)?;
+    let r = res.clamp(64, 1024);
+    let old_m = evaluate(&old_g, Some(r), EvalBackend::Auto)?;
+    let new_m = evaluate(&new_g, Some(r), EvalBackend::Auto)?;
+    Ok(crate::audit::encode_diff_heatmap_png(&old_m, &new_m))
+}
+
 /// Format a `.rgm` DSL string into canonical form (optionally running CSE+DNE optimization first).
 pub fn format_dsl_str(dsl: &str, optimize: bool) -> Result<String, String> {
     format_dsl(dsl, optimize)
@@ -869,5 +892,27 @@ mod tests {
         let emitted_dsl = match_and_emit_rgm(&png_bytes, 64).unwrap();
         assert!(emitted_dsl.contains("hsl_adjust"));
         assert!(parse_rgm(&emitted_dsl).is_ok());
+    }
+
+    #[test]
+    fn test_wasm_api_engine_material_exports_and_diff_heatmap() {
+        let dsl_a = find_preset("cathedral_stained_glass").unwrap().dsl;
+        let dsl_b = find_preset("weathered_brick").unwrap().dsl;
+
+        let tres = export_engine_material_str(dsl_a, 64, "godot").unwrap();
+        assert!(tres.contains("StandardMaterial3D") && tres.contains("emission_enabled = true"));
+        let mat = export_engine_material_str(dsl_a, 64, "unity").unwrap();
+        assert!(mat.starts_with("%YAML 1.1") && mat.contains("_MaskMap") && mat.contains("_EmissionMap"));
+        let js = export_engine_material_str(dsl_a, 64, "threejs").unwrap();
+        assert!(js.contains("MeshPhysicalMaterial") && js.contains("emissiveMap"));
+        assert!(export_engine_material_str(dsl_a, 64, "unknown").is_err());
+
+        let same_hm = diff_dsl_heatmap_png_bytes(dsl_a, dsl_a, 64).unwrap();
+        let same_dec = png::decode_png(&same_hm).unwrap();
+        assert!(same_dec.rgba.iter().all(|p| p[0] == 0.0 && p[1] == 0.0 && p[2] == 0.0));
+
+        let diff_hm = diff_dsl_heatmap_png_bytes(dsl_a, dsl_b, 64).unwrap();
+        let diff_dec = png::decode_png(&diff_hm).unwrap();
+        assert!(diff_dec.rgba.iter().any(|p| p[0] > 0.5 || p[1] > 0.5));
     }
 }

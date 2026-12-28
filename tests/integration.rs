@@ -5968,3 +5968,126 @@ fn test_cli_match_emit_rgm_auto_tinted_recompiles_and_matches_photo_color() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_cli_build_engine_godot_unity_threejs_all_end_to_end() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp = std::env::temp_dir().join(format!("rugor_engine_v1443_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let st = std::process::Command::new(bin)
+        .args([
+            "build",
+            "--preset",
+            "cathedral_stained_glass",
+            "-r",
+            "64",
+            "--pack",
+            "unity",
+            "--engine",
+            "all",
+            "--no-glb",
+            "--backend",
+            "cpu",
+            "-o",
+            tmp.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run rugor build --engine all");
+    assert!(
+        st.status.success(),
+        "CLI --engine all failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+
+    // Verify packed Unity MaskMap + all 3 native engine material assets exist and bind extended channels
+    assert!(tmp.join("packed_maskmap.png").exists());
+
+    let godot = fs::read_to_string(tmp.join("cathedral_stained_glass_godot.tres"))
+        .expect("read _godot.tres");
+    assert!(godot.starts_with("[gd_resource type=\"StandardMaterial3D\""));
+    assert!(godot.contains("albedo_texture = ExtResource(\"1\")"));
+    assert!(godot.contains("normal_enabled = true"));
+    assert!(godot.contains("emission_enabled = true"));
+    assert!(godot.contains("clearcoat_enabled = true"));
+
+    let unity = fs::read_to_string(tmp.join("cathedral_stained_glass_unity.mat"))
+        .expect("read _unity.mat");
+    assert!(unity.starts_with("%YAML 1.1"));
+    assert!(unity.contains("- _BaseMap: # cathedral_stained_glass_albedo.png"));
+    assert!(unity.contains("- _BumpMap: # cathedral_stained_glass_normal.png"));
+    assert!(unity.contains("- _MaskMap: # packed_maskmap.png"));
+    assert!(unity.contains("- _ParallaxMap: # cathedral_stained_glass_height.png"));
+    assert!(unity.contains("- _EmissionMap: # cathedral_stained_glass_emissive.png"));
+    assert!(unity.contains("- _ClearCoatMap: # cathedral_stained_glass_clearcoat.png"));
+
+    let threejs = fs::read_to_string(tmp.join("cathedral_stained_glass_threejs.mjs"))
+        .expect("read _threejs.mjs");
+    assert!(threejs.contains("import * as THREE from 'three';"));
+    assert!(threejs.contains("new THREE.MeshPhysicalMaterial({"));
+    assert!(threejs.contains("clearcoatMap: loadTex('cathedral_stained_glass_clearcoat.png')"));
+    assert!(threejs.contains("emissiveMap: loadTex('cathedral_stained_glass_emissive.png', true)"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_cli_diff_heatmap_identical_vs_perturbed_end_to_end() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp = std::env::temp_dir().join(format!("rugor_diff_hm_v1443_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Identical preset -> pure black heatmap PNG (every RGB byte == 0)
+    let hm_same = tmp.join("same_diff.png");
+    let out1 = std::process::Command::new(bin)
+        .args([
+            "diff",
+            "weathered_brick",
+            "weathered_brick",
+            "--res",
+            "64",
+            "--heatmap",
+            hm_same.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run rugor diff identical --heatmap");
+    assert!(out1.status.success(), "diff same failed: {}", String::from_utf8_lossy(&out1.stderr));
+    let j1 = parse_json(&String::from_utf8_lossy(&out1.stdout)).unwrap();
+    assert_eq!(j1.get("heatmap").unwrap().as_str(), hm_same.to_str());
+    let dec1 = rugor::export::png::decode_png(&fs::read(&hm_same).unwrap()).unwrap();
+    assert_eq!((dec1.width, dec1.height), (64, 64));
+    assert!(
+        dec1.rgba.iter().all(|p| p[0] == 0.0 && p[1] == 0.0 && p[2] == 0.0),
+        "identical diff heatmap must be pure black"
+    );
+
+    // 2. Two distinct materials -> vivid non-black heatmap PNG
+    let hm_diff = tmp.join("changed_diff.png");
+    let out2 = std::process::Command::new(bin)
+        .args([
+            "diff",
+            "weathered_brick",
+            "moroccan_zellige_mosaic",
+            "--res",
+            "64",
+            "--heatmap",
+            hm_diff.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run rugor diff changed --heatmap");
+    assert!(out2.status.success(), "diff changed failed: {}", String::from_utf8_lossy(&out2.stderr));
+    let dec2 = rugor::export::png::decode_png(&fs::read(&hm_diff).unwrap()).unwrap();
+    assert_eq!((dec2.width, dec2.height), (64, 64));
+    let bright = dec2
+        .rgba
+        .iter()
+        .filter(|p| p[0] > 0.5 || p[1] > 0.5 || p[2] > 0.5)
+        .count();
+    assert!(bright > 500, "distinct materials must produce substantial bright heatmap regions, got {bright}");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
