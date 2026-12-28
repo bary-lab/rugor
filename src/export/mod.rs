@@ -254,6 +254,7 @@ pub struct ExportOptions {
     pub usd: bool,
     pub normal_16bit: bool,
     pub normal_format: Option<NormalFormat>,
+    pub mipmaps: bool,
 }
 
 impl Default for ExportOptions {
@@ -270,6 +271,7 @@ impl Default for ExportOptions {
             usd: false,
             normal_16bit: false,
             normal_format: None,
+            mipmaps: false,
         }
     }
 }
@@ -601,6 +603,60 @@ pub fn export_pbr_maps(
         fs::write(&p, usda_str.as_bytes())
             .map_err(|e| format!("write {} failed: {e}", p.display()))?;
         files.push(p);
+    }
+
+    if opts.mipmaps {
+        let mip_dir = out_dir.join("mipmaps");
+        fs::create_dir_all(&mip_dir).map_err(|e| format!("create mipmaps dir failed: {e}"))?;
+        let chain = crate::mipmap::generate_pbr_mipmaps(maps, None);
+        for mip in &chain {
+            let mw = mip.width;
+            let mh = mip.height;
+            let mn = (mw as usize) * (mh as usize);
+            let lvl = mip.level;
+
+            let mut alb_rgb = Vec::with_capacity(mn * 3);
+            for p in &mip.albedo.data {
+                alb_rgb.push(f32_to_u8(linear_to_srgb(p[0])));
+                alb_rgb.push(f32_to_u8(linear_to_srgb(p[1])));
+                alb_rgb.push(f32_to_u8(linear_to_srgb(p[2])));
+            }
+            let alb_png = png::encode_rgb8(mw, mh, &alb_rgb);
+            let nrm_png = encode_normal_buf_png(&mip.normal, flip_normal_y, opts.normal_16bit);
+            let rgh_png = png::encode_gray8(
+                mw,
+                mh,
+                &mip.roughness.data.iter().map(|&v| f32_to_u8(v)).collect::<Vec<u8>>(),
+            );
+            let met_png = png::encode_gray8(
+                mw,
+                mh,
+                &mip.metallic.data.iter().map(|&v| f32_to_u8(v)).collect::<Vec<u8>>(),
+            );
+            let hgt_png = png::encode_gray16(
+                mw,
+                mh,
+                &mip.height_map.data.iter().map(|&v| f32_to_u16(v)).collect::<Vec<u16>>(),
+            );
+            let ao_png = png::encode_gray8(
+                mw,
+                mh,
+                &mip.ao.data.iter().map(|&v| f32_to_u8(v)).collect::<Vec<u8>>(),
+            );
+
+            for (ch, bytes) in [
+                ("albedo", alb_png),
+                ("normal", nrm_png),
+                ("roughness", rgh_png),
+                ("metallic", met_png),
+                ("height", hgt_png),
+                ("ao", ao_png),
+            ] {
+                let p = mip_dir.join(format!("mip{lvl}_{ch}.png"));
+                fs::write(&p, &bytes).map_err(|e| format!("write {} failed: {e}", p.display()))?;
+                files.push(p);
+            }
+        }
     }
 
     // Write manifest.json

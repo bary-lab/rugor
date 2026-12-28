@@ -632,6 +632,93 @@ pub const PRESETS: &[PresetInfo] = &[
 }
 "#,
     },
+    PresetInfo {
+        id: "perforated_brushed_aluminum",
+        category: "metal",
+        summary: "Industrial CNC-punched acoustic brushed aluminum sheet combining halftone circular perforations, exact EDT/JFA distance countersink chamfers, SIGGRAPH gabor_noise anisotropic brushing, and micro-scratches.",
+        dsl: r#"material "perforated_brushed_aluminum" {
+  res: 1024
+  normal_format: opengl
+  seed: 1614
+
+  holes = halftone(cells=14, shape=circle, angle=0, softness=0.04, density=0.42)
+  hole_rim = distance(src=holes, threshold=0.5, max_dist=0.075, mode=outside)
+  metal_mask = invert(src=holes)
+  brush = gabor_noise(freq=24, angle=0, anisotropy=0.9, density=4, seed=19)
+  wear = scratches(count=36, length=0.22, width=0.004, angle=14, jitter=0.35, curvature=0.22, seed=43)
+
+  surf_h = blend(a=brush, b=wear, mode=sub, opacity=0.14)
+  height = blend(a=hole_rim, b=surf_h, mode=mul, opacity=0.82)
+
+  alu_col = color_ramp(src=brush, stops=[0.0:#c6ccd4, 0.5:#dce1e8, 1.0:#eef2f6])
+  hole_col = color(#3e434a)
+  albedo = blend(a=hole_col, b=alu_col, mask=metal_mask, mode=mix, opacity=1.0)
+
+  normal = height_to_normal(src=height, strength=3.6, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.025, directions=10, steps=6, strength=1.15)
+  r_alu = levels(src=wear, in_low=0.0, in_high=1.0, out_low=0.24, out_high=0.46)
+  r_hole = constant(0.88)
+  roughness = blend(a=r_hole, b=r_alu, mask=metal_mask, mode=mix, opacity=1.0)
+  metallic = levels(src=metal_mask, in_low=0.0, in_high=1.0, out_low=0.0, out_high=0.95)
+  anisotropy = levels(src=metal_mask, in_low=0.0, in_high=1.0, out_low=0.0, out_high=0.84)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+    anisotropy: anisotropy
+  }
+}
+"#,
+    },
+    PresetInfo {
+        id: "mossy_cobblestone_paving",
+        category: "stone",
+        summary: "Old-town cobblestone paving uniting Voronoi cells, exact periodic distance doming, physical height_blend crevice moss growth, and 4-scale curvature_ms worn stone crowns.",
+        dsl: r#"material "mossy_cobblestone_paving" {
+  res: 1024
+  normal_format: opengl
+  seed: 1714
+
+  cells = voronoi(scale=6, jitter=0.82, mode=f2_f1, seed=17)
+  stone_mask = histogram_scan(src=cells, position=0.16, contrast=0.72)
+  stone_dome = distance(src=stone_mask, threshold=0.5, max_dist=0.16, mode=inside)
+  stone_grain = fbm(mode=simplex, scale=14, octaves=4, gain=0.55, seed=23)
+  stone_h = blend(a=stone_dome, b=stone_grain, mode=overlay, opacity=0.22)
+
+  moss_h = fbm(mode=simplex, scale=10, octaves=4, gain=0.58, seed=41)
+  moss_mask = fbm(mode=perlin, scale=3, octaves=3, gain=0.5, seed=59)
+
+  height = height_blend(a=stone_h, b=moss_h, ha=stone_h, hb=moss_h, mask=moss_mask, contrast=0.84)
+  crown_wear = curvature_ms(src=stone_h, radius=0.015, strength=1.6, mode=convex)
+
+  stone_base = color_ramp(src=stone_h, stops=[0.0:#4d4a46, 0.5:#76716a, 1.0:#9e988f])
+  crown_tint = color(#b5afa5)
+  stone_col = blend(a=stone_base, b=crown_tint, mask=crown_wear, mode=mix, opacity=0.35)
+  moss_col = color_ramp(src=moss_h, stops=[0.0:#3b522e, 0.5:#54733c, 1.0:#74944e])
+  albedo = height_blend(a=stone_col, b=moss_col, ha=stone_h, hb=moss_h, mask=moss_mask, contrast=0.84)
+
+  normal = height_to_normal(src=height, strength=4.2, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.03, directions=10, steps=6, strength=1.2)
+  r_stone = levels(src=crown_wear, in_low=0.0, in_high=1.0, out_low=0.76, out_high=0.38)
+  r_moss = constant(0.88)
+  roughness = height_blend(a=r_stone, b=r_moss, ha=stone_h, hb=moss_h, mask=moss_mask, contrast=0.84)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#,
+    },
 ];
 
 pub fn find_preset(name: &str) -> Option<&'static PresetInfo> {

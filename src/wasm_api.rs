@@ -4,9 +4,10 @@
 
 use crate::audit::{analyze_pbr_histograms, audit_pbr_maps, diff_pbr_maps};
 use crate::dsl::{diff_graphs, parse_rgm};
-use crate::export::{encode_normal_png, encode_packed_png, glb, mtlx, usd, PackFormat};
-use crate::image::NormalFormat;
+use crate::export::{encode_normal_buf_png, encode_normal_png, encode_packed_png, glb, mtlx, png, usd, PackFormat};
+use crate::image::{f32_to_u16, f32_to_u8, linear_to_srgb, NormalFormat};
 use crate::json::JsonValue;
+use crate::mipmap::generate_pbr_mipmaps;
 use crate::preview::render_material_ball_png;
 use crate::{evaluate, EvalBackend};
 
@@ -209,6 +210,70 @@ pub fn export_normal_png_bytes(
     Ok(encode_normal_png(&maps, target, normal_16bit))
 }
 
+/// Synthesize a `.rgm` DSL and encode a specific physically-based PBR mipmap level PNG in memory
+/// (linear-light sRGB albedo, unit-renormalized normals, and Toksvig anti-aliased roughness).
+pub fn export_mipmap_png_bytes(
+    dsl: &str,
+    res: u32,
+    level: usize,
+    channel: &str,
+    normal_format: Option<&str>,
+    normal_16bit: bool,
+) -> Result<Vec<u8>, String> {
+    let graph = parse_rgm(dsl)?;
+    let maps = evaluate(&graph, Some(res.clamp(64, 2048)), EvalBackend::Auto)?;
+    let target_nf = match normal_format {
+        Some(s) => NormalFormat::from_str_name(s)
+            .ok_or_else(|| format!("unknown normal_format '{s}' (expected gl|dx)"))?,
+        None => maps.normal_format,
+    };
+    let chain = generate_pbr_mipmaps(&maps, Some(level + 1));
+    let mip = chain
+        .get(level)
+        .ok_or_else(|| format!("mip level {level} out of range (max {})", chain.len() - 1))?;
+    let w = mip.width;
+    let h = mip.height;
+    match channel.trim().to_ascii_lowercase().as_str() {
+        "albedo" => {
+            let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+            for p in &mip.albedo.data {
+                rgb.push(f32_to_u8(linear_to_srgb(p[0])));
+                rgb.push(f32_to_u8(linear_to_srgb(p[1])));
+                rgb.push(f32_to_u8(linear_to_srgb(p[2])));
+            }
+            Ok(png::encode_rgb8(w, h, &rgb))
+        }
+        "normal" => Ok(encode_normal_buf_png(
+            &mip.normal,
+            target_nf != mip.normal_format,
+            normal_16bit,
+        )),
+        "roughness" => Ok(png::encode_gray8(
+            w,
+            h,
+            &mip.roughness.data.iter().map(|&v| f32_to_u8(v)).collect::<Vec<u8>>(),
+        )),
+        "metallic" => Ok(png::encode_gray8(
+            w,
+            h,
+            &mip.metallic.data.iter().map(|&v| f32_to_u8(v)).collect::<Vec<u8>>(),
+        )),
+        "height" => Ok(png::encode_gray16(
+            w,
+            h,
+            &mip.height_map.data.iter().map(|&v| f32_to_u16(v)).collect::<Vec<u16>>(),
+        )),
+        "ao" => Ok(png::encode_gray8(
+            w,
+            h,
+            &mip.ao.data.iter().map(|&v| f32_to_u8(v)).collect::<Vec<u8>>(),
+        )),
+        other => Err(format!(
+            "unknown mipmap channel '{other}' (expected albedo|normal|roughness|metallic|height|ao)"
+        )),
+    }
+}
+
 /// Synthesize a `.rgm` DSL and encode an ASWF MaterialX v1.38 `.mtlx` XML document in memory.
 pub fn export_mtlx_string(dsl: &str, res: u32) -> Result<String, String> {
     let graph = parse_rgm(dsl)?;
@@ -263,6 +328,12 @@ mod tests {
             assert_eq!(&n16[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         }
         assert!(export_normal_png_bytes(dsl, 64, "invalid", false).is_err());
+
+        let mip1_alb = export_mipmap_png_bytes(dsl, 64, 1, "albedo", None, false).unwrap();
+        let mip1_rgh = export_mipmap_png_bytes(dsl, 64, 1, "roughness", None, false).unwrap();
+        assert_eq!(&mip1_alb[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&mip1_rgh[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert!(export_mipmap_png_bytes(dsl, 64, 1, "bogus", None, false).is_err());
 
         let mtlx_s = export_mtlx_string(dsl, 64).unwrap();
         assert!(mtlx_s.contains("<materialx version=\"1.38\">"));

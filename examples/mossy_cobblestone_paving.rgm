@@ -1,0 +1,39 @@
+material "mossy_cobblestone_paving" {
+  res: 1024
+  normal_format: opengl
+  seed: 1714
+
+  cells = voronoi(scale=6, jitter=0.82, mode=f2_f1, seed=17)
+  stone_mask = histogram_scan(src=cells, position=0.16, contrast=0.72)
+  stone_dome = distance(src=stone_mask, threshold=0.5, max_dist=0.16, mode=inside)
+  stone_grain = fbm(mode=simplex, scale=14, octaves=4, gain=0.55, seed=23)
+  stone_h = blend(a=stone_dome, b=stone_grain, mode=overlay, opacity=0.22)
+
+  moss_h = fbm(mode=simplex, scale=10, octaves=4, gain=0.58, seed=41)
+  moss_mask = fbm(mode=perlin, scale=3, octaves=3, gain=0.5, seed=59)
+
+  height = height_blend(a=stone_h, b=moss_h, ha=stone_h, hb=moss_h, mask=moss_mask, contrast=0.84)
+  crown_wear = curvature_ms(src=stone_h, radius=0.015, strength=1.6, mode=convex)
+
+  stone_base = color_ramp(src=stone_h, stops=[0.0:#4d4a46, 0.5:#76716a, 1.0:#9e988f])
+  crown_tint = color(#b5afa5)
+  stone_col = blend(a=stone_base, b=crown_tint, mask=crown_wear, mode=mix, opacity=0.35)
+  moss_col = color_ramp(src=moss_h, stops=[0.0:#3b522e, 0.5:#54733c, 1.0:#74944e])
+  albedo = height_blend(a=stone_col, b=moss_col, ha=stone_h, hb=moss_h, mask=moss_mask, contrast=0.84)
+
+  normal = height_to_normal(src=height, strength=4.2, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.03, directions=10, steps=6, strength=1.2)
+  r_stone = levels(src=crown_wear, in_low=0.0, in_high=1.0, out_low=0.76, out_high=0.38)
+  r_moss = constant(0.88)
+  roughness = height_blend(a=r_stone, b=r_moss, ha=stone_h, hb=moss_h, mask=moss_mask, contrast=0.84)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}

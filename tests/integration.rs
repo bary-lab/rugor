@@ -275,6 +275,7 @@ fn test_export_png_exr_glb_and_preview() {
         usd: false,
         normal_16bit: false,
         normal_format: None,
+        mipmaps: false,
     };
     let summary = export_pbr_maps(&maps, &tmp_dir, &opts).unwrap();
     assert!(summary.files.len() >= 15);
@@ -505,6 +506,7 @@ fn test_non_square_trim_sheet_and_extended_pbr_pipeline() {
         usd: false,
         normal_16bit: false,
         normal_format: None,
+        mipmaps: false,
     };
     let summary = export_pbr_maps(&maps, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("lacquered_carbon_emissive_emissive.png").exists());
@@ -605,6 +607,7 @@ fn test_image_input_multi_engine_pack_and_html_inspector() {
         usd: false,
         normal_16bit: false,
         normal_format: None,
+        mipmaps: false,
     };
     export_pbr_maps(&maps_cpu, &out_all, &opts_all).unwrap();
     assert!(out_all.join("img_pack_test_orm.png").exists());
@@ -635,6 +638,7 @@ fn test_image_input_multi_engine_pack_and_html_inspector() {
         usd: false,
         normal_16bit: false,
         normal_format: None,
+        mipmaps: false,
     };
     export_pbr_maps(&maps_cpu, &out_godot, &opts_godot).unwrap();
     assert!(out_godot.join("img_pack_test_orm.png").exists());
@@ -724,6 +728,7 @@ fn test_bent_normal_multi_dir_warp_parity_and_mtlx_export() {
         usd: false,
         normal_16bit: false,
         normal_format: None,
+        mipmaps: false,
     };
     export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("vfx_bent_mtlx_bent_normal.png").exists());
@@ -837,6 +842,7 @@ fn test_stochastic_tile_delight_gpu_parity_and_photo_to_pbr() {
         usd: false,
         normal_16bit: false,
         normal_format: None,
+        mipmaps: false,
     };
     export_pbr_maps(&maps_cpu, &out_dir, &exp_opts).unwrap();
     assert!(out_dir.join("brick_photo_pbr_sphere.glb").exists());
@@ -977,6 +983,7 @@ fn test_spline_stroke_anisotropy_parity_and_usd_export() {
         usd: true,
         normal_16bit: false,
         normal_format: None,
+        mipmaps: false,
     };
     export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("welded_brushed_panel_anisotropy.png").exists());
@@ -1115,6 +1122,7 @@ fn test_height_to_thickness_subsurface_and_cli_inspect() {
         usd: true,
         normal_16bit: false,
         normal_format: None,
+        mipmaps: false,
     };
     export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("carved_jade_sss_subsurface.png").exists());
@@ -1228,6 +1236,7 @@ fn test_normal_blend_rnm_16bit_normal_and_variants_cli() {
         usd: false,
         normal_16bit: true,
         normal_format: None,
+        mipmaps: false,
     };
     export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
     let n16_bytes = fs::read(tmp_dir.join("rnm_detail_panel_normal.png")).unwrap();
@@ -2311,4 +2320,102 @@ fn test_60ops_gabor_distance_halftone_cpu_gpu_parity() {
         let cpu2 = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu determin 60ops");
         assert_eq!(cpu.height.data, cpu2.height.data);
     }
+}
+
+#[test]
+fn test_cli_mipmaps_pyramid_and_presets_16_17_cpu_gpu_parity() {
+    assert!(PRESETS.len() >= 17);
+    for id in ["perforated_brushed_aluminum", "mossy_cobblestone_paving"] {
+        let preset = find_preset(id).unwrap_or_else(|| panic!("missing preset {id}"));
+        let g = parse_rgm(preset.dsl).unwrap_or_else(|e| panic!("parse {id} failed: {e}"));
+        assert!(
+            g.estimated_tokens() < 650,
+            "{id} exceeded 650 token budget: {}",
+            g.estimated_tokens()
+        );
+        let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).expect("cpu eval");
+        let audit_cpu = audit_pbr_maps(&cpu);
+        assert!(
+            audit_cpu.passed && audit_cpu.score == 100,
+            "{id} CPU audit failed: {}/100 {:?}",
+            audit_cpu.score,
+            audit_cpu.issues
+        );
+        if rugor::gpu::is_available() {
+            let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).expect("gpu eval");
+            let audit_gpu = audit_pbr_maps(&gpu);
+            assert!(
+                audit_gpu.passed && audit_gpu.score == 100,
+                "{id} GPU audit failed: {}/100 {:?}",
+                audit_gpu.score,
+                audit_gpu.issues
+            );
+            let h_mae = cpu
+                .height
+                .data
+                .iter()
+                .zip(gpu.height.data.iter())
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f32>()
+                / cpu.height.data.len() as f32;
+            let alb_mae = cpu
+                .albedo
+                .data
+                .iter()
+                .zip(gpu.albedo.data.iter())
+                .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+                .sum::<f32>()
+                / cpu.albedo.data.len() as f32;
+            let rgh_mae = cpu
+                .roughness
+                .data
+                .iter()
+                .zip(gpu.roughness.data.iter())
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f32>()
+                / cpu.roughness.data.len() as f32;
+            assert!(h_mae < 0.015, "{id} CPU/GPU height drift: {h_mae:.5}");
+            assert!(alb_mae < 0.015, "{id} CPU/GPU albedo drift: {alb_mae:.5}");
+            assert!(rgh_mae < 0.015, "{id} CPU/GPU roughness drift: {rgh_mae:.5}");
+        }
+    }
+
+    // End-to-end CLI `rugor build --mipmaps` verification down to 1x1!
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp_dir = std::env::temp_dir().join("rugor_test_v1414_mipmaps");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let st = std::process::Command::new(bin)
+        .args([
+            "build",
+            "--preset",
+            "perforated_brushed_aluminum",
+            "-r",
+            "64",
+            "--mipmaps",
+            "--no-glb",
+            "--backend",
+            "cpu",
+            "-o",
+            tmp_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run rugor build --mipmaps");
+    assert!(st.status.success(), "rugor build --mipmaps failed: {}", String::from_utf8_lossy(&st.stderr));
+
+    let mip_dir = tmp_dir.join("mipmaps");
+    // 64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1 (levels 0..=6)
+    for (lvl, expected_dim) in [(0, 64), (1, 32), (2, 16), (3, 8), (4, 4), (5, 2), (6, 1)] {
+        let nrm = rugor::export::png::decode_png(&fs::read(mip_dir.join(format!("mip{lvl}_normal.png"))).unwrap()).unwrap();
+        assert_eq!((nrm.width, nrm.height), (expected_dim, expected_dim));
+        for px in &nrm.rgba {
+            let nx = px[0] * 2.0 - 1.0;
+            let ny = px[1] * 2.0 - 1.0;
+            let nz = px[2] * 2.0 - 1.0;
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            assert!((len - 1.0).abs() < 0.025, "mip{lvl} normal non-unit: {len}");
+        }
+        assert!(mip_dir.join(format!("mip{lvl}_albedo.png")).exists());
+        assert!(mip_dir.join(format!("mip{lvl}_roughness.png")).exists());
+    }
+    let _ = fs::remove_dir_all(&tmp_dir);
 }

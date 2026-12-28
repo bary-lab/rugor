@@ -9,6 +9,7 @@ pub mod gpu;
 pub mod image;
 pub mod json;
 pub mod mcp;
+pub mod mipmap;
 pub mod photo;
 pub mod presets;
 pub mod preview;

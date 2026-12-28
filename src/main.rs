@@ -52,6 +52,7 @@ COMMON OPTIONS:
   --usd                    Export OpenUSD #usda 1.0 scene + UsdPreviewSurface PBR material (.usda)
   --normal-16bit           Export 16-bit RGB PNG tangent-space normals (zero specular banding)
   --normal-format <gl|dx>  Convert exported normal Green channel: gl (+Y OpenGL/glTF) or dx (-Y DirectX/Unreal)
+  --mipmaps                Export physically-based PBR mipmap pyramid (linear sRGB + unit normals + Toksvig roughness) into mipmaps/
   --variants <N>           (generate) Synthesize N seed variations in one warm GPU session + batch_manifest.json
   --exr                    Export lossless 32-bit float OpenEXR channels
   --no-glb                 Skip Khronos glTF 2.0 .glb material sphere export
@@ -494,6 +495,7 @@ fn run() -> Result<(), String> {
                 usd: has_flag(rest, "--usd"),
                 normal_16bit: has_flag(rest, "--normal-16bit"),
                 normal_format,
+                mipmaps: has_flag(rest, "--mipmaps"),
             };
 
             let variants: u32 = flag_val(rest, "", "--variants")
@@ -734,6 +736,7 @@ fn run() -> Result<(), String> {
                 usd: has_flag(rest, "--usd"),
                 normal_16bit: has_flag(rest, "--normal-16bit"),
                 normal_format,
+                mipmaps: has_flag(rest, "--mipmaps"),
             };
 
             let (graph, maps, audit) = photo_to_pbr(&input_path, &photo_opts, backend)?;
