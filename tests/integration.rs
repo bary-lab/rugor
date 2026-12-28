@@ -2419,3 +2419,126 @@ fn test_cli_mipmaps_pyramid_and_presets_16_17_cpu_gpu_parity() {
     }
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_62ops_tile_heal_and_marble_veins_cpu_gpu_parity() {
+    let dsl = r#"material "carrara_marble_healed_62ops" {
+  res: 128
+  normal_format: opengl
+  seed: 1415
+
+  veins_p = marble_veins(veins=4, turbulence=0.68, sharpness=3.2, angle=35, octaves=4, seed=11)
+  veins_s = marble_veins(veins=7, turbulence=0.55, sharpness=5.0, angle=120, octaves=3, seed=29)
+  raw_h = blend(a=veins_p, b=veins_s, mode=max, opacity=0.45)
+  healed_d = tile_heal(src=raw_h, blend=0.22, mode=diamond, seed=7)
+  healed_h = tile_heal(src=raw_h, blend=0.22, mode=hex, seed=7)
+  height = blend(a=healed_d, b=healed_h, mode=mix, opacity=0.35)
+
+  raw_col = color_ramp(src=height, stops=[0.0:#d8d5ce, 0.65:#a8a49c, 1.0:#524f4c])
+  albedo = tile_heal(src=raw_col, blend=0.20, mode=diamond, seed=13)
+  normal = height_to_normal(src=height, strength=3.0, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.025, directions=8, steps=6, strength=1.05)
+  roughness = levels(src=height, in_low=0.0, in_high=1.0, out_low=0.14, out_high=0.46)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#;
+
+    let g = parse_rgm(dsl).expect("parse 62ops");
+    let g_rt = parse_rgm(&g.to_dsl()).expect("roundtrip 62ops");
+    let cpu = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu eval 62ops");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(
+        audit.passed && audit.score == 100,
+        "carrara_marble_healed_62ops audit failed: {}/100 {:?}",
+        audit.score,
+        audit.issues
+    );
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g_rt, Some(128), EvalBackend::Gpu).expect("gpu eval 62ops");
+        let h_mae = cpu
+            .height
+            .data
+            .iter()
+            .zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let alb_mae = cpu
+            .albedo
+            .data
+            .iter()
+            .zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>()
+            / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "62ops tile_heal+marble_veins CPU/GPU height drift: {h_mae:.5}");
+        assert!(alb_mae < 0.015, "62ops tile_heal color CPU/GPU albedo drift: {alb_mae:.5}");
+    } else {
+        let cpu2 = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu determin 62ops");
+        assert_eq!(cpu.height.data, cpu2.height.data);
+    }
+}
+
+#[test]
+fn test_cli_from_image_tileable_variance_preserving_seam_heal() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp_dir = std::env::temp_dir().join("rugor_test_v1415_tileable");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Synthesize a strongly non-seamless photo with directional gradient + fine grain
+    let (sw, sh) = (96u32, 96u32);
+    let mut rgb = Vec::with_capacity((sw * sh * 3) as usize);
+    for y in 0..sh {
+        for x in 0..sw {
+            let u = x as f32 / (sw - 1) as f32;
+            let v = y as f32 / (sh - 1) as f32;
+            let grain = ((x.wrapping_mul(41) ^ y.wrapping_mul(73)) & 31) as f32 / 255.0;
+            let r = (0.28 + 0.50 * u + grain).clamp(0.0, 1.0);
+            let g = (0.30 + 0.35 * v + grain * 0.7).clamp(0.0, 1.0);
+            let b = (0.35 + 0.25 * (1.0 - u) + grain * 0.5).clamp(0.0, 1.0);
+            rgb.push((r * 255.0) as u8);
+            rgb.push((g * 255.0) as u8);
+            rgb.push((b * 255.0) as u8);
+        }
+    }
+    let photo_path = tmp_dir.join("harsh_seam_photo.png");
+    fs::write(&photo_path, rugor::export::png::encode_rgb8(sw, sh, &rgb)).unwrap();
+
+    let out_dir = tmp_dir.join("out");
+    let st = std::process::Command::new(bin)
+        .args([
+            "from-image",
+            photo_path.to_str().unwrap(),
+            "--tileable",
+            "--tile-mode",
+            "diamond",
+            "-r",
+            "128",
+            "--no-glb",
+            "--backend",
+            "cpu",
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run rugor from-image --tileable");
+    assert!(st.status.success(), "from-image --tileable failed: {}", String::from_utf8_lossy(&st.stderr));
+    let report = parse_json(&String::from_utf8_lossy(&st.stdout)).unwrap();
+    assert_eq!(report.get("score").unwrap().as_u64(), Some(100));
+    assert!(out_dir.join("harsh_seam_photo_albedo.png").exists());
+    assert!(out_dir.join("harsh_seam_photo_normal.png").exists());
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

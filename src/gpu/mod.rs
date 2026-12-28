@@ -2296,6 +2296,23 @@ mod inner {
                 ];
                 Ok(push_s("op_cracks", params, None, None, None, None, pool, dispatches))
             }
+            "marble_veins" => {
+                let vf = node.get_f32("veins", 4.0).clamp(1.0, 24.0);
+                let (sa, ca) = node.get_f32("angle", 35.0).to_radians().sin_cos();
+                let mut kx = (vf * ca).round() as i32;
+                let ky = (vf * sa).round() as i32;
+                if kx == 0 && ky == 0 {
+                    kx = vf.round().max(1.0) as i32;
+                }
+                params.u_extra[0] = node.get_u32("octaves", 4).clamp(1, 8);
+                params.p0 = [
+                    kx as f32,
+                    ky as f32,
+                    node.get_f32("turbulence", 0.65),
+                    node.get_f32("sharpness", 3.0),
+                ];
+                Ok(push_s("op_marble_veins", params, None, None, None, None, pool, dispatches))
+            }
             "kuwahara" => {
                 let src_id = node.get_ref("src").ok_or("kuwahara requires src")?;
                 let src = *slots.get(src_id).ok_or("kuwahara missing src")?;
@@ -2793,6 +2810,22 @@ mod inner {
                     SlotKind::Scalar => {
                         params.dims[3] = 0;
                         Ok(push_s("op_stochastic_tile", params, Some(src.pool_idx), None, None, None, pool, dispatches))
+                    }
+                }
+            }
+            "tile_heal" => {
+                let src_id = node.get_ref("src").ok_or("tile_heal requires src")?;
+                let src = *slots.get(src_id).ok_or("tile_heal missing src")?;
+                params.u_extra[0] = u32::from(node.get_str("mode", "diamond").eq_ignore_ascii_case("hex"));
+                params.p0[0] = node.get_f32("blend", 0.22).clamp(0.05, 0.48);
+                match src.kind {
+                    SlotKind::Color => {
+                        params.dims[3] = 1;
+                        Ok(push_c("op_tile_heal", params, None, None, None, Some(src.pool_idx), None, pool, dispatches))
+                    }
+                    SlotKind::Scalar => {
+                        params.dims[3] = 0;
+                        Ok(push_s("op_tile_heal", params, Some(src.pool_idx), None, None, None, pool, dispatches))
                     }
                 }
             }

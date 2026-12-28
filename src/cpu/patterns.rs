@@ -1499,6 +1499,72 @@ pub fn eval_gabor_noise(
     (0.5 + acc / (rms * 3.0)).clamp(0.0, 1.0)
 }
 
+/// Periodic Domain-Warped Marble Mineral Veins Generator (`marble_veins`).
+/// Snaps primary vein orientation to an integer periodic lattice vector `(kx, ky)` and warps
+/// with multi-octave 4D torus simplex & ridged turbulence, layering primary veins and fine
+/// capillary branches with 100% 4-way periodicity at any angle.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_marble_veins(
+    u: f32,
+    v: f32,
+    veins: f32,
+    turbulence: f32,
+    sharpness: f32,
+    angle_deg: f32,
+    octaves: u32,
+    seed: u32,
+) -> f32 {
+    let uu = u.rem_euclid(1.0);
+    let vv = v.rem_euclid(1.0);
+    let vf = veins.clamp(1.0, 24.0);
+    let turb_k = turbulence.clamp(0.0, 2.0);
+    let sharp = sharpness.clamp(0.5, 16.0);
+    let octs = octaves.clamp(1, 8);
+
+    let (sa, ca) = angle_deg.to_radians().sin_cos();
+    let mut kx = (vf * ca).round() as i32;
+    let ky = (vf * sa).round() as i32;
+    if kx == 0 && ky == 0 {
+        kx = vf.round().max(1.0) as i32;
+    }
+    let kxf = kx as f32;
+    let kyf = ky as f32;
+
+    let turb1 = crate::cpu::noise::eval_fbm(
+        uu,
+        vv,
+        crate::cpu::noise::FbmMode::Simplex,
+        3.0,
+        octs,
+        2.0,
+        0.55,
+        0.0,
+        seed,
+    );
+    let turb2 = crate::cpu::noise::eval_fbm(
+        (uu + 0.37).rem_euclid(1.0),
+        (vv + 0.61).rem_euclid(1.0),
+        crate::cpu::noise::FbmMode::Ridged,
+        6.0,
+        octs.min(4),
+        2.0,
+        0.52,
+        0.0,
+        seed.wrapping_add(733),
+    );
+
+    let phi1 = (uu * kxf + vv * kyf) + (turb1 - 0.5) * turb_k * 2.6 + (turb2 - 0.5) * turb_k * 0.65;
+    let v1 = (1.0 - (phi1 * PI).sin().abs()).clamp(0.0, 1.0).powf(sharp);
+
+    let phi2 = (uu * kxf * 2.0 - vv * kyf + 0.25) + (turb2 - 0.5) * turb_k * 3.2;
+    let v2 = (1.0 - (phi2 * PI).sin().abs())
+        .clamp(0.0, 1.0)
+        .powf((sharp * 1.45).clamp(1.0, 20.0));
+
+    (v1 + 0.45 * v2 * (1.0 - 0.5 * v1)).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1902,5 +1968,42 @@ mod tests {
         let (gx90, gy90) = eval_grads(90.0);
         assert!(gx0 > gy0 * 2.5, "angle=0 must have dominant X oscillation: gx={gx0}, gy={gy0}");
         assert!(gy90 > gx90 * 2.5, "angle=90 must have dominant Y oscillation: gx={gx90}, gy={gy90}");
+    }
+
+    #[test]
+    fn test_marble_veins_periodic_sharpness_and_angle() {
+        // Exact 4-way torus periodicity at arbitrary angle=35 deg
+        for i in 0..32 {
+            let t = (i as f32 + 0.5) / 32.0;
+            let u0 = eval_marble_veins(0.0, t, 4.0, 0.65, 3.0, 35.0, 4, 42);
+            let u1 = eval_marble_veins(1.0, t, 4.0, 0.65, 3.0, 35.0, 4, 42);
+            let v0 = eval_marble_veins(t, 0.0, 4.0, 0.65, 3.0, 35.0, 4, 42);
+            let v1 = eval_marble_veins(t, 1.0, 4.0, 0.65, 3.0, 35.0, 4, 42);
+            assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+            assert!((u0 - u1).abs() < 1e-5, "marble_veins u seam: {u0} vs {u1}");
+            assert!((v0 - v1).abs() < 1e-5, "marble_veins v seam: {v0} vs {v1}");
+        }
+
+        // Sharpness monotonicity (sharper veins -> lower average fill, crisp peak) & angle response
+        let mut sum_soft = 0.0f32;
+        let mut sum_sharp = 0.0f32;
+        let mut max_sharp = 0.0f32;
+        let mut angle_diff = 0.0f32;
+        for y in 0..48 {
+            for x in 0..48 {
+                let u = (x as f32 + 0.5) / 48.0;
+                let v = (y as f32 + 0.5) / 48.0;
+                let a = eval_marble_veins(u, v, 4.0, 0.6, 1.5, 0.0, 4, 42);
+                let b = eval_marble_veins(u, v, 4.0, 0.6, 8.0, 0.0, 4, 42);
+                let c = eval_marble_veins(u, v, 4.0, 0.6, 3.0, 90.0, 4, 42);
+                sum_soft += a;
+                sum_sharp += b;
+                max_sharp = max_sharp.max(b);
+                angle_diff += (a - c).abs();
+            }
+        }
+        assert!(sum_sharp < sum_soft * 0.55, "higher sharpness must narrow veins: {sum_sharp} vs {sum_soft}");
+        assert!(max_sharp > 0.75, "sharp veins must preserve bright ridge peak: {max_sharp}");
+        assert!(angle_diff > 100.0, "angle=0 vs 90 must rotate vein field: {angle_diff}");
     }
 }

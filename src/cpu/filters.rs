@@ -2778,6 +2778,197 @@ pub fn curvature_ms(src: &ScalarBuf, radius: f32, strength: f32, mode: &str) -> 
     })
 }
 
+/// Variance-Preserving Seamless Tiling Healer (`tile_heal`).
+/// Eliminates visible 4-way boundary seams on arbitrary non-seamless inputs (photos or procedural maps)
+/// while restoring transition-band contrast via Heitz-Neyret Variance-Preserving Blending
+/// (`mu + sum(w_i * (c_i - mu)) / sqrt(sum(w_i^2))`).
+/// Modes:
+/// - `diamond` (default): 4-way half-period shifted partition-of-unity blend preserving the intact photo center
+/// - `hex`: staggered toroidal hexagonal grid sampling breaking grid repetition
+pub fn tile_heal(src: &NodeBuf, blend: f32, mode: &str, seed: u32) -> NodeBuf {
+    let b = blend.clamp(0.05, 0.48);
+    let is_hex = mode.eq_ignore_ascii_case("hex");
+
+    // 1D odd-symmetric partition-of-unity window: w(0)=w(1)=0, w(0.5)=1, w(t)+w(t+0.5)==1 everywhere!
+    let w1d = |t: f32| -> f32 {
+        let d = (t.rem_euclid(1.0) - 0.5).abs();
+        let lo = 0.25 - b * 0.5;
+        let hi = 0.25 + b * 0.5;
+        let x = ((hi - d) / (hi - lo).max(1e-5)).clamp(0.0, 1.0);
+        x * x * (3.0 - 2.0 * x)
+    };
+
+    let hex_uvs = |u: f32, v: f32| -> ([(f32, f32); 3], [f32; 3]) {
+        let px = 3i32;
+        let py = 4i32;
+        let p_exp = 1.0 + (1.0 - b * 2.0).clamp(0.0, 1.0) * 3.0;
+        let sx = u.rem_euclid(1.0) * px as f32;
+        let sy = v.rem_euclid(1.0) * py as f32;
+        let tx = sx - 0.5 * sy;
+        let ty = sy;
+        let ix = tx.floor() as i32;
+        let iy = ty.floor() as i32;
+        let fx = tx - ix as f32;
+        let fy = ty - iy as f32;
+
+        let (verts, raw_w) = if fx + fy <= 1.0 {
+            ([(ix, iy), (ix + 1, iy), (ix, iy + 1)], [1.0 - fx - fy, fx, fy])
+        } else {
+            (
+                [(ix + 1, iy + 1), (ix + 1, iy), (ix, iy + 1)],
+                [fx + fy - 1.0, 1.0 - fy, 1.0 - fx],
+            )
+        };
+        let w0 = raw_w[0].max(0.0).powf(p_exp);
+        let w1 = raw_w[1].max(0.0).powf(p_exp);
+        let w2 = raw_w[2].max(0.0).powf(p_exp);
+        let wsum = (w0 + w1 + w2).max(1e-6);
+        let weights = [w0 / wsum, w1 / wsum, w2 / wsum];
+
+        let mut uvs = [(0.0f32, 0.0f32); 3];
+        for k in 0..3 {
+            let (vx, vy) = verts[k];
+            let q = vy.div_euclid(py);
+            let jw = vy.rem_euclid(py);
+            let iw = (vx + q * (py / 2)).rem_euclid(px);
+            let h = crate::cpu::noise::hash2(iw, jw, seed);
+            let h2 = crate::cpu::noise::hash_u32(h.wrapping_add(0x9e37_79b9));
+            let ou = 0.22 + crate::cpu::noise::hash_f32(h) * 0.56;
+            let ov = 0.22 + crate::cpu::noise::hash_f32(h2) * 0.56;
+            let du = (sx - (vx as f32 + 0.5 * vy as f32)) / px as f32;
+            let dv = (sy - vy as f32) / py as f32;
+            uvs[k] = (
+                (ou + du * 0.58).clamp(0.01, 0.99),
+                (ov + dv * 0.58).clamp(0.01, 0.99),
+            );
+        }
+        (uvs, weights)
+    };
+
+    match src {
+        NodeBuf::Scalar(s) => {
+            // Stratified 4x4 global mean (bit-exact match with WGSL!)
+            let mut mu = 0.0f32;
+            for j in 0..4 {
+                for i in 0..4 {
+                    mu += s.sample_bilinear((i as f32 + 0.5) * 0.25, (j as f32 + 0.5) * 0.25);
+                }
+            }
+            mu *= 0.0625;
+            let inv_w = 1.0 / s.width.max(1) as f32;
+            let inv_h = 1.0 / s.height.max(1) as f32;
+
+            NodeBuf::Scalar(parallel_rows_scalar(s.width, s.height, |x, y| {
+                let u = (x as f32 + 0.5) * inv_w;
+                let v = (y as f32 + 0.5) * inv_h;
+                if is_hex {
+                    let (uvs, w) = hex_uvs(u, v);
+                    let c0 = s.sample_bilinear(uvs[0].0, uvs[0].1);
+                    let c1 = s.sample_bilinear(uvs[1].0, uvs[1].1);
+                    let c2 = s.sample_bilinear(uvs[2].0, uvs[2].1);
+                    let norm = (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt().max(1e-5);
+                    let val = mu + (w[0] * (c0 - mu) + w[1] * (c1 - mu) + w[2] * (c2 - mu)) / norm;
+                    val.clamp(0.0, 1.0)
+                } else {
+                    let wu = w1d(u);
+                    let wv = w1d(v);
+                    let wu1 = 1.0 - wu;
+                    let wv1 = 1.0 - wv;
+                    let w00 = wu * wv;
+                    let w10 = wu1 * wv;
+                    let w01 = wu * wv1;
+                    let w11 = wu1 * wv1;
+                    let u0 = x as f32 * inv_w;
+                    let v0 = y as f32 * inv_h;
+                    let c00 = s.sample_bilinear(u0, v0);
+                    let c10 = s.sample_bilinear(u0 + 0.5, v0);
+                    let c01 = s.sample_bilinear(u0, v0 + 0.5);
+                    let c11 = s.sample_bilinear(u0 + 0.5, v0 + 0.5);
+                    let norm = (w00 * w00 + w10 * w10 + w01 * w01 + w11 * w11)
+                        .sqrt()
+                        .max(1e-5);
+                    let val = mu
+                        + (w00 * (c00 - mu)
+                            + w10 * (c10 - mu)
+                            + w01 * (c01 - mu)
+                            + w11 * (c11 - mu))
+                            / norm;
+                    val.clamp(0.0, 1.0)
+                }
+            }))
+        }
+        NodeBuf::Color(c) => {
+            let mut mu = [0.0f32; 3];
+            for j in 0..4 {
+                for i in 0..4 {
+                    let p = c.sample_bilinear((i as f32 + 0.5) * 0.25, (j as f32 + 0.5) * 0.25);
+                    mu[0] += p[0];
+                    mu[1] += p[1];
+                    mu[2] += p[2];
+                }
+            }
+            mu[0] *= 0.0625;
+            mu[1] *= 0.0625;
+            mu[2] *= 0.0625;
+            let inv_w = 1.0 / c.width.max(1) as f32;
+            let inv_h = 1.0 / c.height.max(1) as f32;
+
+            NodeBuf::Color(parallel_rows_color(c.width, c.height, |x, y| {
+                let u = (x as f32 + 0.5) * inv_w;
+                let v = (y as f32 + 0.5) * inv_h;
+                if is_hex {
+                    let (uvs, w) = hex_uvs(u, v);
+                    let c0 = c.sample_bilinear(uvs[0].0, uvs[0].1);
+                    let c1 = c.sample_bilinear(uvs[1].0, uvs[1].1);
+                    let c2 = c.sample_bilinear(uvs[2].0, uvs[2].1);
+                    let norm = (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt().max(1e-5);
+                    let mut out = [0.0f32; 4];
+                    for ch in 0..3 {
+                        let m = mu[ch];
+                        out[ch] = (m
+                            + (w[0] * (c0[ch] - m) + w[1] * (c1[ch] - m) + w[2] * (c2[ch] - m))
+                                / norm)
+                            .clamp(0.0, 1.0);
+                    }
+                    out[3] = 1.0;
+                    out
+                } else {
+                    let wu = w1d(u);
+                    let wv = w1d(v);
+                    let wu1 = 1.0 - wu;
+                    let wv1 = 1.0 - wv;
+                    let w00 = wu * wv;
+                    let w10 = wu1 * wv;
+                    let w01 = wu * wv1;
+                    let w11 = wu1 * wv1;
+                    let u0 = x as f32 * inv_w;
+                    let v0 = y as f32 * inv_h;
+                    let c00 = c.sample_bilinear(u0, v0);
+                    let c10 = c.sample_bilinear(u0 + 0.5, v0);
+                    let c01 = c.sample_bilinear(u0, v0 + 0.5);
+                    let c11 = c.sample_bilinear(u0 + 0.5, v0 + 0.5);
+                    let norm = (w00 * w00 + w10 * w10 + w01 * w01 + w11 * w11)
+                        .sqrt()
+                        .max(1e-5);
+                    let mut out = [0.0f32; 4];
+                    for ch in 0..3 {
+                        let m = mu[ch];
+                        out[ch] = (m
+                            + (w00 * (c00[ch] - m)
+                                + w10 * (c10[ch] - m)
+                                + w01 * (c01[ch] - m)
+                                + w11 * (c11[ch] - m))
+                                / norm)
+                            .clamp(0.0, 1.0);
+                    }
+                    out[3] = 1.0;
+                    out
+                }
+            }))
+        }
+    }
+}
+
 /// Photo Delighting filter: removes uneven low-frequency cast shadows and specular hotspots
 /// via two-scale high-pass illumination ratio while preserving global albedo brightness.
 pub fn delight(src: &NodeBuf, radius: f32, strength: f32) -> NodeBuf {
@@ -3546,6 +3737,81 @@ mod tests {
                 seam_x <= int_x * 1.15 + 1e-4,
                 "halftone {shape} @45deg wrap seam exceeds interior step: seam={seam_x}, int={int_x}"
             );
+        }
+    }
+
+    #[test]
+    fn test_tile_heal_diamond_and_hex_seam_reduction_and_variance_preservation() {
+        // 1. Construct a harsh non-seamless image with massive 0.0 -> 1.0 boundary jumps on X & Y
+        let (w, h) = (64u32, 64u32);
+        let mut ramp = ScalarBuf::new(w, h, 0.0);
+        for y in 0..h {
+            for x in 0..w {
+                let u = x as f32 / (w - 1) as f32;
+                let v = y as f32 / (h - 1) as f32;
+                ramp.data[(y * w + x) as usize] = (0.65 * u + 0.35 * v).clamp(0.0, 1.0);
+            }
+        }
+        let seam_jump = |buf: &ScalarBuf| -> f32 {
+            let sx: f32 = (0..h as i32)
+                .map(|y| (buf.get_wrap(0, y) - buf.get_wrap(w as i32 - 1, y)).abs())
+                .sum::<f32>()
+                / h as f32;
+            let sy: f32 = (0..w as i32)
+                .map(|x| (buf.get_wrap(x, 0) - buf.get_wrap(x, h as i32 - 1)).abs())
+                .sum::<f32>()
+                / w as f32;
+            sx.max(sy)
+        };
+        let raw_jump = seam_jump(&ramp);
+        assert!(raw_jump > 0.60, "test input must have harsh seam: {raw_jump}");
+
+        for mode in ["diamond", "hex"] {
+            let healed = tile_heal(&NodeBuf::Scalar(ramp.clone()), 0.25, mode, 42).as_scalar();
+            let new_jump = seam_jump(&healed);
+            assert!(
+                new_jump < raw_jump * 0.15,
+                "tile_heal({mode}) must reduce seam jump by >85%: raw={raw_jump:.4} -> healed={new_jump:.4}"
+            );
+        }
+
+        // 2. Variance preservation in transition band vs naive linear cross-fade!
+        let mut noisy = ScalarBuf::new(w, h, 0.5);
+        for y in 0..h {
+            for x in 0..w {
+                let hval = crate::cpu::noise::hash_f32(crate::cpu::noise::hash2(x as i32, y as i32, 13));
+                noisy.data[(y * w + x) as usize] = 0.25 + 0.50 * hval;
+            }
+        }
+        let healed_d = tile_heal(&NodeBuf::Scalar(noisy.clone()), 0.30, "diamond", 42).as_scalar();
+        // Measure variance at transition band x = 16 (u = 0.25, where wu = 0.5!)
+        let mut var_healed = 0.0f32;
+        let mut var_naive = 0.0f32;
+        for y in 20..44 {
+            let v_h = healed_d.get_wrap(16, y) - 0.5;
+            var_healed += v_h * v_h;
+            let v_n = 0.5 * (noisy.get_wrap(16, y) + noisy.get_wrap(48, y)) - 0.5;
+            var_naive += v_n * v_n;
+        }
+        assert!(
+            var_healed > var_naive * 1.45,
+            "VPB transition band must preserve contrast over naive lerp: vpb={var_healed:.5} vs naive={var_naive:.5}"
+        );
+    }
+
+    #[test]
+    fn test_tile_heal_color_and_scalar_determinism() {
+        let mut c = ColorBuf::new(32, 32, [0.5, 0.5, 0.5, 1.0]);
+        for y in 0..32 {
+            for x in 0..32 {
+                c.data[y * 32 + x] = [x as f32 / 31.0, y as f32 / 31.0, 0.5, 1.0];
+            }
+        }
+        for mode in ["diamond", "hex"] {
+            let a = tile_heal(&NodeBuf::Color(c.clone()), 0.22, mode, 99).as_color();
+            let b = tile_heal(&NodeBuf::Color(c.clone()), 0.22, mode, 99).as_color();
+            assert_eq!(a.data, b.data);
+            assert!(a.data.iter().all(|p| p[0].is_finite() && (0.0..=1.0).contains(&p[0])));
         }
     }
 }

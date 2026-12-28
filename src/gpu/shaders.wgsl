@@ -2531,3 +2531,168 @@ fn op_halftone(@builtin(global_invocation_id) gid: vec3<u32>) {
     let gate = clamp(val / 0.02, 0.0, 1.0);
     out_s[idx] = clamp((1.0 - smooth_d) * gate, 0.0, 1.0);
 }
+
+// ---------- Variance-Preserving Seamless Tiling Healer (tile_heal) ----------
+
+fn heal_w1d(t: f32, b: f32) -> f32 {
+    let d = abs(fract1(t) - 0.5);
+    let lo = 0.25 - b * 0.5;
+    let hi = 0.25 + b * 0.5;
+    let x = clamp((hi - d) / max(hi - lo, 1e-5), 0.0, 1.0);
+    return x * x * (3.0 - 2.0 * x);
+}
+
+@compute @workgroup_size(16, 16)
+fn op_tile_heal(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let u = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let v = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let b = clamp(P.p0.x, 0.05, 0.48);
+    let is_hex = P.u_extra.x == 1u;
+    let is_col = P.dims.w == 1u;
+
+    if (is_hex) {
+        let px = 3;
+        let py = 4;
+        let p_exp = 1.0 + clamp(1.0 - b * 2.0, 0.0, 1.0) * 3.0;
+        let sx = fract1(u) * f32(px);
+        let sy = fract1(v) * f32(py);
+        let tx = sx - 0.5 * sy;
+        let ty = sy;
+        let ix = i32(floor(tx));
+        let iy = i32(floor(ty));
+        let fx = tx - f32(ix);
+        let fy = ty - f32(iy);
+
+        var vx: array<i32, 3>;
+        var vy: array<i32, 3>;
+        var rw: array<f32, 3>;
+        if (fx + fy <= 1.0) {
+            vx = array<i32, 3>(ix, ix + 1, ix);
+            vy = array<i32, 3>(iy, iy, iy + 1);
+            rw = array<f32, 3>(1.0 - fx - fy, fx, fy);
+        } else {
+            vx = array<i32, 3>(ix + 1, ix + 1, ix);
+            vy = array<i32, 3>(iy + 1, iy, iy + 1);
+            rw = array<f32, 3>(fx + fy - 1.0, 1.0 - fy, 1.0 - fx);
+        }
+        let w0 = pow(max(rw[0], 0.0), p_exp);
+        let w1 = pow(max(rw[1], 0.0), p_exp);
+        let w2 = pow(max(rw[2], 0.0), p_exp);
+        let wsum = max(w0 + w1 + w2, 1e-6);
+        let wt = vec3<f32>(w0 / wsum, w1 / wsum, w2 / wsum);
+
+        var uvs: array<vec2<f32>, 3>;
+        for (var k = 0; k < 3; k = k + 1) {
+            let vxk = vx[k];
+            let vyk = vy[k];
+            let jw = rem_i32(vyk, py);
+            let q = (vyk - jw) / py;
+            let iw = rem_i32(vxk + q * (py / 2), px);
+            let h = hash2(iw, jw, P.dims.z);
+            let h2 = hash_u32(h + 0x9e3779b9u);
+            let ou = 0.22 + hash_f32(h) * 0.56;
+            let ov = 0.22 + hash_f32(h2) * 0.56;
+            let du = (sx - (f32(vxk) + 0.5 * f32(vyk))) / f32(px);
+            let dv = (sy - f32(vyk)) / f32(py);
+            uvs[k] = vec2<f32>(clamp(ou + du * 0.58, 0.01, 0.99), clamp(ov + dv * 0.58, 0.01, 0.99));
+        }
+        let norm = max(sqrt(dot(wt, wt)), 1e-5);
+
+        if (is_col) {
+            var mu = vec3<f32>(0.0);
+            for (var j = 0; j < 4; j = j + 1) {
+                for (var i = 0; i < 4; i = i + 1) {
+                    mu += c0_bilerp((f32(i) + 0.5) * 0.25, (f32(j) + 0.5) * 0.25).xyz;
+                }
+            }
+            mu *= 0.0625;
+            let c0 = c0_bilerp(uvs[0].x, uvs[0].y).xyz;
+            let c1 = c0_bilerp(uvs[1].x, uvs[1].y).xyz;
+            let c2 = c0_bilerp(uvs[2].x, uvs[2].y).xyz;
+            let res = clamp(mu + (wt.x * (c0 - mu) + wt.y * (c1 - mu) + wt.z * (c2 - mu)) / norm, vec3<f32>(0.0), vec3<f32>(1.0));
+            out_c[idx] = pack_rgba(vec4<f32>(res, 1.0));
+        } else {
+            var mu = 0.0;
+            for (var j = 0; j < 4; j = j + 1) {
+                for (var i = 0; i < 4; i = i + 1) {
+                    mu += s0_bilerp((f32(i) + 0.5) * 0.25, (f32(j) + 0.5) * 0.25);
+                }
+            }
+            mu *= 0.0625;
+            let c0 = s0_bilerp(uvs[0].x, uvs[0].y);
+            let c1 = s0_bilerp(uvs[1].x, uvs[1].y);
+            let c2 = s0_bilerp(uvs[2].x, uvs[2].y);
+            out_s[idx] = clamp(mu + (wt.x * (c0 - mu) + wt.y * (c1 - mu) + wt.z * (c2 - mu)) / norm, 0.0, 1.0);
+        }
+        return;
+    }
+
+    // Diamond mode: 4-way half-period shifted partition-of-unity variance-preserving blend
+    let wu = heal_w1d(u, b);
+    let wv = heal_w1d(v, b);
+    let wu1 = 1.0 - wu;
+    let wv1 = 1.0 - wv;
+    let w00 = wu * wv;
+    let w10 = wu1 * wv;
+    let w01 = wu * wv1;
+    let w11 = wu1 * wv1;
+    let norm = max(sqrt(w00 * w00 + w10 * w10 + w01 * w01 + w11 * w11), 1e-5);
+
+    let u0 = f32(gid.x) / f32(P.dims.x);
+    let v0 = f32(gid.y) / f32(P.dims.y);
+    if (is_col) {
+        var mu = vec3<f32>(0.0);
+        for (var j = 0; j < 4; j = j + 1) {
+            for (var i = 0; i < 4; i = i + 1) {
+                mu += c0_bilerp((f32(i) + 0.5) * 0.25, (f32(j) + 0.5) * 0.25).xyz;
+            }
+        }
+        mu *= 0.0625;
+        let c00 = c0_bilerp(u0, v0).xyz;
+        let c10 = c0_bilerp(u0 + 0.5, v0).xyz;
+        let c01 = c0_bilerp(u0, v0 + 0.5).xyz;
+        let c11 = c0_bilerp(u0 + 0.5, v0 + 0.5).xyz;
+        let res = clamp(mu + (w00 * (c00 - mu) + w10 * (c10 - mu) + w01 * (c01 - mu) + w11 * (c11 - mu)) / norm, vec3<f32>(0.0), vec3<f32>(1.0));
+        out_c[idx] = pack_rgba(vec4<f32>(res, 1.0));
+    } else {
+        var mu = 0.0;
+        for (var j = 0; j < 4; j = j + 1) {
+            for (var i = 0; i < 4; i = i + 1) {
+                mu += s0_bilerp((f32(i) + 0.5) * 0.25, (f32(j) + 0.5) * 0.25);
+            }
+        }
+        mu *= 0.0625;
+        let c00 = s0_bilerp(u0, v0);
+        let c10 = s0_bilerp(u0 + 0.5, v0);
+        let c01 = s0_bilerp(u0, v0 + 0.5);
+        let c11 = s0_bilerp(u0 + 0.5, v0 + 0.5);
+        out_s[idx] = clamp(mu + (w00 * (c00 - mu) + w10 * (c10 - mu) + w01 * (c01 - mu) + w11 * (c11 - mu)) / norm, 0.0, 1.0);
+    }
+}
+
+// ---------- Periodic Domain-Warped Marble Mineral Veins (marble_veins) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_marble_veins(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let uu = fract1((f32(gid.x) + 0.5) / f32(P.dims.x));
+    let vv = fract1((f32(gid.y) + 0.5) / f32(P.dims.y));
+    let kxf = P.p0.x;
+    let kyf = P.p0.y;
+    let turb_k = clamp(P.p0.z, 0.0, 2.0);
+    let sharp = clamp(P.p0.w, 0.5, 16.0);
+    let octs = clamp(P.u_extra.x, 1u, 8u);
+
+    let turb1 = eval_fbm_wgsl(uu, vv, 1u, 3.0, octs, 2.0, 0.55, 0.0, P.dims.z);
+    let turb2 = eval_fbm_wgsl(fract1(uu + 0.37), fract1(vv + 0.61), 2u, 6.0, min(octs, 4u), 2.0, 0.52, 0.0, P.dims.z + 733u);
+
+    let phi1 = (uu * kxf + vv * kyf) + (turb1 - 0.5) * turb_k * 2.6 + (turb2 - 0.5) * turb_k * 0.65;
+    let v1 = pow(clamp(1.0 - abs(sin(phi1 * PI)), 0.0, 1.0), sharp);
+
+    let phi2 = (uu * kxf * 2.0 - vv * kyf + 0.25) + (turb2 - 0.5) * turb_k * 3.2;
+    let v2 = pow(clamp(1.0 - abs(sin(phi2 * PI)), 0.0, 1.0), clamp(sharp * 1.45, 1.0, 20.0));
+
+    out_s[gid.y * P.dims.x + gid.x] = clamp(v1 + 0.45 * v2 * (1.0 - 0.5 * v1), 0.0, 1.0);
+}

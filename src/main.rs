@@ -47,6 +47,7 @@ COMMON OPTIONS:
   --backend <auto|gpu|cpu> Execution backend (default: auto)
   --pack <preset[,...]>    Channel packing: orm (Unreal/glTF), rma, unity (MaskMap), godot, all (comma multi-select)
   --tile / --no-tile       (from-image) Enable/disable Deliot-Heitz hex stochastic tiling (default on)
+  --tileable               (from-image) Heal seams via variance-preserving tile_heal (--tile-mode diamond|hex)
   --html                   Export zero-CDN single-file interactive HTML5 PBR inspector
   --mtlx                   Export ASWF MaterialX v1.38 .mtlx XML (OpenPBR + Standard Surface)
   --usd                    Export OpenUSD #usda 1.0 scene + UsdPreviewSurface PBR material (.usda)
@@ -638,6 +639,7 @@ fn run() -> Result<(), String> {
                             | "--pack"
                             | "--name"
                             | "--scale"
+                            | "--tile-mode"
                             | "--rot-jitter"
                             | "--delight"
                             | "--normal-strength"
@@ -681,11 +683,16 @@ fn run() -> Result<(), String> {
             }
 
             let tile = !has_flag(rest, "--no-tile");
+            let tileable = has_flag(rest, "--tileable");
+            let tile_heal_mode = flag_val(rest, "", "--tile-mode")
+                .unwrap_or_else(|| "diamond".to_string());
             let photo_opts = PhotoToPbrOptions {
                 name: flag_val(rest, "", "--name").unwrap_or(default_name),
                 width,
                 height,
                 tile,
+                tileable,
+                tile_heal_mode,
                 tile_scale: flag_val(rest, "", "--scale")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(4.0),

@@ -10,9 +10,9 @@ use crate::cpu::noise::{
 };
 use crate::cpu::patterns::{
     eval_aniso_scratch, eval_cracks, eval_fabric_weave, eval_gabor_noise, eval_gradient,
-    eval_reaction_diffusion, eval_scratches, eval_shape, eval_splatter, eval_spline_stroke,
-    eval_tile_gen, eval_weave, eval_wood_grain, ScratchMode, SplatterBlend, SplatterParams,
-    SplatterPattern, TileOutput, TileParams, TilePattern, WeavePattern,
+    eval_marble_veins, eval_reaction_diffusion, eval_scratches, eval_shape, eval_splatter,
+    eval_spline_stroke, eval_tile_gen, eval_weave, eval_wood_grain, ScratchMode, SplatterBlend,
+    SplatterParams, SplatterPattern, TileOutput, TileParams, TilePattern, WeavePattern,
 };
 use crate::dsl::{ArgVal, MaterialGraph, NodeDef};
 use crate::image::{ColorBuf, NodeBuf, NormalFormat, PbrMaps, ScalarBuf};
@@ -355,6 +355,16 @@ fn eval_node(
                 eval_cracks(u, v, scale, width_f, warp, octaves, taper, seed)
             })))
         }
+        "marble_veins" => {
+            let veins = node.get_f32("veins", 4.0);
+            let turbulence = node.get_f32("turbulence", 0.65);
+            let sharpness = node.get_f32("sharpness", 3.0);
+            let angle = node.get_f32("angle", 35.0);
+            let octaves = node.get_u32("octaves", 4);
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_marble_veins(u, v, veins, turbulence, sharpness, angle, octaves, seed)
+            })))
+        }
         "edge_detect" => {
             let src = req_scalar(node, "src", bufs)?;
             let width_f = node.get_f32("width", 0.008);
@@ -443,6 +453,12 @@ fn eval_node(
             let rot_jitter = node.get_f32("rot_jitter", 1.0);
             let blend = node.get_f32("blend", 0.4);
             Ok(filters::stochastic_tile(src, scale, rot_jitter, blend, seed))
+        }
+        "tile_heal" => {
+            let src = req_node(node, "src", bufs)?;
+            let blend = node.get_f32("blend", 0.22);
+            let mode = node.get_str("mode", "diamond");
+            Ok(filters::tile_heal(src, blend, mode, seed))
         }
         "delight" => {
             let src = req_node(node, "src", bufs)?;

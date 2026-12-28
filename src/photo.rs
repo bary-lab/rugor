@@ -15,6 +15,8 @@ pub struct PhotoToPbrOptions {
     pub width: u32,
     pub height: u32,
     pub tile: bool,
+    pub tileable: bool,
+    pub tile_heal_mode: String,
     pub tile_scale: f32,
     pub rot_jitter: f32,
     pub delight_strength: f32,
@@ -30,6 +32,8 @@ impl Default for PhotoToPbrOptions {
             width: 1024,
             height: 1024,
             tile: true,
+            tileable: false,
+            tile_heal_mode: "diamond".to_string(),
             tile_scale: 4.0,
             rot_jitter: 0.35,
             delight_strength: 0.65,
@@ -53,7 +57,17 @@ pub fn build_photo_to_pbr_graph(image_path: &str, opts: &PhotoToPbrOptions) -> M
         ],
     }];
 
-    if opts.tile {
+    if opts.tileable {
+        nodes.push(NodeDef {
+            id: "photo_tiled".to_string(),
+            op: "tile_heal".to_string(),
+            args: vec![
+                ("src".to_string(), ArgVal::Ident("photo_raw".to_string())),
+                ("blend".to_string(), ArgVal::Float(0.22)),
+                ("mode".to_string(), ArgVal::Ident(opts.tile_heal_mode.clone())),
+            ],
+        });
+    } else if opts.tile {
         nodes.push(NodeDef {
             id: "photo_tiled".to_string(),
             op: "stochastic_tile".to_string(),

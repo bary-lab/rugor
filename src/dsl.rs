@@ -614,11 +614,13 @@ pub fn is_known_op(op: &str) -> bool {
             | "spline_stroke"
             | "reaction_diffusion"
             | "cracks"
+            | "marble_veins"
             | "image_input"
             | "dir_warp"
             | "multi_dir_warp"
             | "dir_blur"
             | "stochastic_tile"
+            | "tile_heal"
             | "delight"
             | "slope_blur"
             | "edge_detect"
@@ -679,11 +681,13 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("spline_stroke", "generator", "points([(x:y,...)]), width, softness, repeat, closed(0|1), mode(bezier|polyline)"),
         ("reaction_diffusion", "generator", "feed(0.01..0.09), kill(0.03..0.075), iters(20..600), scale(1..16), seed (Gray-Scott PDE)"),
         ("cracks", "generator", "scale(2..64), width(0.005..0.25), warp(0..0.5), octaves(1..4), taper(0..1), seed (Voronoi fracture network)"),
+        ("marble_veins", "generator", "veins(1..24), turbulence(0..2), sharpness(0.5..16), angle(deg), octaves(1..8), seed (periodic marble mineral veins)"),
         ("image_input", "generator", "path(\"file.png\"), mode(luma|rgb), colorspace(srgb|linear)"),
         ("dir_warp", "filter", "src, warp_map, intensity, angle"),
         ("multi_dir_warp", "filter", "src, warp_map, intensity, directions, angle, mode(avg|min|max|chain)"),
         ("dir_blur", "filter", "src, angle(deg), length(0.001..0.25), samples(3..64), kernel(gaussian|box)"),
         ("stochastic_tile", "filter", "src, scale, rot_jitter, blend, seed (Deliot-Heitz hex stochastic tiling)"),
+        ("tile_heal", "filter", "src, blend(0.05..0.48), mode(diamond|hex), seed (variance-preserving seamless tiling healer)"),
         ("delight", "filter", "src, radius, strength (high-pass photo shadow/highlight delighting)"),
         ("slope_blur", "filter", "src, slope, intensity, samples, mode(min|max|blur)"),
         ("edge_detect", "filter", "src, width, strength, roundness, mode(sobel|laplacian|morph)"),
@@ -1573,7 +1577,9 @@ mod tests {
         assert!(is_known_op("gabor_noise"));
         assert!(is_known_op("distance"));
         assert!(is_known_op("halftone"));
-        assert_eq!(all_op_specs().len(), 60);
+        assert!(is_known_op("tile_heal"));
+        assert!(is_known_op("marble_veins"));
+        assert_eq!(all_op_specs().len(), 62);
 
         let g1 = parse_rgm(MINIMAL_VALID).unwrap();
         let mut g2 = g1.clone();
@@ -1605,6 +1611,6 @@ mod tests {
         let g = parse_rgm(dsl).unwrap();
         let g2 = parse_rgm(&g.to_dsl()).unwrap();
         assert_eq!(g2.nodes.len(), g.nodes.len());
-        assert_eq!(all_op_specs().len(), 60);
+        assert_eq!(all_op_specs().len(), 62);
     }
 }
