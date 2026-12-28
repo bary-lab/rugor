@@ -25,6 +25,133 @@ pub fn evaluate_cpu(graph: &MaterialGraph, res_override: Option<u32>) -> Result<
     evaluate_cpu_dims(graph, res_override.map(|r| (r, r)))
 }
 
+/// Per-node CPU profiling measurement emitted by `profile_cpu_dims`.
+#[derive(Debug, Clone)]
+pub struct NodeProfile {
+    pub id: String,
+    pub op: String,
+    pub ms: f64,
+    pub pct: f64,
+}
+
+/// Full per-node performance profile of a `MaterialGraph` on CPU.
+#[derive(Debug, Clone)]
+pub struct GraphProfile {
+    pub material: String,
+    pub width: u32,
+    pub height: u32,
+    pub total_ms: f64,
+    pub mpix_per_sec: f64,
+    pub nodes: Vec<NodeProfile>,
+    pub hotspots: Vec<NodeProfile>,
+}
+
+impl GraphProfile {
+    pub fn to_json(&self) -> crate::json::JsonValue {
+        use crate::json::JsonValue;
+        let map_node = |n: &NodeProfile| {
+            JsonValue::obj(vec![
+                ("id", JsonValue::s(n.id.clone())),
+                ("op", JsonValue::s(n.op.clone())),
+                ("ms", JsonValue::n((n.ms * 1000.0).round() / 1000.0)),
+                ("pct", JsonValue::n((n.pct * 100.0).round() / 100.0)),
+            ])
+        };
+        JsonValue::obj(vec![
+            ("material", JsonValue::s(self.material.clone())),
+            ("width", JsonValue::u(self.width as usize)),
+            ("height", JsonValue::u(self.height as usize)),
+            (
+                "total_ms",
+                JsonValue::n((self.total_ms * 1000.0).round() / 1000.0),
+            ),
+            (
+                "mpix_per_sec",
+                JsonValue::n((self.mpix_per_sec * 100.0).round() / 100.0),
+            ),
+            (
+                "nodes",
+                JsonValue::arr(self.nodes.iter().map(map_node).collect()),
+            ),
+            (
+                "hotspots",
+                JsonValue::arr(self.hotspots.iter().map(map_node).collect()),
+            ),
+        ])
+    }
+}
+
+/// Evaluate a `MaterialGraph` on CPU while timing every live node individually to pinpoint
+/// technical-artist hotspots, percentage shares, and overall throughput (MPix/s).
+pub fn profile_cpu_dims(
+    graph: &MaterialGraph,
+    dims_override: Option<(u32, u32)>,
+) -> Result<GraphProfile, String> {
+    let order = graph.topo_order()?;
+    let (w, h) = dims_override.unwrap_or((graph.width, graph.height));
+    let live = graph.live_nodes();
+
+    let mut bufs: HashMap<String, NodeBuf> = HashMap::with_capacity(order.len());
+    let mut ff_cache: HashMap<(String, u32, bool), filters::FloodFillField> = HashMap::new();
+    let mut raw_timings: Vec<(String, String, f64)> = Vec::with_capacity(live.len());
+
+    for idx in order {
+        let node = &graph.nodes[idx];
+        if !live.contains(&node.id) {
+            continue;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let tn = Instant::now();
+        let val = eval_node(
+            node,
+            w,
+            h,
+            graph.seed,
+            graph.normal_format,
+            &bufs,
+            &mut ff_cache,
+        )?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let node_ms = tn.elapsed().as_secs_f64() * 1000.0;
+        #[cfg(target_arch = "wasm32")]
+        let node_ms = 0.0;
+        raw_timings.push((node.id.clone(), node.op.clone(), node_ms));
+        bufs.insert(node.id.clone(), val);
+    }
+
+    let total_ms: f64 = raw_timings.iter().map(|(_, _, ms)| *ms).sum();
+    let denom = if total_ms > 1e-9 { total_ms } else { 1.0 };
+    let nodes: Vec<NodeProfile> = raw_timings
+        .into_iter()
+        .map(|(id, op, ms)| NodeProfile {
+            id,
+            op,
+            ms,
+            pct: if total_ms > 1e-9 { ms * 100.0 / denom } else { 0.0 },
+        })
+        .collect();
+    let mut hotspots = nodes.clone();
+    hotspots.sort_by(|a, b| b.ms.total_cmp(&a.ms));
+    hotspots.truncate(5);
+
+    let mpix = (w as f64 * h as f64) / 1_000_000.0;
+    let mpix_per_sec = if total_ms > 1e-6 {
+        mpix / (total_ms / 1000.0)
+    } else {
+        0.0
+    };
+
+    Ok(GraphProfile {
+        material: graph.name.clone(),
+        width: w,
+        height: h,
+        total_ms,
+        mpix_per_sec,
+        nodes,
+        hotspots,
+    })
+}
+
 pub fn evaluate_cpu_dims(
     graph: &MaterialGraph,
     dims_override: Option<(u32, u32)>,
@@ -821,5 +948,34 @@ fn eval_node(
             Ok(filters::seam_fix(src, wf))
         }
         other => Err(format!("unsupported op '{other}'")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsl::parse_rgm;
+    use crate::presets::find_preset;
+
+    #[test]
+    fn test_profile_cpu_dims_hotspots_and_percentages_sum_to_100() {
+        let dsl = find_preset("weathered_brick").unwrap().dsl;
+        let g = parse_rgm(dsl).unwrap();
+        let prof = profile_cpu_dims(&g, Some((64, 64))).unwrap();
+        assert_eq!(prof.width, 64);
+        assert_eq!(prof.height, 64);
+        assert_eq!(prof.nodes.len(), g.live_nodes().len());
+        assert!(!prof.hotspots.is_empty() && prof.hotspots.len() <= 5);
+        for w in prof.hotspots.windows(2) {
+            assert!(w[0].ms >= w[1].ms, "hotspots must be sorted descending");
+        }
+        let pct_sum: f64 = prof.nodes.iter().map(|n| n.pct).sum();
+        assert!(
+            (pct_sum - 100.0).abs() < 0.1,
+            "node percentage shares must sum to ~100%: {pct_sum}"
+        );
+        assert!(prof.mpix_per_sec > 0.0);
+        let j = prof.to_json();
+        assert_eq!(j.get("material").unwrap().as_str(), Some("weathered_brick"));
     }
 }

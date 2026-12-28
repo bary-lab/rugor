@@ -860,6 +860,90 @@ pub const PRESETS: &[PresetInfo] = &[
 }
 "#,
     },
+    PresetInfo {
+        id: "slate_roof_shingles",
+        category: "stone",
+        summary: "Architectural Welsh slate roof shingles combining overlapping periodic scales(height|id), per-slate tonal shifts, physical height_blend crevice moss, and 4-scale curvature_ms chipped slate edges.",
+        dsl: r#"material "slate_roof_shingles" {
+  res: 1024
+  normal_format: opengl
+  seed: 2119
+
+  shingles = scales(cols=6, rows=8, overlap=0.36, bevel=0.22, jitter=0.1, out=height, seed=21)
+  slate_id = scales(cols=6, rows=8, overlap=0.36, bevel=0.22, jitter=0.1, out=id, seed=21)
+  cleavage = fbm(mode=simplex, scale=18, octaves=4, gain=0.55, seed=31)
+  slate_h = blend(a=shingles, b=cleavage, mode=overlay, opacity=0.16)
+
+  moss_h = fbm(mode=simplex, scale=12, octaves=4, gain=0.58, seed=47)
+  moss_mask = fbm(mode=perlin, scale=3, octaves=3, gain=0.5, seed=53)
+  height = height_blend(a=slate_h, b=moss_h, ha=slate_h, hb=moss_h, mask=moss_mask, contrast=0.84)
+  edge_wear = curvature_ms(src=shingles, radius=0.014, strength=1.5, mode=convex)
+
+  slate_base = color_ramp(src=slate_id, stops=[0.0:#3f464e, 0.5:#515a64, 1.0:#656f7a])
+  chip_col = color(#8b949e)
+  slate_col = blend(a=slate_base, b=chip_col, mask=edge_wear, mode=mix, opacity=0.32)
+  moss_col = color_ramp(src=moss_h, stops=[0.0:#38502b, 0.5:#506e3a, 1.0:#6f8c4a])
+  albedo = height_blend(a=slate_col, b=moss_col, ha=slate_h, hb=moss_h, mask=moss_mask, contrast=0.84)
+
+  normal = height_to_normal(src=height, strength=3.8, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.028, directions=10, steps=6, strength=1.18)
+  r_slate = levels(src=edge_wear, in_low=0.0, in_high=1.0, out_low=0.62, out_high=0.38)
+  r_moss = constant(0.88)
+  roughness = height_blend(a=r_slate, b=r_moss, ha=slate_h, hb=moss_h, mask=moss_mask, contrast=0.84)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#,
+    },
+    PresetInfo {
+        id: "rain_streaked_concrete",
+        category: "concrete",
+        summary: "Brutalist cast-in-place architectural concrete combining formwork panel seams, tie-rod bolt holes, downhill/gravity flow_warp rainwater runoff streaks, and wet/dry roughness contrast.",
+        dsl: r#"material "rain_streaked_concrete" {
+  res: 1024
+  normal_format: opengl
+  seed: 2219
+
+  panels = tile_gen(pattern=grid, tiles_x=2, tiles_y=2, mortar=0.016, bevel=0.025, rand_height=0.08, seed=22)
+  tie_holes = shape(kind=circle, repeat_x=4, repeat_y=4, radius=0.048, falloff=0.02)
+  pores = fbm(mode=simplex, scale=14, octaves=5, gain=0.56, seed=37)
+  p1 = blend(a=panels, b=tie_holes, mode=sub, opacity=0.45)
+  base_h = blend(a=p1, b=pores, mode=overlay, opacity=0.22)
+
+  stain_src = blend(a=tie_holes, b=pores, mode=max, opacity=0.35)
+  streaks = flow_warp(src=stain_src, guide=base_h, strength=0.11, steps=8, gravity=1.2)
+  height = blend(a=base_h, b=streaks, mode=sub, opacity=0.06)
+
+  conc_col = color_ramp(src=pores, stops=[0.0:#73726e, 0.5:#8e8d88, 1.0:#a6a49e])
+  damp_col = color_ramp(src=streaks, stops=[0.0:#4a4b49, 1.0:#656663])
+  albedo = blend(a=conc_col, b=damp_col, mask=streaks, mode=mix, opacity=0.62)
+
+  normal = height_to_normal(src=height, strength=3.2, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.028, directions=10, steps=6, strength=1.15)
+  r_dry = levels(src=pores, in_low=0.0, in_high=1.0, out_low=0.88, out_high=0.72)
+  r_wet = constant(0.32)
+  roughness = blend(a=r_dry, b=r_wet, mask=streaks, mode=mix, opacity=0.72)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#,
+    },
 ];
 
 pub fn find_preset(name: &str) -> Option<&'static PresetInfo> {

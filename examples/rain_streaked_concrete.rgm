@@ -1,0 +1,35 @@
+material "rain_streaked_concrete" {
+  res: 1024
+  normal_format: opengl
+  seed: 2219
+
+  panels = tile_gen(pattern=grid, tiles_x=2, tiles_y=2, mortar=0.016, bevel=0.025, rand_height=0.08, seed=22)
+  tie_holes = shape(kind=circle, repeat_x=4, repeat_y=4, radius=0.048, falloff=0.02)
+  pores = fbm(mode=simplex, scale=14, octaves=5, gain=0.56, seed=37)
+  p1 = blend(a=panels, b=tie_holes, mode=sub, opacity=0.45)
+  base_h = blend(a=p1, b=pores, mode=overlay, opacity=0.22)
+
+  stain_src = blend(a=tie_holes, b=pores, mode=max, opacity=0.35)
+  streaks = flow_warp(src=stain_src, guide=base_h, strength=0.11, steps=8, gravity=1.2)
+  height = blend(a=base_h, b=streaks, mode=sub, opacity=0.06)
+
+  conc_col = color_ramp(src=pores, stops=[0.0:#73726e, 0.5:#8e8d88, 1.0:#a6a49e])
+  damp_col = color_ramp(src=streaks, stops=[0.0:#4a4b49, 1.0:#656663])
+  albedo = blend(a=conc_col, b=damp_col, mask=streaks, mode=mix, opacity=0.62)
+
+  normal = height_to_normal(src=height, strength=3.2, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.028, directions=10, steps=6, strength=1.15)
+  r_dry = levels(src=pores, in_low=0.0, in_high=1.0, out_low=0.88, out_high=0.72)
+  r_wet = constant(0.32)
+  roughness = blend(a=r_dry, b=r_wet, mask=streaks, mode=mix, opacity=0.72)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}

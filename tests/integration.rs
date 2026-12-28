@@ -2663,7 +2663,7 @@ fn test_cli_usda_flag_end_to_end_and_spec_validation() {
 
 #[test]
 fn test_20_presets_milestone_terrazzo_and_corrugated_iron_cpu_gpu_parity() {
-    assert_eq!(PRESETS.len(), 20, "expected 20 flagship AAA presets milestone");
+    assert!(PRESETS.len() >= 20, "expected >= 20 flagship AAA presets milestone");
 
     for id in ["venetian_terrazzo_stone", "corrugated_rusted_iron"] {
         let p = find_preset(id).unwrap_or_else(|| panic!("preset '{id}' must exist"));
@@ -2846,5 +2846,129 @@ fn test_66ops_flow_warp_and_scales_cpu_gpu_parity() {
         assert!(h_mae < 0.015, "scales CPU/GPU height drift: {h_mae:.5}");
         assert!(r_mae < 0.015, "flow_warp scalar CPU/GPU drift: {r_mae:.5}");
         assert!(a_mae < 0.015, "flow_warp color CPU/GPU drift: {a_mae:.5}");
+    }
+}
+
+#[test]
+fn test_cse_dne_bit_exact_and_cli_graph_optimize() {
+    let dup_and_dead = r#"material "cse_dne_bit_exact" {
+  res: 128
+  normal_format: opengl
+  seed: 19
+
+  n_a = fbm(mode=simplex, scale=6, octaves=4, gain=0.55)
+  n_b = fbm(gain=0.55, octaves=4, scale=6, mode=simplex)
+  inv_a = invert(src=n_a)
+  inv_b = invert(src=n_b)
+  dead_x = voronoi(scale=5, mode=f1)
+  dead_y = invert(src=dead_x)
+
+  height = blend(a=inv_a, b=inv_b, mode=mix, opacity=0.5)
+  albedo = color_ramp(src=height, stops=[0.0:#4a4844, 1.0:#b8b2a8])
+  normal = height_to_normal(src=height, strength=3.0, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.025, directions=8, steps=6, strength=1.0)
+  roughness = levels(src=height, in_low=0.0, in_high=1.0, out_low=0.75, out_high=0.35)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#;
+    let raw_g = parse_rgm(dup_and_dead).unwrap();
+    let (opt_g, rep) = rugor::dsl::optimize_graph(&raw_g).unwrap();
+    assert_eq!(rep.before_nodes, 12);
+    assert_eq!(rep.cse_merged, 2, "expected n_b->n_a and inv_b->inv_a merges");
+    assert_eq!(rep.dne_removed, 2, "expected dead_x and dead_y pruned");
+    assert_eq!(rep.after_nodes, 8);
+
+    // Strictly bit-exact per-pixel equivalence across ALL PBR channels!
+    let m_raw = evaluate(&raw_g, Some(128), EvalBackend::Cpu).unwrap();
+    let m_opt = evaluate(&opt_g, Some(128), EvalBackend::Cpu).unwrap();
+    assert_eq!(m_raw.albedo.data, m_opt.albedo.data);
+    assert_eq!(m_raw.normal.data, m_opt.normal.data);
+    assert_eq!(m_raw.roughness.data, m_opt.roughness.data);
+    assert_eq!(m_raw.metallic.data, m_opt.metallic.data);
+    assert_eq!(m_raw.height.data, m_opt.height.data);
+    assert_eq!(m_raw.ao.data, m_opt.ao.data);
+
+    // Verify CLI `rugor graph --optimize` removes duplicates and dead branches
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp = std::env::temp_dir().join(format!("rugor_cse_opt_{}.rgm", std::process::id()));
+    fs::write(&tmp, dup_and_dead).unwrap();
+    let out = std::process::Command::new(bin)
+        .args(["graph", "-i", tmp.to_str().unwrap(), "--optimize", "--format", "mermaid"])
+        .output()
+        .expect("run rugor graph --optimize");
+    let _ = fs::remove_file(&tmp);
+    assert!(out.status.success());
+    let mmd = String::from_utf8_lossy(&out.stdout);
+    assert!(mmd.starts_with("flowchart LR\n"));
+    assert!(!mmd.contains("n_n_b"));
+    assert!(!mmd.contains("n_inv_b"));
+    assert!(!mmd.contains("n_dead_x"));
+}
+
+#[test]
+fn test_cli_bench_per_node_profiler_json_and_text() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let out_j = std::process::Command::new(bin)
+        .args(["bench", "--preset", "slate_roof_shingles", "--res", "128", "--json"])
+        .output()
+        .expect("run rugor bench --json");
+    assert!(out_j.status.success(), "rugor bench --json failed: {}", String::from_utf8_lossy(&out_j.stderr));
+    let prof = parse_json(&String::from_utf8_lossy(&out_j.stdout)).unwrap();
+    assert_eq!(prof.get("material").unwrap().as_str(), Some("slate_roof_shingles"));
+    assert_eq!(prof.get("width").unwrap().as_u64(), Some(128));
+    assert!(prof.get("total_ms").unwrap().as_f64().unwrap() > 0.0);
+    assert!(prof.get("mpix_per_sec").unwrap().as_f64().unwrap() > 0.0);
+    let hotspots = prof.get("hotspots").unwrap().as_array().unwrap();
+    assert!(!hotspots.is_empty() && hotspots.len() <= 5);
+
+    let out_t = std::process::Command::new(bin)
+        .args(["bench", "--preset", "rain_streaked_concrete", "--res", "64"])
+        .output()
+        .expect("run rugor bench text");
+    assert!(out_t.status.success());
+    let text = String::from_utf8_lossy(&out_t.stdout);
+    assert!(text.contains("Top Hotspots:"));
+    assert!(text.contains("MPix/s"));
+}
+
+#[test]
+fn test_22_presets_slate_shingles_and_rain_concrete_cpu_gpu_parity() {
+    assert_eq!(PRESETS.len(), 22, "expected 22 flagship AAA presets");
+
+    for id in ["slate_roof_shingles", "rain_streaked_concrete"] {
+        let p = find_preset(id).unwrap_or_else(|| panic!("preset '{id}' must exist"));
+        let g = parse_rgm(p.dsl).unwrap();
+        assert!(g.estimated_tokens() < 600, "preset '{id}' tokens too high: {}", g.estimated_tokens());
+
+        let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).unwrap();
+        let cpu_rep = audit_pbr_maps(&cpu);
+        assert_eq!(cpu_rep.score, 100, "preset '{id}' CPU audit failed: {:?}", cpu_rep.issues);
+
+        if rugor::gpu::is_available() {
+            let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).unwrap();
+            let gpu_rep = audit_pbr_maps(&gpu);
+            assert_eq!(gpu_rep.score, 100, "preset '{id}' GPU audit failed: {:?}", gpu_rep.issues);
+
+            let n = cpu.height.data.len() as f32;
+            let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+                .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+                .sum::<f32>() / n;
+            let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter())
+                .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+            let r_mae = cpu.roughness.data.iter().zip(gpu.roughness.data.iter())
+                .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+            assert!(alb_mae < 0.015, "{id} albedo CPU/GPU drift: {alb_mae:.5}");
+            assert!(h_mae < 0.015, "{id} height CPU/GPU drift: {h_mae:.5}");
+            assert!(r_mae < 0.015, "{id} roughness CPU/GPU drift: {r_mae:.5}");
+        }
     }
 }

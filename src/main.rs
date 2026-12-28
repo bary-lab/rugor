@@ -2,9 +2,10 @@
 //! Rugor CLI — Zero-dependency command-line interface & MCP server for procedural 4K PBR synthesis.
 
 use rugor::audit::{analyze_pbr_histograms, audit_pbr_maps, autofix_graph, diff_pbr_maps};
+use rugor::cpu::profile_cpu_dims;
 use rugor::dsl::{
-    all_op_specs, diff_graphs, export_graph_dot, export_graph_mermaid, optimize_graph_dne,
-    parse_res_spec, parse_rgm, MaterialGraph,
+    all_op_specs, diff_graphs, export_graph_dot, export_graph_mermaid, optimize_graph,
+    optimize_graph_cse, optimize_graph_dne, parse_res_spec, parse_rgm, MaterialGraph,
 };
 use rugor::export::{export_pbr_maps, sanitize_name, ExportOptions, PackTarget};
 use rugor::image::NormalFormat;
@@ -31,11 +32,11 @@ COMMANDS:
   from-image  Convert ANY PNG photo into seamless 4K PBR maps + .glb/.mtlx/.html (Deliot-Heitz + delight)
   eval        Run deterministic PBR physics & seamless-MSE audit (with optional --autofix)
   inspect     Static DAG diagnostics (depth, live/dead nodes, op histogram, tokens, channels, est. RAM)
-  graph       Export material DAG flowchart as Mermaid or Graphviz DOT (`--format mermaid|dot [--dne]`)
+  graph       Export material DAG flowchart as Mermaid or Graphviz DOT (`--format mermaid|dot [--optimize|--cse|--dne]`)
   diff        Semantic .rgm graph diff + optional --res N visual PSNR/MAE & PBR score delta
   preview     Render Cook-Torrance GGX raytraced studio material ball + 2x2 tiled & contact sheets
   patch       Semantically patch parameters (<node>.<param>=<val>) in a .rgm graph
-  bench       Benchmark 1K/2K/4K PBR synthesis speed across GPU & CPU SIMD backends
+  bench       Per-node technical-artist profiler (`--res 512 [--json]`) or multi-res 1K/2K/4K/8K benchmark
   presets     List built-in AAA procedural PBR presets (use --dump <id> to print .rgm DSL)
   ops         List all supported procedural node ops & parameters
   fmt         Format and validate a .rgm material file
@@ -191,7 +192,13 @@ fn run() -> Result<(), String> {
         }
         "graph" => {
             let mut graph = load_graph(rest)?;
-            if has_flag(rest, "--dne") {
+            if has_flag(rest, "--optimize") {
+                let (opt, _rep) = optimize_graph(&graph)?;
+                graph = opt;
+            } else if has_flag(rest, "--cse") {
+                let (opt, _rep) = optimize_graph_cse(&graph)?;
+                graph = opt;
+            } else if has_flag(rest, "--dne") {
                 let (opt, _rep) = optimize_graph_dne(&graph)?;
                 graph = opt;
             }
@@ -948,6 +955,54 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "bench" => {
+            let has_file = flag_val(rest, "-i", "--input").is_some()
+                || rest.iter().any(|a| !a.starts_with('-') && (a.ends_with(".rgm") || PathBuf::from(a).exists()));
+            let wants_profile = has_file
+                || flag_val(rest, "-r", "--res").is_some()
+                || flag_val(rest, "", "--width").is_some()
+                || has_flag(rest, "--json")
+                || has_flag(rest, "--profile");
+
+            if wants_profile {
+                let graph = if has_file || flag_val(rest, "", "--preset").is_some() {
+                    load_graph(rest)?
+                } else {
+                    let info = find_preset("weathered_brick")
+                        .ok_or_else(|| "default preset weathered_brick missing".to_string())?;
+                    parse_rgm(info.dsl)?
+                };
+                let dims = parse_dims_flags(rest, &graph)?.unwrap_or((512, 512));
+                let prof = profile_cpu_dims(&graph, Some(dims))?;
+                if has_flag(rest, "--json") {
+                    println!("{}", prof.to_json().to_json_pretty());
+                } else {
+                    println!(
+                        "Per-Node Profile '{}' ({}x{}, {} live nodes) | Total: {:.2} ms | Throughput: {:.2} MPix/s",
+                        prof.material,
+                        prof.width,
+                        prof.height,
+                        prof.nodes.len(),
+                        prof.total_ms,
+                        prof.mpix_per_sec
+                    );
+                    println!("  Top Hotspots:");
+                    for h in &prof.hotspots {
+                        println!(
+                            "    {:<20} [{:<20}] {:>8.2} ms ({:>5.1}%)",
+                            h.id, h.op, h.ms, h.pct
+                        );
+                    }
+                    println!("  All Nodes (Topological):");
+                    for n in &prof.nodes {
+                        println!(
+                            "    {:<20} [{:<20}] {:>8.2} ms ({:>5.1}%)",
+                            n.id, n.op, n.ms, n.pct
+                        );
+                    }
+                }
+                return Ok(());
+            }
+
             let preset_id = flag_val(rest, "", "--preset").unwrap_or_else(|| "weathered_brick".to_string());
             let info = find_preset(&preset_id).ok_or_else(|| format!("unknown preset '{preset_id}'"))?;
             let graph = parse_rgm(info.dsl)?;

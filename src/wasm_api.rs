@@ -3,9 +3,11 @@
 //! without requiring filesystem access or threads.
 
 use crate::audit::{analyze_pbr_histograms, audit_pbr_maps, diff_pbr_maps};
+use crate::cpu::profile_cpu_dims;
 use crate::dsl::{
     diff_graphs, export_graph_dot as dsl_export_graph_dot,
-    export_graph_mermaid as dsl_export_graph_mermaid, optimize_graph_dne, parse_rgm,
+    export_graph_mermaid as dsl_export_graph_mermaid, optimize_graph, optimize_graph_dne,
+    parse_rgm,
 };
 use crate::export::{encode_normal_buf_png, encode_normal_png, encode_packed_png, glb, mtlx, png, usd, PackFormat};
 use crate::image::{f32_to_u16, f32_to_u8, linear_to_srgb, NormalFormat};
@@ -321,6 +323,33 @@ pub fn optimize_dsl_dne_json(dsl: &str) -> Result<String, String> {
     Ok(obj.to_json_pretty())
 }
 
+/// Run combined CSE + DNE optimization (`optimize_graph`) on a `.rgm` DSL in memory and return
+/// JSON with `before_nodes`, `after_nodes`, `cse_merged`, `dne_removed`, and optimized `dsl`.
+pub fn optimize_dsl_json(dsl: &str) -> Result<String, String> {
+    let graph = parse_rgm(dsl)?;
+    let (opt, rep) = optimize_graph(&graph)?;
+    let obj = JsonValue::obj(vec![
+        ("before_nodes", JsonValue::u(rep.before_nodes)),
+        ("after_nodes", JsonValue::u(rep.after_nodes)),
+        ("cse_merged", JsonValue::u(rep.cse_merged)),
+        ("dne_removed", JsonValue::u(rep.dne_removed)),
+        (
+            "removed_nodes",
+            JsonValue::arr(rep.removed_nodes.into_iter().map(JsonValue::s).collect()),
+        ),
+        ("dsl", JsonValue::s(opt.to_dsl())),
+    ]);
+    Ok(obj.to_json_pretty())
+}
+
+/// Profile every live node in a `.rgm` DSL at `res x res` on CPU and return JSON timings/hotspots.
+pub fn profile_dsl_json(dsl: &str, res: u32) -> Result<String, String> {
+    let graph = parse_rgm(dsl)?;
+    let r = res.clamp(64, 2048);
+    let prof = profile_cpu_dims(&graph, Some((r, r)))?;
+    Ok(prof.to_json().to_json_pretty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,5 +432,31 @@ mod tests {
         assert!(dot.starts_with("digraph "));
         let dne = parse_json(&optimize_dsl_dne_json(dsl).unwrap()).unwrap();
         assert_eq!(dne.get("before_nodes").unwrap().as_u64(), dne.get("after_nodes").unwrap().as_u64());
+    }
+
+    #[test]
+    fn test_wasm_api_optimize_dsl_cse_dne() {
+        let dsl = r#"material "wasm_opt" {
+  res: 64
+  seed: 5
+  a = fbm(mode=simplex, scale=4, octaves=3)
+  b = fbm(octaves=3, mode=simplex, scale=4)
+  dead = perlin(scale=8)
+  h = blend(a=a, b=b, mode=mix, opacity=0.5)
+  n = height_to_normal(src=h, strength=2.0)
+  ao = height_to_ao(src=h, radius=0.02, directions=6, steps=4)
+  alb = color_ramp(src=h, stops=[0.0:#4a4a4a, 1.0:#b8b8b8])
+  r = constant(0.5)
+  m = constant(0.0)
+  output { albedo: alb  normal: n  roughness: r  metallic: m  height: h  ao: ao }
+}"#;
+        let opt = parse_json(&optimize_dsl_json(dsl).unwrap()).unwrap();
+        assert_eq!(opt.get("before_nodes").unwrap().as_u64(), Some(9));
+        assert_eq!(opt.get("cse_merged").unwrap().as_u64(), Some(1));
+        assert_eq!(opt.get("dne_removed").unwrap().as_u64(), Some(1));
+        assert_eq!(opt.get("after_nodes").unwrap().as_u64(), Some(7));
+
+        let prof = parse_json(&profile_dsl_json(dsl, 64).unwrap()).unwrap();
+        assert_eq!(prof.get("nodes").unwrap().as_array().unwrap().len(), 8);
     }
 }

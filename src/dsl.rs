@@ -1432,6 +1432,211 @@ pub fn optimize_graph_dne(graph: &MaterialGraph) -> Result<(MaterialGraph, DneRe
     ))
 }
 
+/// Summary of Structural Common Subexpression Elimination (`optimize_graph_cse`).
+#[derive(Debug, Clone)]
+pub struct CseReport {
+    pub before_nodes: usize,
+    pub after_nodes: usize,
+    pub cse_merged: usize,
+    pub merged_pairs: Vec<(String, String)>,
+}
+
+/// Summary of Combined Graph Optimization (`optimize_graph` = CSE + DNE).
+#[derive(Debug, Clone)]
+pub struct OptimizeReport {
+    pub before_nodes: usize,
+    pub after_nodes: usize,
+    pub cse_merged: usize,
+    pub dne_removed: usize,
+    pub merged_pairs: Vec<(String, String)>,
+    pub removed_nodes: Vec<String>,
+}
+
+fn is_input_port_key(k: &str) -> bool {
+    matches!(
+        k,
+        "src"
+            | "a"
+            | "b"
+            | "mask"
+            | "slope"
+            | "warp_map"
+            | "height"
+            | "ao"
+            | "curv"
+            | "normal"
+            | "base"
+            | "detail"
+            | "gradient"
+            | "ha"
+            | "hb"
+            | "guide"
+    )
+}
+
+fn exact_f32_bits(v: f32) -> u32 {
+    if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
+}
+
+fn canonical_cse_arg(v: &ArgVal, out: &mut String) {
+    match v {
+        ArgVal::Float(f) => {
+            let _ = write!(out, "F:{:08x}", exact_f32_bits(*f));
+        }
+        ArgVal::Ident(s) => {
+            let _ = write!(out, "I:{}:{}", s.len(), s);
+        }
+        ArgVal::Color(c) => {
+            let _ = write!(
+                out,
+                "C:{:08x},{:08x},{:08x}",
+                exact_f32_bits(c[0]),
+                exact_f32_bits(c[1]),
+                exact_f32_bits(c[2])
+            );
+        }
+        ArgVal::Stops(st) => {
+            out.push_str("S:[");
+            for (pos, c) in st {
+                let _ = write!(
+                    out,
+                    "{:08x}:{:08x},{:08x},{:08x};",
+                    exact_f32_bits(*pos),
+                    exact_f32_bits(c[0]),
+                    exact_f32_bits(c[1]),
+                    exact_f32_bits(c[2])
+                );
+            }
+            out.push(']');
+        }
+        ArgVal::Curve(pts) => {
+            out.push_str("V:[");
+            for (x, y) in pts {
+                let _ = write!(out, "{:08x}:{:08x};", exact_f32_bits(*x), exact_f32_bits(*y));
+            }
+            out.push(']');
+        }
+    }
+}
+
+fn canonical_cse_signature(node: &NodeDef) -> String {
+    let mut pairs: Vec<(&str, &ArgVal)> = node.args.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    pairs.sort_by(|a, b| a.0.cmp(b.0));
+    let mut sig = String::with_capacity(96);
+    sig.push_str(&node.op);
+    sig.push('|');
+    for (k, v) in pairs {
+        sig.push_str(k);
+        sig.push('=');
+        canonical_cse_arg(v, &mut sig);
+        sig.push(';');
+    }
+    sig
+}
+
+fn resolve_alias(id: &str, alias: &HashMap<String, String>) -> String {
+    let mut cur = id;
+    while let Some(next) = alias.get(cur) {
+        cur = next.as_str();
+    }
+    cur.to_string()
+}
+
+/// Structural Common Subexpression Elimination (`optimize_graph_cse`):
+/// Deduplicates pure nodes with identical `(op, sorted exact parameters, canonical inputs)` in
+/// topological order, rewrites all downstream node & output references, and preserves bit-exact
+/// per-pixel evaluation across all PBR channels.
+pub fn optimize_graph_cse(graph: &MaterialGraph) -> Result<(MaterialGraph, CseReport), String> {
+    let order = graph.topo_order()?;
+    let before_nodes = graph.nodes.len();
+    let mut alias: HashMap<String, String> = HashMap::new();
+    let mut seen: HashMap<String, String> = HashMap::new();
+    let mut merged_pairs: Vec<(String, String)> = Vec::new();
+    let mut rewritten: HashMap<usize, NodeDef> = HashMap::with_capacity(before_nodes);
+
+    for idx in order {
+        let mut node = graph.nodes[idx].clone();
+        for (k, v) in &mut node.args {
+            if is_input_port_key(k)
+                && let ArgVal::Ident(dep) = v
+            {
+                *dep = resolve_alias(dep, &alias);
+            }
+        }
+        let sig = canonical_cse_signature(&node);
+        if let Some(canon_id) = seen.get(&sig) {
+            alias.insert(node.id.clone(), canon_id.clone());
+            merged_pairs.push((node.id.clone(), canon_id.clone()));
+        } else {
+            seen.insert(sig, node.id.clone());
+            rewritten.insert(idx, node);
+        }
+    }
+
+    let mut kept = Vec::with_capacity(rewritten.len());
+    for i in 0..before_nodes {
+        if let Some(n) = rewritten.remove(&i) {
+            kept.push(n);
+        }
+    }
+
+    let mut optimized = graph.clone();
+    optimized.nodes = kept;
+    optimized.output.albedo = resolve_alias(&optimized.output.albedo, &alias);
+    optimized.output.normal = resolve_alias(&optimized.output.normal, &alias);
+    optimized.output.roughness = resolve_alias(&optimized.output.roughness, &alias);
+    optimized.output.metallic = resolve_alias(&optimized.output.metallic, &alias);
+    optimized.output.height = resolve_alias(&optimized.output.height, &alias);
+    optimized.output.ao = resolve_alias(&optimized.output.ao, &alias);
+    if let Some(ref mut em) = optimized.output.emissive {
+        *em = resolve_alias(em, &alias);
+    }
+    if let Some(ref mut cc) = optimized.output.clearcoat {
+        *cc = resolve_alias(cc, &alias);
+    }
+    if let Some(ref mut bn) = optimized.output.bent_normal {
+        *bn = resolve_alias(bn, &alias);
+    }
+    if let Some(ref mut an) = optimized.output.anisotropy {
+        *an = resolve_alias(an, &alias);
+    }
+    if let Some(ref mut sss) = optimized.output.subsurface {
+        *sss = resolve_alias(sss, &alias);
+    }
+
+    let after_nodes = optimized.nodes.len();
+    let cse_merged = merged_pairs.len();
+    Ok((
+        optimized,
+        CseReport {
+            before_nodes,
+            after_nodes,
+            cse_merged,
+            merged_pairs,
+        },
+    ))
+}
+
+/// Combined Graph Optimizer (`optimize_graph` = CSE followed by DNE).
+/// Folds identical subexpressions and prunes all unreachable dead branches while guaranteeing
+/// bit-exact per-pixel output equivalence across all PBR channels.
+pub fn optimize_graph(graph: &MaterialGraph) -> Result<(MaterialGraph, OptimizeReport), String> {
+    let before_nodes = graph.nodes.len();
+    let (after_cse, cse_rep) = optimize_graph_cse(graph)?;
+    let (final_g, dne_rep) = optimize_graph_dne(&after_cse)?;
+    Ok((
+        final_g,
+        OptimizeReport {
+            before_nodes,
+            after_nodes: dne_rep.after_nodes,
+            cse_merged: cse_rep.cse_merged,
+            dne_removed: dne_rep.removed_nodes.len(),
+            merged_pairs: cse_rep.merged_pairs,
+            removed_nodes: dne_rep.removed_nodes,
+        },
+    ))
+}
+
 fn op_category(op: &str) -> &'static str {
     all_op_specs()
         .iter()
@@ -1851,5 +2056,38 @@ mod tests {
         assert!(dot.trim_end().ends_with('}'));
         assert!(!dot.contains("dead_a"));
         assert!(dot.contains("-> \"PBR_OUTPUT\" [label=\"normal\""));
+    }
+
+    #[test]
+    fn test_cse_and_combined_optimize_graph_merges_duplicates_and_prunes_dead() {
+        let dsl = r#"material "cse_dne_unit" {
+  res: 64
+  seed: 19
+  h1 = fbm(mode=simplex, scale=4, octaves=3)
+  h2 = fbm(octaves=3, scale=4, mode=simplex)
+  inv1 = invert(src=h1)
+  inv2 = invert(src=h2)
+  dead_dup = fbm(mode=simplex, scale=4, octaves=3)
+  dead_leaf = perlin(scale=12)
+  h = blend(a=inv1, b=inv2, mode=mix, opacity=0.5)
+  n = height_to_normal(src=h, strength=2.0)
+  ao = height_to_ao(src=h, radius=0.02, directions=6, steps=4)
+  alb = color_ramp(src=h, stops=[0.0:#4a4a4a, 1.0:#b8b8b8])
+  r = constant(0.5)
+  m = constant(0.0)
+  output { albedo: alb  normal: n  roughness: r  metallic: m  height: h  ao: ao }
+}"#;
+        let g = parse_rgm(dsl).unwrap();
+        let (opt, rep) = optimize_graph(&g).unwrap();
+        assert_eq!(rep.before_nodes, 12);
+        // h2 -> h1, dead_dup -> h1, inv2 -> inv1 (3 CSE merges) + dead_leaf (1 DNE prune) = 8 remaining!
+        assert_eq!(rep.cse_merged, 3, "expected 3 CSE merges: {:?}", rep.merged_pairs);
+        assert_eq!(rep.dne_removed, 1, "expected 1 DNE prune: {:?}", rep.removed_nodes);
+        assert_eq!(rep.after_nodes, 8);
+        assert!(opt.topo_order().is_ok());
+        // Downstream blend node `h` must now point both a and b to `inv1`
+        let h_node = opt.node("h").unwrap();
+        assert_eq!(h_node.get_ref("a"), Some("inv1"));
+        assert_eq!(h_node.get_ref("b"), Some("inv1"));
     }
 }
