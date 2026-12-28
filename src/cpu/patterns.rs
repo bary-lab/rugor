@@ -1565,6 +1565,109 @@ pub fn eval_marble_veins(
     (v1 + 0.45 * v2 * (1.0 - 0.5 * v1)).clamp(0.0, 1.0)
 }
 
+/// Torus-Periodic Free-Position Shape Splatter (`shape_splatter`).
+/// Scatters `count` (1..=256) randomly positioned, rotated, and scale-varied shapes
+/// (`circle`, `square`, `diamond`, `pebble`) across the flat 2-torus with exact shortest-wrap
+/// distance and `max`/`add` blending. Zero grid regularity, 100% seamless across all 4 edges.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_shape_splatter(
+    u: f32,
+    v: f32,
+    count: u32,
+    radius: f32,
+    scale_var: f32,
+    shape: &str,
+    blend: &str,
+    softness: f32,
+    seed: u32,
+) -> f32 {
+    let uu = u.rem_euclid(1.0);
+    let vv = v.rem_euclid(1.0);
+    let n = count.clamp(1, 256);
+    let base_r = radius.clamp(0.005, 0.35);
+    let sc_var = scale_var.clamp(0.0, 0.85);
+    let soft = softness.clamp(0.01, 0.9);
+    let shape_id: u32 = match shape.to_ascii_lowercase().as_str() {
+        "square" | "box" | "tile" => 1,
+        "diamond" | "rhombus" => 2,
+        "pebble" | "stone" | "rock" | "gravel" => 3,
+        _ => 0, // circle
+    };
+    let is_add = blend.eq_ignore_ascii_case("add");
+
+    let mut acc = 0.0f32;
+    for i in 0..n {
+        let h0 = hash_u32(
+            i.wrapping_add(1)
+                .wrapping_mul(747_796_405)
+                .wrapping_add(seed.wrapping_mul(2_891_336_453))
+                .wrapping_add(1),
+        );
+        let h1 = hash_u32(h0.wrapping_add(0x9e37_79b9));
+        let h2 = hash_u32(h1.wrapping_add(0x85eb_ca6b));
+        let h3 = hash_u32(h2.wrapping_add(0xc2b2_ae35));
+        let h4 = hash_u32(h3.wrapping_add(0x27d4_eb2f));
+
+        let cx = hash_f32(h0);
+        let cy = hash_f32(h1);
+        let r = (base_r * (1.0 + (hash_f32(h2) * 2.0 - 1.0) * sc_var)).max(0.003);
+
+        let mut dx = uu - cx;
+        if dx > 0.5 {
+            dx -= 1.0;
+        } else if dx < -0.5 {
+            dx += 1.0;
+        }
+        let mut dy = vv - cy;
+        if dy > 0.5 {
+            dy -= 1.0;
+        } else if dy < -0.5 {
+            dy += 1.0;
+        }
+
+        let bound = r * 1.5;
+        if dx * dx + dy * dy > bound * bound {
+            continue;
+        }
+
+        let ang = hash_f32(h3) * TAU;
+        let (sa, ca) = ang.sin_cos();
+        let inv_r = 1.0 / r;
+        let lx = (dx * ca + dy * sa) * inv_r;
+        let ly = (-dx * sa + dy * ca) * inv_r;
+
+        let sd = match shape_id {
+            1 => lx.abs().max(ly.abs()) - 0.85,
+            2 => (lx.abs() + ly.abs()) - 1.0,
+            3 => {
+                let asp = 0.74 + 0.52 * hash_f32(h4);
+                let ex = lx * asp;
+                let ey = ly / asp;
+                let a = ey.atan2(ex);
+                let ph1 = hash_f32(h0 ^ 0x517c_c1b7) * TAU;
+                let ph2 = hash_f32(h1 ^ 0x27d4_eb2f) * TAU;
+                let r_peb = 0.88 + 0.08 * (a * 2.0 + ph1).cos() + 0.06 * (a * 3.0 + ph2).sin();
+                (ex * ex + ey * ey).sqrt() - r_peb
+            }
+            _ => (lx * lx + ly * ly).sqrt() - 1.0,
+        };
+
+        let m = 1.0 - smoothstep(-soft, soft, sd);
+        if m <= 1e-4 {
+            continue;
+        }
+        let lum = 0.78 + 0.22 * hash_f32(h4 ^ 0x9e37_79b9);
+        let val = (m * lum).clamp(0.0, 1.0);
+        if is_add {
+            acc = (acc + val).min(1.0);
+        } else if val > acc {
+            acc = val;
+        }
+    }
+    acc.clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2005,5 +2108,42 @@ mod tests {
         assert!(sum_sharp < sum_soft * 0.55, "higher sharpness must narrow veins: {sum_sharp} vs {sum_soft}");
         assert!(max_sharp > 0.75, "sharp veins must preserve bright ridge peak: {max_sharp}");
         assert!(angle_diff > 100.0, "angle=0 vs 90 must rotate vein field: {angle_diff}");
+    }
+
+    #[test]
+    fn test_shape_splatter_periodic_shapes_blend_and_count() {
+        for shape in ["circle", "square", "diamond", "pebble"] {
+            for i in 0..32 {
+                let t = (i as f32 + 0.5) / 32.0;
+                let u0 = eval_shape_splatter(0.0, t, 48, 0.06, 0.4, shape, "max", 0.15, 42);
+                let u1 = eval_shape_splatter(1.0, t, 48, 0.06, 0.4, shape, "max", 0.15, 42);
+                let v0 = eval_shape_splatter(t, 0.0, 48, 0.06, 0.4, shape, "max", 0.15, 42);
+                let v1 = eval_shape_splatter(t, 1.0, 48, 0.06, 0.4, shape, "max", 0.15, 42);
+                assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+                assert!((u0 - u1).abs() < 1e-5, "shape_splatter({shape}) u seam: {u0} vs {u1}");
+                assert!((v0 - v1).abs() < 1e-5, "shape_splatter({shape}) v seam: {v0} vs {v1}");
+            }
+        }
+        // Higher count raises coverage; add blend >= max blend everywhere
+        let mut cov_lo = 0.0f32;
+        let mut cov_hi = 0.0f32;
+        let mut sum_max = 0.0f32;
+        let mut sum_add = 0.0f32;
+        for y in 0..48 {
+            for x in 0..48 {
+                let u = (x as f32 + 0.5) / 48.0;
+                let v = (y as f32 + 0.5) / 48.0;
+                let a = eval_shape_splatter(u, v, 12, 0.06, 0.35, "pebble", "max", 0.15, 7);
+                let b = eval_shape_splatter(u, v, 72, 0.06, 0.35, "pebble", "max", 0.15, 7);
+                let c = eval_shape_splatter(u, v, 72, 0.06, 0.35, "pebble", "add", 0.15, 7);
+                cov_lo += a;
+                cov_hi += b;
+                sum_max += b;
+                sum_add += c;
+                assert!(c + 1e-5 >= b, "add blend must be >= max blend: add={c}, max={b}");
+            }
+        }
+        assert!(cov_hi > cov_lo * 2.0, "higher count must increase coverage: hi={cov_hi} vs lo={cov_lo}");
+        assert!(sum_add > sum_max, "overlapping add blend must accumulate above max: add={sum_add} vs max={sum_max}");
     }
 }

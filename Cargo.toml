@@ -1,9 +1,9 @@
 [package]
 name = "rugor"
-version = "1.4.15"
+version = "1.4.16"
 edition = "2024"
 rust-version = "1.87"
-description = "AI-native 100% safe pure-Rust GPU/WASM procedural 4K/8K PBR & Photo-to-PBR engine — 62 periodic procedural ops (incl. variance-preserving tile_heal, marble_veins, SIGGRAPH gabor_noise, exact EDT/JFA distance, halftone, height_blend, scratches, wood_grain, fabric_weave, kuwahara, cracks, curvature_ms, gradient_dynamic, Bayer quantize, reaction_diffusion), 17 AAA presets, physically-based PBR --mipmaps (Toksvig AA), --normal-format gl|dx, --pack orm|rma|unity, from-image --tileable, in-memory wasm_api, OpenUSD .usda, MaterialX .mtlx, 11-ch PBR, HTML5 inspector, glTF .glb, eval --autofix, diff/inspect CLI & 5-tool MCP."
+description = "AI-native 100% safe pure-Rust GPU/WASM procedural 4K/8K PBR & Photo-to-PBR engine — 64 periodic procedural ops (incl. shape_splatter, 3-way color_balance, variance-preserving tile_heal, marble_veins, SIGGRAPH gabor_noise, exact EDT/JFA distance, halftone, height_blend, scratches, wood_grain, fabric_weave, kuwahara, cracks, curvature_ms, gradient_dynamic, Bayer quantize, reaction_diffusion), 18 AAA presets (incl. calacatta_gold_marble), physically-based PBR --mipmaps (Toksvig AA), --normal-format gl|dx, --pack orm|rma|unity, from-image --tileable, in-memory wasm_api, OpenUSD .usda, MaterialX .mtlx, 11-ch PBR, HTML5 inspector, glTF .glb, eval --autofix, diff/inspect CLI & 5-tool MCP."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/bary-lab/rugor"

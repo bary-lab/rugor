@@ -2696,3 +2696,105 @@ fn op_marble_veins(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     out_s[gid.y * P.dims.x + gid.x] = clamp(v1 + 0.45 * v2 * (1.0 - 0.5 * v1), 0.0, 1.0);
 }
+
+// ---------- Torus-Periodic Free-Position Shape Splatter (shape_splatter) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_shape_splatter(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let uu = fract1((f32(gid.x) + 0.5) / f32(P.dims.x));
+    let vv = fract1((f32(gid.y) + 0.5) / f32(P.dims.y));
+    let n = clamp(P.u_extra.x, 1u, 256u);
+    let shape_id = P.u_extra.y;
+    let is_add = P.u_extra.z == 1u;
+    let base_r = clamp(P.p0.x, 0.005, 0.35);
+    let sc_var = clamp(P.p0.y, 0.0, 0.85);
+    let soft = clamp(P.p0.z, 0.01, 0.9);
+    let seed = P.dims.z;
+
+    var acc = 0.0;
+    for (var i = 0u; i < n; i = i + 1u) {
+        let h0 = hash_u32((i + 1u) * 747796405u + seed * 2891336453u + 1u);
+        let h1 = hash_u32(h0 + 0x9e3779b9u);
+        let h2 = hash_u32(h1 + 0x85ebca6bu);
+        let h3 = hash_u32(h2 + 0xc2b2ae35u);
+        let h4 = hash_u32(h3 + 0x27d4eb2fu);
+
+        let cx = hash_f32(h0);
+        let cy = hash_f32(h1);
+        let r = max(base_r * (1.0 + (hash_f32(h2) * 2.0 - 1.0) * sc_var), 0.003);
+
+        var dx = uu - cx;
+        if (dx > 0.5) { dx -= 1.0; } else if (dx < -0.5) { dx += 1.0; }
+        var dy = vv - cy;
+        if (dy > 0.5) { dy -= 1.0; } else if (dy < -0.5) { dy += 1.0; }
+
+        let bound = r * 1.5;
+        if (dx * dx + dy * dy > bound * bound) { continue; }
+
+        let ang = hash_f32(h3) * TAU;
+        let sa = sin(ang);
+        let ca = cos(ang);
+        let inv_r = 1.0 / r;
+        let lx = (dx * ca + dy * sa) * inv_r;
+        let ly = (-dx * sa + dy * ca) * inv_r;
+
+        var sd = 0.0;
+        if (shape_id == 1u) {
+            sd = max(abs(lx), abs(ly)) - 0.85;
+        } else if (shape_id == 2u) {
+            sd = (abs(lx) + abs(ly)) - 1.0;
+        } else if (shape_id == 3u) {
+            let asp = 0.74 + 0.52 * hash_f32(h4);
+            let ex = lx * asp;
+            let ey = ly / asp;
+            let a = atan2(ey, ex);
+            let ph1 = hash_f32(h0 ^ 0x517cc1b7u) * TAU;
+            let ph2 = hash_f32(h1 ^ 0x27d4eb2fu) * TAU;
+            let r_peb = 0.88 + 0.08 * cos(a * 2.0 + ph1) + 0.06 * sin(a * 3.0 + ph2);
+            sd = sqrt(ex * ex + ey * ey) - r_peb;
+        } else {
+            sd = sqrt(lx * lx + ly * ly) - 1.0;
+        }
+
+        let m = 1.0 - smoothstep(-soft, soft, sd);
+        if (m <= 1e-4) { continue; }
+        let lum = 0.78 + 0.22 * hash_f32(h4 ^ 0x9e3779b9u);
+        let val = clamp(m * lum, 0.0, 1.0);
+        if (is_add) {
+            acc = min(acc + val, 1.0);
+        } else if (val > acc) {
+            acc = val;
+        }
+    }
+    out_s[gid.y * P.dims.x + gid.x] = clamp(acc, 0.0, 1.0);
+}
+
+// ---------- 3-Way Shadows / Midtones / Highlights Color Balance (color_balance) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_color_balance(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let p = clamp(unpack_rgba(in_c0[idx]).xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+    let l = clamp(0.2126 * p.x + 0.7152 * p.y + 0.0722 * p.z, 0.0, 1.0);
+    let st = clamp(1.0 - 2.0 * l, 0.0, 1.0);
+    let ws = st * st;
+    let wm = 4.0 * l * (1.0 - l);
+    let ht = clamp(2.0 * l - 1.0, 0.0, 1.0);
+    let wh = ht * ht;
+
+    let sh = clamp(P.p0.xyz, vec3<f32>(-1.0), vec3<f32>(1.0));
+    let md = clamp(P.p1.xyz, vec3<f32>(-1.0), vec3<f32>(1.0));
+    let hi = clamp(P.p2.xyz, vec3<f32>(-1.0), vec3<f32>(1.0));
+
+    var res = clamp(p + sh * ws + md * wm + hi * wh, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (P.p0.w > 0.5) {
+        let nl = 0.2126 * res.x + 0.7152 * res.y + 0.0722 * res.z;
+        if (nl > 1e-4) {
+            let sc = clamp(l / nl, 0.2, 5.0);
+            res = clamp(res * sc, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+    }
+    out_c[idx] = pack_rgba(vec4<f32>(res, 1.0));
+}

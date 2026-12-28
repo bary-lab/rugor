@@ -611,6 +611,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "gradient"
             | "shape"
             | "splatter"
+            | "shape_splatter"
             | "spline_stroke"
             | "reaction_diffusion"
             | "cracks"
@@ -651,6 +652,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "color_ramp"
             | "gradient_dynamic"
             | "hsl_adjust"
+            | "color_balance"
             | "transform"
             | "invert"
             | "math"
@@ -678,6 +680,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("gradient", "generator", "mode(linear|radial|axial|saw|checker), scale, angle"),
         ("shape", "generator", "kind(circle|square|polygon|star|capsule|paraboloid|thorn), sides, repeat_x, repeat_y, radius, roundness, falloff, rotation"),
         ("splatter", "generator", "pattern(splat|chip|flake|circle|square|diamond), count, layers, scale, scale_var, rot_var, lum_var, jitter, density, softness, blend_mode(max|add|height), seed"),
+        ("shape_splatter", "generator", "count(1..256), radius(0.005..0.35), scale_var(0..0.85), shape(circle|square|diamond|pebble), blend(max|add), softness(0.01..0.9), seed (torus-periodic free-position shape scatter)"),
         ("spline_stroke", "generator", "points([(x:y,...)]), width, softness, repeat, closed(0|1), mode(bezier|polyline)"),
         ("reaction_diffusion", "generator", "feed(0.01..0.09), kill(0.03..0.075), iters(20..600), scale(1..16), seed (Gray-Scott PDE)"),
         ("cracks", "generator", "scale(2..64), width(0.005..0.25), warp(0..0.5), octaves(1..4), taper(0..1), seed (Voronoi fracture network)"),
@@ -718,6 +721,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("color_ramp", "color", "src, stops([pos:#RRGGBB,...]), hue_shift, sat, val"),
         ("gradient_dynamic", "color", "src, gradient(Color), axis(u|v), v_pos(0..1) (2D palette lookup)"),
         ("hsl_adjust", "color", "src, hue(-360..360), sat(0..3), light(-1..1), contrast(0..4), exposure(-4..4)"),
+        ("color_balance", "color", "src, shadow_r/g/b, mid_r/g/b, high_r/g/b (-1..1), preserve_luma(0|1) (3-way shadows/midtones/highlights color grading)"),
         ("transform", "filter", "src, offset_x, offset_y, tile_x, tile_y, rot_90"),
         ("invert", "math", "src"),
         ("math", "math", "a, b, op(add|sub|mul|div|pow|min|max|abs|clamp|smoothstep), value, min, max"),
@@ -1579,7 +1583,9 @@ mod tests {
         assert!(is_known_op("halftone"));
         assert!(is_known_op("tile_heal"));
         assert!(is_known_op("marble_veins"));
-        assert_eq!(all_op_specs().len(), 62);
+        assert!(is_known_op("shape_splatter"));
+        assert!(is_known_op("color_balance"));
+        assert_eq!(all_op_specs().len(), 64);
 
         let g1 = parse_rgm(MINIMAL_VALID).unwrap();
         let mut g2 = g1.clone();
@@ -1611,6 +1617,6 @@ mod tests {
         let g = parse_rgm(dsl).unwrap();
         let g2 = parse_rgm(&g.to_dsl()).unwrap();
         assert_eq!(g2.nodes.len(), g.nodes.len());
-        assert_eq!(all_op_specs().len(), 62);
+        assert_eq!(all_op_specs().len(), 64);
     }
 }

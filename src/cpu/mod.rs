@@ -10,8 +10,8 @@ use crate::cpu::noise::{
 };
 use crate::cpu::patterns::{
     eval_aniso_scratch, eval_cracks, eval_fabric_weave, eval_gabor_noise, eval_gradient,
-    eval_marble_veins, eval_reaction_diffusion, eval_scratches, eval_shape, eval_splatter,
-    eval_spline_stroke, eval_tile_gen, eval_weave, eval_wood_grain, ScratchMode, SplatterBlend,
+    eval_marble_veins, eval_reaction_diffusion, eval_scratches, eval_shape, eval_shape_splatter,
+    eval_splatter, eval_spline_stroke, eval_tile_gen, eval_weave, eval_wood_grain, ScratchMode, SplatterBlend,
     SplatterParams, SplatterPattern, TileOutput, TileParams, TilePattern, WeavePattern,
 };
 use crate::dsl::{ArgVal, MaterialGraph, NodeDef};
@@ -365,6 +365,17 @@ fn eval_node(
                 eval_marble_veins(u, v, veins, turbulence, sharpness, angle, octaves, seed)
             })))
         }
+        "shape_splatter" => {
+            let count = node.get_u32("count", 48);
+            let radius = node.get_f32("radius", 0.06);
+            let scale_var = node.get_f32("scale_var", 0.4);
+            let shape = node.get_str("shape", "circle");
+            let blend = node.get_str("blend", "max");
+            let softness = node.get_f32("softness", 0.15);
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_shape_splatter(u, v, count, radius, scale_var, shape, blend, softness, seed)
+            })))
+        }
         "edge_detect" => {
             let src = req_scalar(node, "src", bufs)?;
             let width_f = node.get_f32("width", 0.008);
@@ -709,6 +720,29 @@ fn eval_node(
             let exposure = node.get_f32("exposure", 0.0);
             Ok(NodeBuf::Color(filters::hsl_adjust(
                 &src, hue, sat, light, contrast, exposure,
+            )))
+        }
+        "color_balance" => {
+            let src = req_node(node, "src", bufs)?.as_color();
+            let sr = node.get_f32("shadow_r", node.get_f32("sr", 0.0));
+            let sg = node.get_f32("shadow_g", node.get_f32("sg", 0.0));
+            let sb = node.get_f32("shadow_b", node.get_f32("sb", 0.0));
+            let mr = node.get_f32("mid_r", node.get_f32("mr", 0.0));
+            let mg = node.get_f32("mid_g", node.get_f32("mg", 0.0));
+            let mb = node.get_f32("mid_b", node.get_f32("mb", 0.0));
+            let hr = node.get_f32("high_r", node.get_f32("hr", 0.0));
+            let hg = node.get_f32("high_g", node.get_f32("hg", 0.0));
+            let hb = node.get_f32("high_b", node.get_f32("hb", 0.0));
+            let preserve_luma = node.get_f32("preserve_luma", 0.0) > 0.5
+                || node
+                    .get_str("preserve_luma", "false")
+                    .eq_ignore_ascii_case("true");
+            Ok(NodeBuf::Color(filters::color_balance(
+                &src,
+                [sr, sg, sb],
+                [mr, mg, mb],
+                [hr, hg, hb],
+                preserve_luma,
             )))
         }
         "transform" => {

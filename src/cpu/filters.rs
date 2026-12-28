@@ -2969,6 +2969,59 @@ pub fn tile_heal(src: &NodeBuf, blend: f32, mode: &str, seed: u32) -> NodeBuf {
     }
 }
 
+/// 3-Way Filmic Color Balance (`color_balance`) with independent Shadows / Midtones / Highlights
+/// RGB offsets weighted by smooth C¹ perceptual luminance bands and optional luminance preservation.
+pub fn color_balance(
+    src: &ColorBuf,
+    shadow_rgb: [f32; 3],
+    mid_rgb: [f32; 3],
+    high_rgb: [f32; 3],
+    preserve_luma: bool,
+) -> ColorBuf {
+    let sh = [
+        shadow_rgb[0].clamp(-1.0, 1.0),
+        shadow_rgb[1].clamp(-1.0, 1.0),
+        shadow_rgb[2].clamp(-1.0, 1.0),
+    ];
+    let md = [
+        mid_rgb[0].clamp(-1.0, 1.0),
+        mid_rgb[1].clamp(-1.0, 1.0),
+        mid_rgb[2].clamp(-1.0, 1.0),
+    ];
+    let hi = [
+        high_rgb[0].clamp(-1.0, 1.0),
+        high_rgb[1].clamp(-1.0, 1.0),
+        high_rgb[2].clamp(-1.0, 1.0),
+    ];
+    parallel_rows_color(src.width, src.height, |x, y| {
+        let p = src.data[(y * src.width + x) as usize];
+        let r = p[0].clamp(0.0, 1.0);
+        let g = p[1].clamp(0.0, 1.0);
+        let b = p[2].clamp(0.0, 1.0);
+        let l = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
+        let st = (1.0 - 2.0 * l).clamp(0.0, 1.0);
+        let ws = st * st;
+        let wm = 4.0 * l * (1.0 - l);
+        let ht = (2.0 * l - 1.0).clamp(0.0, 1.0);
+        let wh = ht * ht;
+
+        let mut nr = (r + sh[0] * ws + md[0] * wm + hi[0] * wh).clamp(0.0, 1.0);
+        let mut ng = (g + sh[1] * ws + md[1] * wm + hi[1] * wh).clamp(0.0, 1.0);
+        let mut nb = (b + sh[2] * ws + md[2] * wm + hi[2] * wh).clamp(0.0, 1.0);
+
+        if preserve_luma {
+            let nl = 0.2126 * nr + 0.7152 * ng + 0.0722 * nb;
+            if nl > 1e-4 {
+                let sc = (l / nl).clamp(0.2, 5.0);
+                nr = (nr * sc).clamp(0.0, 1.0);
+                ng = (ng * sc).clamp(0.0, 1.0);
+                nb = (nb * sc).clamp(0.0, 1.0);
+            }
+        }
+        [nr, ng, nb, 1.0]
+    })
+}
+
 /// Photo Delighting filter: removes uneven low-frequency cast shadows and specular hotspots
 /// via two-scale high-pass illumination ratio while preserving global albedo brightness.
 pub fn delight(src: &NodeBuf, radius: f32, strength: f32) -> NodeBuf {
@@ -3813,5 +3866,33 @@ mod tests {
             assert_eq!(a.data, b.data);
             assert!(a.data.iter().all(|p| p[0].is_finite() && (0.0..=1.0).contains(&p[0])));
         }
+    }
+
+    #[test]
+    fn test_color_balance_3way_shadows_midtones_highlights_and_bounds() {
+        let mut img = ColorBuf::new(3, 1, [0.0, 0.0, 0.0, 1.0]);
+        img.data[0] = [0.05, 0.05, 0.05, 1.0]; // deep shadow
+        img.data[1] = [0.50, 0.50, 0.50, 1.0]; // pure midtone
+        img.data[2] = [0.92, 0.92, 0.92, 1.0]; // highlight
+
+        // Identity
+        let id = color_balance(&img, [0.0; 3], [0.0; 3], [0.0; 3], false);
+        for i in 0..3 {
+            for ch in 0..3 {
+                assert!((id.data[i][ch] - img.data[i][ch]).abs() < 1e-6);
+            }
+        }
+
+        // Cool shadows (+B), warm midtones (+R), golden highlights (+R, +G, -B)
+        let graded = color_balance(&img, [-0.02, 0.0, 0.20], [0.15, 0.02, -0.05], [0.12, 0.08, -0.15], false);
+        assert!(graded.data[0][2] > graded.data[0][0] + 0.10, "shadow must cool toward blue: {:?}", graded.data[0]);
+        assert!(graded.data[1][0] > graded.data[1][2] + 0.15, "midtone must warm toward red: {:?}", graded.data[1]);
+        assert!(graded.data[2][0] > graded.data[2][2] + 0.12, "highlight must warm toward gold: {:?}", graded.data[2]);
+        assert!(graded.data.iter().all(|p| p.iter().all(|&v| v.is_finite() && (0.0..=1.0).contains(&v))));
+
+        // Preserve luma keeps midtone luminance within 0.01 of original 0.5
+        let pl = color_balance(&img, [0.0; 3], [0.25, -0.05, -0.10], [0.0; 3], true);
+        let l_mid = 0.2126 * pl.data[1][0] + 0.7152 * pl.data[1][1] + 0.0722 * pl.data[1][2];
+        assert!((l_mid - 0.50).abs() < 0.01, "preserve_luma midtone luma drifted: {l_mid}");
     }
 }

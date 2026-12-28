@@ -2542,3 +2542,76 @@ fn test_cli_from_image_tileable_variance_preserving_seam_heal() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_64ops_shape_splatter_color_balance_and_calacatta_preset_cpu_gpu_parity() {
+    assert_eq!(rugor::dsl::all_op_specs().len(), 64);
+
+    // 1. shape_splatter (pebble + add/max) + color_balance (preserve_luma=0/1) CPU↔GPU parity
+    let dsl = r#"material "terrazzo_splatter_64" {
+  res: 128
+  normal_format: opengl
+  seed: 64
+
+  peb = shape_splatter(count=56, radius=0.055, scale_var=0.4, shape=pebble, blend=max, softness=0.15, seed=11)
+  riv = shape_splatter(count=32, radius=0.035, scale_var=0.25, shape=diamond, blend=add, softness=0.12, seed=29)
+  height = blend(a=peb, b=riv, mode=max, opacity=0.85)
+  raw_col = color_ramp(src=height, stops=[0.0:#4a4e54, 0.5:#8d867a, 1.0:#d2c8b6])
+  albedo = color_balance(src=raw_col, shadow_r=-0.03, shadow_g=0.0, shadow_b=0.06, mid_r=0.04, mid_g=0.01, mid_b=-0.02, high_r=0.03, high_g=0.02, high_b=-0.01, preserve_luma=1)
+  normal = height_to_normal(src=height, strength=3.2, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.03, directions=8, steps=6, strength=1.1)
+  roughness = levels(src=height, in_low=0.0, in_high=1.0, out_low=0.72, out_high=0.26)
+  metallic = constant(0.0)
+  output { albedo: albedo  normal: normal  roughness: roughness  metallic: metallic  height: height  ao: ao }
+}
+"#;
+    let g = parse_rgm(dsl).unwrap();
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).unwrap();
+    let rep = audit_pbr_maps(&cpu);
+    assert_eq!(rep.score, 100, "terrazzo_splatter_64 CPU audit: {:?}", rep.issues);
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).unwrap();
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / cpu.height.data.len() as f32;
+        let a_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "shape_splatter CPU/GPU height drift: {h_mae:.5}");
+        assert!(a_mae < 0.015, "color_balance CPU/GPU albedo drift: {a_mae:.5}");
+    }
+
+    // 2. 18th flagship preset `calacatta_gold_marble` — compact token budget, 100/100 on CPU & GPU, < 0.015 MAE
+    let preset = find_preset("calacatta_gold_marble").expect("preset 18 calacatta_gold_marble must exist");
+    assert_eq!(PRESETS.len(), 18);
+    let pg = parse_rgm(preset.dsl).unwrap();
+    assert!(pg.estimated_tokens() < 600, "calacatta_gold_marble tokens too high: {}", pg.estimated_tokens());
+    let p_cpu = evaluate(&pg, Some(128), EvalBackend::Cpu).unwrap();
+    let p_cpu_rep = audit_pbr_maps(&p_cpu);
+    assert_eq!(p_cpu_rep.score, 100, "calacatta_gold_marble CPU audit: {:?}", p_cpu_rep.issues);
+    assert!(p_cpu.clearcoat.is_some() && p_cpu.subsurface.is_some());
+
+    if rugor::gpu::is_available() {
+        let p_gpu = evaluate(&pg, Some(128), EvalBackend::Gpu).unwrap();
+        let p_gpu_rep = audit_pbr_maps(&p_gpu);
+        assert_eq!(p_gpu_rep.score, 100, "calacatta_gold_marble GPU audit: {:?}", p_gpu_rep.issues);
+        let alb_mae = p_cpu.albedo.data.iter().zip(p_gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / p_cpu.albedo.data.len() as f32;
+        let h_mae = p_cpu.height.data.iter().zip(p_gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / p_cpu.height.data.len() as f32;
+        let r_mae = p_cpu.roughness.data.iter().zip(p_gpu.roughness.data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / p_cpu.roughness.data.len() as f32;
+        let cc_mae = p_cpu.clearcoat.as_ref().unwrap().data.iter()
+            .zip(p_gpu.clearcoat.as_ref().unwrap().data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / p_cpu.height.data.len() as f32;
+        let sss_mae = p_cpu.subsurface.as_ref().unwrap().data.iter()
+            .zip(p_gpu.subsurface.as_ref().unwrap().data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / p_cpu.height.data.len() as f32;
+        assert!(alb_mae < 0.015, "calacatta albedo MAE: {alb_mae:.5}");
+        assert!(h_mae < 0.015, "calacatta height MAE: {h_mae:.5}");
+        assert!(r_mae < 0.015, "calacatta roughness MAE: {r_mae:.5}");
+        assert!(cc_mae < 0.015, "calacatta clearcoat MAE: {cc_mae:.5}");
+        assert!(sss_mae < 0.015, "calacatta subsurface MAE: {sss_mae:.5}");
+    }
+}

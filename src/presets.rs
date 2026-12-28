@@ -719,6 +719,52 @@ pub const PRESETS: &[PresetInfo] = &[
 }
 "#,
     },
+    PresetInfo {
+        id: "calacatta_gold_marble",
+        category: "stone",
+        summary: "Luxury Italian Calacatta Gold architectural marble uniting domain-warped charcoal & warm-gold marble_veins, 3-way color_balance grading, honed micro-scratches, translucent calcite subsurface thickness, and polished clearcoat.",
+        dsl: r#"material "calacatta_gold_marble" {
+  res: 1024
+  normal_format: opengl
+  seed: 1816
+
+  main_veins = marble_veins(veins=3, turbulence=0.72, sharpness=3.6, angle=32, octaves=5, seed=18)
+  gold_veins = marble_veins(veins=5, turbulence=0.85, sharpness=7.5, angle=48, octaves=4, seed=71)
+  calcite_n = fbm(mode=simplex, scale=10, octaves=4, gain=0.52, seed=9)
+  polish_wear = scratches(count=42, length=0.18, width=0.003, angle=20, jitter=0.85, curvature=0.25, seed=31)
+
+  stone_base = blend(a=calcite_n, b=main_veins, mode=sub, opacity=0.32)
+  stone_v = blend(a=stone_base, b=gold_veins, mode=sub, opacity=0.18)
+  height = blend(a=stone_v, b=polish_wear, mode=sub, opacity=0.06)
+
+  base_col = color_ramp(src=calcite_n, stops=[0.0:#c6c3bc, 0.55:#d8d5ce, 1.0:#e3e0d8])
+  grey_col = color_ramp(src=main_veins, stops=[0.0:#7e8186, 0.6:#60646b, 1.0:#484c54])
+  gold_col = color_ramp(src=gold_veins, stops=[0.0:#9e7d45, 0.6:#bc9550, 1.0:#cfa65c])
+  m1 = blend(a=base_col, b=grey_col, mask=main_veins, mode=mix, opacity=0.82)
+  m2 = blend(a=m1, b=gold_col, mask=gold_veins, mode=mix, opacity=0.78)
+  albedo = color_balance(src=m2, shadow_r=-0.02, shadow_g=-0.01, shadow_b=0.03, mid_r=0.02, mid_g=0.01, mid_b=-0.01, high_r=0.015, high_g=0.01, high_b=-0.005)
+
+  normal = height_to_normal(src=height, strength=1.5, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.024, directions=10, steps=6, strength=0.75)
+  subsurface = height_to_thickness(src=height, radius=0.045, directions=10, steps=6, strength=1.1, invert=1)
+  r_base = levels(src=main_veins, in_low=0.0, in_high=1.0, out_low=0.14, out_high=0.34)
+  roughness = blend(a=r_base, b=polish_wear, mode=add, opacity=0.16)
+  metallic = constant(0.0)
+  clearcoat = levels(src=polish_wear, in_low=0.0, in_high=1.0, out_low=0.86, out_high=0.45)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+    clearcoat: clearcoat
+    subsurface: subsurface
+  }
+}
+"#,
+    },
 ];
 
 pub fn find_preset(name: &str) -> Option<&'static PresetInfo> {

@@ -2313,6 +2313,23 @@ mod inner {
                 ];
                 Ok(push_s("op_marble_veins", params, None, None, None, None, pool, dispatches))
             }
+            "shape_splatter" => {
+                params.u_extra[0] = node.get_u32("count", 48).clamp(1, 256);
+                params.u_extra[1] = match node.get_str("shape", "circle").to_ascii_lowercase().as_str() {
+                    "square" | "box" | "tile" => 1,
+                    "diamond" | "rhombus" => 2,
+                    "pebble" | "stone" | "rock" | "gravel" => 3,
+                    _ => 0,
+                };
+                params.u_extra[2] = u32::from(node.get_str("blend", "max").eq_ignore_ascii_case("add"));
+                params.p0 = [
+                    node.get_f32("radius", 0.06),
+                    node.get_f32("scale_var", 0.4),
+                    node.get_f32("softness", 0.15),
+                    0.0,
+                ];
+                Ok(push_s("op_shape_splatter", params, None, None, None, None, pool, dispatches))
+            }
             "kuwahara" => {
                 let src_id = node.get_ref("src").ok_or("kuwahara requires src")?;
                 let src = *slots.get(src_id).ok_or("kuwahara missing src")?;
@@ -2628,6 +2645,53 @@ mod inner {
                 ];
                 params.p1[0] = node.get_f32("exposure", 0.0);
                 let out = push_c("op_hsl_adjust", params, None, None, None, Some(src_c), None, pool, dispatches);
+                if let Some(t) = tmp_c { pool.free_c(t); }
+                Ok(out)
+            }
+            "color_balance" => {
+                let src_id = node.get_ref("src").ok_or("color_balance requires src")?;
+                let src = *slots.get(src_id).ok_or("color_balance missing src")?;
+                let (src_c, tmp_c) = match src.kind {
+                    SlotKind::Color => (src.pool_idx, None),
+                    SlotKind::Scalar => {
+                        let c = pool.alloc_c();
+                        dispatches.push(GpuStep::dispatch(DispatchSpec {
+                            entry: "op_scalar_to_color",
+                            params,
+                            in_s0: Some(src.pool_idx),
+                            in_s1: None,
+                            in_s2: None,
+                            in_c0: None,
+                            in_c1: None,
+                            out_s: None,
+                            out_c: Some(c),
+                        }));
+                        (c, Some(c))
+                    }
+                };
+                let preserve_luma = node.get_f32("preserve_luma", 0.0) > 0.5
+                    || node
+                        .get_str("preserve_luma", "false")
+                        .eq_ignore_ascii_case("true");
+                params.p0 = [
+                    node.get_f32("shadow_r", node.get_f32("sr", 0.0)),
+                    node.get_f32("shadow_g", node.get_f32("sg", 0.0)),
+                    node.get_f32("shadow_b", node.get_f32("sb", 0.0)),
+                    if preserve_luma { 1.0 } else { 0.0 },
+                ];
+                params.p1 = [
+                    node.get_f32("mid_r", node.get_f32("mr", 0.0)),
+                    node.get_f32("mid_g", node.get_f32("mg", 0.0)),
+                    node.get_f32("mid_b", node.get_f32("mb", 0.0)),
+                    0.0,
+                ];
+                params.p2 = [
+                    node.get_f32("high_r", node.get_f32("hr", 0.0)),
+                    node.get_f32("high_g", node.get_f32("hg", 0.0)),
+                    node.get_f32("high_b", node.get_f32("hb", 0.0)),
+                    0.0,
+                ];
+                let out = push_c("op_color_balance", params, None, None, None, Some(src_c), None, pool, dispatches);
                 if let Some(t) = tmp_c { pool.free_c(t); }
                 Ok(out)
             }
