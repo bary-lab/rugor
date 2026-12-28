@@ -7,7 +7,10 @@ use rugor::dsl::{
     all_op_specs, diff_graphs, export_graph_dot, export_graph_mermaid, optimize_graph,
     optimize_graph_cse, optimize_graph_dne, parse_res_spec, parse_rgm, MaterialGraph,
 };
-use rugor::export::{export_pbr_maps, sanitize_name, ExportOptions, PackTarget};
+use rugor::export::{
+    export_pbr_maps, parse_param_sweep_spec, run_param_sweep, sanitize_name, ExportOptions,
+    PackTarget,
+};
 use rugor::image::NormalFormat;
 use rugor::photo::{photo_to_pbr, PhotoToPbrOptions};
 use rugor::presets::{find_preset, PRESETS};
@@ -36,6 +39,7 @@ COMMANDS:
   diff        Semantic .rgm graph diff + optional --res N visual PSNR/MAE & PBR score delta
   preview     Render Cook-Torrance GGX raytraced studio material ball + 2x2 tiled & contact sheets
   patch       Semantically patch parameters (<node>.<param>=<val>) in a .rgm graph
+  sweep       Look-Dev parameter sweep (`--param <node.key=v1,v2,...>`) -> horizontal strip PNG + metrics table
   bench       Per-node technical-artist profiler (`--res 512 [--json]`) or multi-res 1K/2K/4K/8K benchmark
   presets     List built-in AAA procedural PBR presets (use --dump <id> to print .rgm DSL)
   ops         List all supported procedural node ops & parameters
@@ -957,6 +961,51 @@ fn run() -> Result<(), String> {
                     .map_err(|e| format!("write '{out_path}' failed: {e}"))?;
             } else {
                 print!("{}", graph.to_dsl());
+            }
+            Ok(())
+        }
+        "sweep" => {
+            let graph = load_graph(rest)?;
+            let param_spec = flag_val(rest, "-p", "--param")
+                .ok_or_else(|| "sweep requires --param <node.key=v1,v2,...>".to_string())?;
+            let (key, vals) = parse_param_sweep_spec(&param_spec)?;
+            let res = flag_val(rest, "-r", "--res")
+                .map(|s| s.parse::<u32>().map_err(|_| format!("invalid --res '{s}'")))
+                .transpose()?
+                .unwrap_or(256);
+            let backend = flag_val(rest, "", "--backend")
+                .map(|s| EvalBackend::from_str_name(&s))
+                .transpose()?
+                .unwrap_or(EvalBackend::Auto);
+            let out_dir = PathBuf::from(flag_val(rest, "-o", "--out").unwrap_or_else(|| "./out".to_string()));
+            fs::create_dir_all(&out_dir)
+                .map_err(|e| format!("create '{}' failed: {e}", out_dir.display()))?;
+
+            let sw = run_param_sweep(&graph, &key, &vals, res, backend)?;
+            let strip_path = out_dir.join("sweep_albedo.png");
+            fs::write(&strip_path, &sw.strip_png)
+                .map_err(|e| format!("write '{}' failed: {e}", strip_path.display()))?;
+            let json_str = sw.to_json().to_json_pretty();
+            let rep_path = out_dir.join("sweep_report.json");
+            fs::write(&rep_path, &json_str)
+                .map_err(|e| format!("write '{}' failed: {e}", rep_path.display()))?;
+
+            if has_flag(rest, "--json") {
+                println!("{json_str}");
+            } else {
+                println!(
+                    "Look-Dev Sweep '{}' | param={} ({} variants, tile={}px, strip={}x{}):",
+                    sw.material, sw.param, sw.entries.len(), sw.tile_res, sw.strip_width, sw.strip_height
+                );
+                println!("  {:<14} {:>7} {:>10} {:>11} {:>11} {:>9}", "VALUE", "SCORE", "ROUGH_AVG", "ALBEDO_AVG", "SEAM_MSE", "TIME_MS");
+                for e in &sw.entries {
+                    println!(
+                        "  {:<14} {:>4}/100 {:>10.4} {:>11.4} {:>11.6} {:>9.2}",
+                        e.value, e.score, e.roughness_mean, e.albedo_luma_mean, e.seam_mse_max, e.compute_ms
+                    );
+                }
+                println!("  -> {}", strip_path.display());
+                println!("  -> {}", rep_path.display());
             }
             Ok(())
         }

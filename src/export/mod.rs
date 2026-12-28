@@ -10,7 +10,6 @@ pub mod png;
 pub mod usd;
 
 use crate::image::{f32_to_u16, f32_to_u8, linear_to_srgb, ColorBuf, NormalFormat, PbrMaps};
-#[cfg(not(target_arch = "wasm32"))]
 use crate::json::JsonValue;
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs;
@@ -238,6 +237,170 @@ pub fn encode_packed_png(maps: &PbrMaps, format: PackFormat) -> Vec<u8> {
         PackFormat::Rma => encode_packed_rma_png(maps),
         PackFormat::Unity => encode_packed_unity_maskmap_png(maps),
     }
+}
+
+/// One evaluated variant inside a Look-Dev parameter sweep.
+#[derive(Debug, Clone)]
+pub struct SweepEntry {
+    pub value: String,
+    pub score: u32,
+    pub passed: bool,
+    pub roughness_mean: f32,
+    pub albedo_luma_mean: f32,
+    pub seam_mse_max: f64,
+    pub compute_ms: f64,
+}
+
+/// Complete Look-Dev parameter sweep result: stitched horizontal sRGB albedo comparison strip
+/// (`strip_png`) + per-variant PBR audit & physical summary metrics.
+#[derive(Debug, Clone)]
+pub struct SweepResult {
+    pub material: String,
+    pub param: String,
+    pub tile_res: u32,
+    pub strip_width: u32,
+    pub strip_height: u32,
+    pub entries: Vec<SweepEntry>,
+    pub strip_png: Vec<u8>,
+}
+
+impl SweepResult {
+    pub fn to_json(&self) -> JsonValue {
+        let items: Vec<JsonValue> = self
+            .entries
+            .iter()
+            .map(|e| {
+                JsonValue::obj(vec![
+                    ("value", JsonValue::s(&e.value)),
+                    ("score", JsonValue::u(e.score as usize)),
+                    ("passed", JsonValue::b(e.passed)),
+                    (
+                        "roughness_mean",
+                        JsonValue::n((e.roughness_mean as f64 * 10000.0).round() / 10000.0),
+                    ),
+                    (
+                        "albedo_luma_mean",
+                        JsonValue::n((e.albedo_luma_mean as f64 * 10000.0).round() / 10000.0),
+                    ),
+                    (
+                        "seam_mse_max",
+                        JsonValue::n((e.seam_mse_max * 1_000_000.0).round() / 1_000_000.0),
+                    ),
+                    (
+                        "compute_ms",
+                        JsonValue::n((e.compute_ms * 100.0).round() / 100.0),
+                    ),
+                ])
+            })
+            .collect();
+        JsonValue::obj(vec![
+            ("material", JsonValue::s(&self.material)),
+            ("param", JsonValue::s(&self.param)),
+            ("tile_res", JsonValue::u(self.tile_res as usize)),
+            ("strip_width", JsonValue::u(self.strip_width as usize)),
+            ("strip_height", JsonValue::u(self.strip_height as usize)),
+            ("variants", JsonValue::arr(items)),
+        ])
+    }
+}
+
+/// Parse `<node.key>=<v1>,<v2>,...` (e.g. `bricks.damage=0.05,0.25,0.45`) into `(key, values)`.
+pub fn parse_param_sweep_spec(spec: &str) -> Result<(String, Vec<String>), String> {
+    let (k, raw_vals) = spec
+        .split_once('=')
+        .ok_or_else(|| format!("--param expects <node.key=v1,v2,...>, got '{spec}'"))?;
+    let key = k.trim();
+    if key.is_empty() {
+        return Err("empty parameter key in --param".to_string());
+    }
+    let vals: Vec<String> = raw_vals
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if vals.is_empty() {
+        return Err(format!("--param '{spec}' requires at least 1 value"));
+    }
+    if vals.len() > 16 {
+        return Err(format!("--param supports at most 16 values (got {})", vals.len()));
+    }
+    Ok((key.to_string(), vals))
+}
+
+/// Evaluate a material graph across `values` for parameter `param_key` (`node.param` or `seed`),
+/// stitching all resulting sRGB albedo tiles horizontally with `2px` charcoal dividers (`#1c1f24`).
+pub fn run_param_sweep(
+    base_graph: &crate::dsl::MaterialGraph,
+    param_key: &str,
+    values: &[String],
+    res: u32,
+    backend: crate::EvalBackend,
+) -> Result<SweepResult, String> {
+    if values.is_empty() {
+        return Err("parameter sweep requires at least 1 value".to_string());
+    }
+    let tile = res.clamp(64, 1024);
+    let gap: usize = 2;
+    let count = values.len();
+    let strip_w = (tile as usize) * count + gap * count.saturating_sub(1);
+    let strip_h = tile as usize;
+    let mut rgb = vec![0u8; strip_w * strip_h * 3];
+    for px in rgb.chunks_exact_mut(3) {
+        px[0] = 28;
+        px[1] = 31;
+        px[2] = 36;
+    }
+
+    let mut entries = Vec::with_capacity(count);
+    for (idx, val) in values.iter().enumerate() {
+        let mut g = base_graph.clone();
+        g.apply_patch(param_key, val)?;
+        let maps = crate::evaluate(&g, Some(tile), backend)?;
+        let audit = crate::audit::audit_pbr_maps(&maps);
+
+        let n = maps.roughness.data.len().max(1) as f32;
+        let r_mean = maps.roughness.data.iter().copied().sum::<f32>() / n;
+        let l_mean = maps
+            .albedo
+            .data
+            .iter()
+            .map(|c| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2])
+            .sum::<f32>()
+            / n;
+
+        let ox = idx * ((tile as usize) + gap);
+        let tw = tile as usize;
+        for y in 0..tw {
+            for x in 0..tw {
+                let c = maps.albedo.data[y * tw + x];
+                let off = (y * strip_w + (ox + x)) * 3;
+                rgb[off] = f32_to_u8(linear_to_srgb(c[0]));
+                rgb[off + 1] = f32_to_u8(linear_to_srgb(c[1]));
+                rgb[off + 2] = f32_to_u8(linear_to_srgb(c[2]));
+            }
+        }
+
+        entries.push(SweepEntry {
+            value: val.clone(),
+            score: audit.score,
+            passed: audit.passed,
+            roughness_mean: r_mean,
+            albedo_luma_mean: l_mean,
+            seam_mse_max: audit.seam_mse_max,
+            compute_ms: maps.compute_ms,
+        });
+    }
+
+    let strip_png = png::encode_rgb8(strip_w as u32, strip_h as u32, &rgb);
+    Ok(SweepResult {
+        material: base_graph.name.clone(),
+        param: param_key.to_string(),
+        tile_res: tile,
+        strip_width: strip_w as u32,
+        strip_height: strip_h as u32,
+        entries,
+        strip_png,
+    })
 }
 
 const PACK_BIT_ORM: u8 = 1 << 0;
@@ -1062,5 +1225,33 @@ mod tests {
         assert!((px_at(50, 50)[0] - 0.90).abs() < 0.02);
         // Panel 5 (Height @ col=2, row=1 -> x=84, y=50): ~0.65
         assert!((px_at(84, 50)[0] - 0.65).abs() < 0.02);
+    }
+
+    #[test]
+    fn test_param_sweep_strip_dimensions_and_metrics() {
+        let (key, vals) = parse_param_sweep_spec("bricks.damage=0.05, 0.25, 0.45").unwrap();
+        assert_eq!(key, "bricks.damage");
+        assert_eq!(vals, vec!["0.05", "0.25", "0.45"]);
+        assert!(parse_param_sweep_spec("missing_equals").is_err());
+        assert!(parse_param_sweep_spec("a.b=").is_err());
+
+        let dsl = crate::presets::find_preset("weathered_brick").unwrap().dsl;
+        let g = crate::dsl::parse_rgm(dsl).unwrap();
+        let sw = run_param_sweep(&g, &key, &vals, 64, crate::EvalBackend::Cpu).unwrap();
+        assert_eq!(sw.tile_res, 64);
+        assert_eq!((sw.strip_width, sw.strip_height), (64 * 3 + 4, 64));
+        assert_eq!(sw.entries.len(), 3);
+        for e in &sw.entries {
+            assert_eq!(e.score, 100);
+            assert!(e.roughness_mean > 0.1 && e.roughness_mean < 0.99);
+            assert!(e.albedo_luma_mean > 0.02 && e.albedo_luma_mean < 0.95);
+        }
+        let dec = png::decode_png(&sw.strip_png).unwrap();
+        assert_eq!((dec.width, dec.height), (196, 64));
+        // Divider between tile 0 and tile 1 at x=64 is dark charcoal (#1c1f24)
+        let div = dec.rgba[10 * 196 + 64];
+        assert!(div[0] < 0.15 && div[2] < 0.18);
+        let j = sw.to_json();
+        assert_eq!(j.get("variants").unwrap().as_array().unwrap().len(), 3);
     }
 }

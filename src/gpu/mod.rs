@@ -3137,6 +3137,31 @@ mod inner {
                 pool.free_s(l_wide);
                 Ok(out)
             }
+            "herringbone" => {
+                params.u_extra[0] = node.get_u32("scale", 4);
+                params.u_extra[1] = node.get_u32("ratio", 2);
+                params.u_extra[2] =
+                    match node.get_str("out", "height").to_ascii_lowercase().as_str() {
+                        "id" => 1,
+                        "orient" | "orientation" | "dir" => 2,
+                        _ => 0,
+                    };
+                params.p0[0] = node.get_f32("grout", 0.06);
+                params.p0[1] = node.get_f32("bevel", 0.12);
+                Ok(push_s("op_herringbone", params, None, None, None, None, pool, dispatches))
+            }
+            "dust_accumulate" => {
+                let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
+                params.p0[0] = node.get_f32("azimuth", 90.0);
+                params.p0[1] = node.get_f32("tilt", 0.5);
+                params.p0[2] = node.get_f32("contrast", 2.0);
+                params.p0[3] = node.get_f32("crevice_bias", 0.4);
+                let out = push_s("op_dust_accumulate", params, Some(s0), None, None, None, pool, dispatches);
+                if let Some(t) = t0 {
+                    pool.free_s(t);
+                }
+                Ok(out)
+            }
             other => Err(format!("unsupported gpu op '{other}'")),
         }
     }

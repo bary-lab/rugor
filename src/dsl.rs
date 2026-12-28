@@ -607,6 +607,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "voronoi"
             | "tile_gen"
             | "scales"
+            | "herringbone"
             | "knurling"
             | "caustics"
             | "crystal_facets"
@@ -656,6 +657,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "curvature"
             | "curvature_ms"
             | "weathering"
+            | "dust_accumulate"
             | "blend"
             | "height_blend"
             | "color_ramp"
@@ -682,6 +684,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("voronoi", "generator", "scale, scale_x, scale_y, jitter, mode(f1|f2|f2_f1|cracks|cell_id|smooth_f1), metric(euclidean|manhattan|chebyshev), seed"),
         ("tile_gen", "generator", "pattern(brick|herringbone|hex|scales|grid), tiles_x, tiles_y, mortar, bevel, offset, rand_height, rand_rot, rand_scale, damage, out(height|id|mask), seed"),
         ("scales", "generator", "cols(2..64), rows(2..64), overlap(0..0.8), bevel(0.02..0.8), jitter(0..0.45), out(height|id), seed (overlapping periodic shingles/scales)"),
+        ("herringbone", "generator", "scale(1..16), ratio(2..6), grout(0..0.35), bevel(0.01..0.45), out(height|id|orient), seed (periodic herringbone planks/bricks)"),
         ("knurling", "generator", "cells_x(2..128), cells_y(2..128), mode(diamond|straight), flat_top(0..0.85), bevel(0.02..0.95) (CNC machined knurling)"),
         ("caustics", "generator", "scale(2..32), sharpness(0.8..16), distortion(0..1), octaves(1..4), seed (periodic refractive caustics network)"),
         ("crystal_facets", "generator", "scale(2..64), jitter(0..1), tilt(0..1.5), seed (Voronoi planar facets for hammered metal & crystals)"),
@@ -731,6 +734,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("curvature", "pbr", "src, radius, intensity, mode(laplacian|convex|cavity|edge_wear)"),
         ("curvature_ms", "pbr", "src, radius(0.002..0.08), strength(0.1..10), mode(both|convex|concave) (4-scale curvature baker)"),
         ("weathering", "pbr", "kind(moss|rust|water|dust), height, ao, curv, amount, seed"),
+        ("dust_accumulate", "pbr", "src, azimuth(deg), tilt(0..1), contrast(0.2..8), crevice_bias(0..1) (directional normal + crevice dust/snow/moss mask)"),
         ("blend", "composite", "a, b, mask, opacity, mode(mix|add|sub|mul|screen|overlay|min|max|height_blend|soft_light), contrast"),
         ("height_blend", "composite", "a, b, ha, hb, mask, contrast(0..1) (Substance/Quixel height-priority material blend)"),
         ("color_ramp", "color", "src, stops([pos:#RRGGBB,...]), hue_shift, sat, val"),
@@ -1995,7 +1999,9 @@ mod tests {
         assert!(is_known_op("caustics"));
         assert!(is_known_op("crystal_facets"));
         assert!(is_known_op("edge_mask"));
-        assert_eq!(all_op_specs().len(), 70);
+        assert!(is_known_op("herringbone"));
+        assert!(is_known_op("dust_accumulate"));
+        assert_eq!(all_op_specs().len(), 72);
 
         let g1 = parse_rgm(MINIMAL_VALID).unwrap();
         let mut g2 = g1.clone();
@@ -2027,7 +2033,7 @@ mod tests {
         let g = parse_rgm(dsl).unwrap();
         let g2 = parse_rgm(&g.to_dsl()).unwrap();
         assert_eq!(g2.nodes.len(), g.nodes.len());
-        assert_eq!(all_op_specs().len(), 70);
+        assert_eq!(all_op_specs().len(), 72);
     }
 
     #[test]
@@ -2106,7 +2112,7 @@ mod tests {
     #[test]
     fn test_dsl_70_ops_milestone_registry() {
         let specs = all_op_specs();
-        assert_eq!(specs.len(), 70);
+        assert_eq!(specs.len(), 72);
         let mut names = std::collections::HashSet::new();
         for &(op, _, _) in specs {
             assert!(is_known_op(op), "op '{op}' missing from is_known_op");

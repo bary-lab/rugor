@@ -1939,6 +1939,64 @@ pub fn eval_crystal_facets(
     (base_h + (best_dx * ca + best_dy * sa) * slope).clamp(0.0, 1.0)
 }
 
+/// Seamless Periodic Herringbone Plank / Brick Layout Generator (`herringbone`).
+/// Partitions the periodic integer grid `N = scale * 2 * ratio` into exact 50% horizontal
+/// (`orient = 0.0`) and 50% vertical (`orient = 1.0`) `ratio:1` planks with uniform grout width,
+/// smooth bevels, per-plank random IDs (`out = id`), and orientation mask (`out = orient`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_herringbone_op(
+    u: f32,
+    v: f32,
+    scale: u32,
+    ratio: u32,
+    grout: f32,
+    bevel: f32,
+    out_mode: u32, // 0=height, 1=id, 2=orient
+    seed: u32,
+) -> f32 {
+    let uu = u.rem_euclid(1.0);
+    let vv = v.rem_euclid(1.0);
+    let sc = scale.clamp(1, 16) as i32;
+    let r = ratio.clamp(2, 6) as i32;
+    let period = 2 * r;
+    let grid = sc * period;
+
+    let gx = uu * grid as f32;
+    let gy = vv * grid as f32;
+    let ix = gx.floor() as i32;
+    let iy = gy.floor() as i32;
+    let fx = gx - ix as f32;
+    let fy = gy - iy as f32;
+
+    let m = (ix + iy).rem_euclid(period);
+    let (px, py, d_edge, orient) = if m < r {
+        let lx = m as f32 + fx;
+        let d_long = lx.min(r as f32 - lx);
+        let d_short = fy.min(1.0 - fy);
+        ((ix - m).rem_euclid(grid), iy.rem_euclid(grid), d_short.min(d_long), 0.0f32)
+    } else {
+        let k = m - r;
+        let ly = k as f32 + fy;
+        let d_long = ly.min(r as f32 - ly);
+        let d_short = fx.min(1.0 - fx);
+        (ix.rem_euclid(grid), (iy - k).rem_euclid(grid), d_short.min(d_long), 1.0f32)
+    };
+
+    if out_mode == 2 {
+        return orient;
+    }
+    let h0 = hash2(px, py, seed);
+    if out_mode == 1 {
+        return hash_f32(h0);
+    }
+    let g = grout.clamp(0.0, 0.35) * 0.5;
+    let b = bevel.clamp(0.01, 0.45);
+    let prof = smoothstep(g, g + b, d_edge);
+    let rand_h = 0.88 + 0.12 * hash_f32(hash_u32(h0.wrapping_add(0x9e37_79b9)));
+    (prof * rand_h).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2535,5 +2593,46 @@ mod tests {
         let h_flat = eval_crystal_facets(c + d, c + d, 4.0, 0.0, 0.0, 17);
         let h_tilt = eval_crystal_facets(c + d, c + d, 4.0, 0.0, 1.0, 17);
         assert!((h_tilt - h_flat).abs() > 0.01, "tilt must incline crystal facet plane");
+    }
+
+    #[test]
+    fn test_herringbone_three_outputs_periodic_and_50_50_orient() {
+        for out_mode in 0..=2u32 {
+            for i in 0..32 {
+                let t = (i as f32 + 0.5) / 32.0;
+                let u0 = eval_herringbone_op(0.0, t, 3, 3, 0.06, 0.12, out_mode, 42);
+                let u1 = eval_herringbone_op(1.0, t, 3, 3, 0.06, 0.12, out_mode, 42);
+                let v0 = eval_herringbone_op(t, 0.0, 3, 3, 0.06, 0.12, out_mode, 42);
+                let v1 = eval_herringbone_op(t, 1.0, 3, 3, 0.06, 0.12, out_mode, 42);
+                assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+                assert!((u0 - u1).abs() < 1e-5, "herringbone(out={out_mode}) u seam: {u0} vs {u1}");
+                assert!((v0 - v1).abs() < 1e-5, "herringbone(out={out_mode}) v seam: {v0} vs {v1}");
+            }
+        }
+        // Verify exact 50/50 horizontal vs vertical plank orientation ratio
+        let n = 64usize;
+        let mut vert = 0usize;
+        for y in 0..n {
+            for x in 0..n {
+                let o = eval_herringbone_op(
+                    (x as f32 + 0.5) / n as f32,
+                    (y as f32 + 0.5) / n as f32,
+                    2,
+                    2,
+                    0.06,
+                    0.12,
+                    2,
+                    42,
+                );
+                if o > 0.5 {
+                    vert += 1;
+                }
+            }
+        }
+        let frac = vert as f32 / (n * n) as f32;
+        assert!(
+            (frac - 0.5).abs() < 0.02,
+            "herringbone orient must be ~50/50 horizontal/vertical: frac={frac:.4}"
+        );
     }
 }

@@ -11,7 +11,8 @@ use crate::dsl::{
 };
 use crate::export::{
     encode_contact_sheet_png, encode_normal_buf_png, encode_normal_png, encode_packed_png,
-    encode_tile_check_2x2_png, glb, mtlx, png, usd, PackFormat,
+    encode_tile_check_2x2_png, glb, mtlx, parse_param_sweep_spec, png, run_param_sweep, usd,
+    PackFormat,
 };
 use crate::image::{f32_to_u16, f32_to_u8, linear_to_srgb, NormalFormat};
 use crate::json::JsonValue;
@@ -367,6 +368,23 @@ pub fn export_contact_sheet_png_bytes(dsl: &str, res: u32, cell: u32) -> Result<
     Ok(encode_contact_sheet_png(&maps, cell))
 }
 
+/// Run a Look-Dev parameter sweep (`<node.key=v1,v2,...>`) in memory and return JSON metrics.
+pub fn sweep_dsl_json(dsl: &str, param_spec: &str, res: u32) -> Result<String, String> {
+    let graph = parse_rgm(dsl)?;
+    let (key, vals) = parse_param_sweep_spec(param_spec)?;
+    let sw = run_param_sweep(&graph, &key, &vals, res, EvalBackend::Auto)?;
+    Ok(sw.to_json().to_json_pretty())
+}
+
+/// Run a Look-Dev parameter sweep (`<node.key=v1,v2,...>`) in memory and return the stitched
+/// horizontal sRGB albedo comparison strip PNG bytes.
+pub fn sweep_dsl_png_bytes(dsl: &str, param_spec: &str, res: u32) -> Result<Vec<u8>, String> {
+    let graph = parse_rgm(dsl)?;
+    let (key, vals) = parse_param_sweep_spec(param_spec)?;
+    let sw = run_param_sweep(&graph, &key, &vals, res, EvalBackend::Auto)?;
+    Ok(sw.strip_png)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,5 +498,10 @@ mod tests {
         assert_eq!(&t2[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         let cs = export_contact_sheet_png_bytes(dsl, 64, 64).unwrap();
         assert_eq!(&cs[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        let sw_j = parse_json(&sweep_dsl_json(dsl, "r.value=0.3,0.6", 64).unwrap()).unwrap();
+        assert_eq!(sw_j.get("variants").unwrap().as_array().unwrap().len(), 2);
+        let sw_p = sweep_dsl_png_bytes(dsl, "r.value=0.3,0.6", 64).unwrap();
+        assert_eq!(&sw_p[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
     }
 }

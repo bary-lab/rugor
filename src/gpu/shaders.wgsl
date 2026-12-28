@@ -3128,3 +3128,108 @@ fn op_edge_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
     let m = tt * tt * (3.0 - 2.0 * tt);
     out_s[idx] = select(m, 1.0 - m, inv);
 }
+
+// ---------- Seamless Periodic Herringbone Plank / Brick Layout (herringbone) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_herringbone(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let uu = fract1((f32(gid.x) + 0.5) / f32(P.dims.x));
+    let vv = fract1((f32(gid.y) + 0.5) / f32(P.dims.y));
+    let sc = i32(clamp(P.u_extra.x, 1u, 16u));
+    let r = i32(clamp(P.u_extra.y, 2u, 6u));
+    let out_mode = P.u_extra.z;
+    let period = 2 * r;
+    let grid = sc * period;
+
+    let gx = uu * f32(grid);
+    let gy = vv * f32(grid);
+    let ix = i32(floor(gx));
+    let iy = i32(floor(gy));
+    let fx = gx - f32(ix);
+    let fy = gy - f32(iy);
+
+    let m = rem_i32(ix + iy, period);
+    var px = 0;
+    var py = 0;
+    var d_edge = 0.0;
+    var orient = 0.0;
+    if (m < r) {
+        let lx = f32(m) + fx;
+        let d_long = min(lx, f32(r) - lx);
+        let d_short = min(fy, 1.0 - fy);
+        px = rem_i32(ix - m, grid);
+        py = rem_i32(iy, grid);
+        d_edge = min(d_short, d_long);
+        orient = 0.0;
+    } else {
+        let k = m - r;
+        let ly = f32(k) + fy;
+        let d_long = min(ly, f32(r) - ly);
+        let d_short = min(fx, 1.0 - fx);
+        px = rem_i32(ix, grid);
+        py = rem_i32(iy - k, grid);
+        d_edge = min(d_short, d_long);
+        orient = 1.0;
+    }
+
+    let idx = gid.y * P.dims.x + gid.x;
+    if (out_mode == 2u) {
+        out_s[idx] = orient;
+        return;
+    }
+    let h0 = hash2(px, py, P.dims.z);
+    if (out_mode == 1u) {
+        out_s[idx] = hash_f32(h0);
+        return;
+    }
+    let g = clamp(P.p0.x, 0.0, 0.35) * 0.5;
+    let b = clamp(P.p0.y, 0.01, 0.45);
+    let prof = smoothstep(g, g + b, d_edge);
+    let rand_h = 0.88 + 0.12 * hash_f32(hash_u32(h0 + 0x9e3779b9u));
+    out_s[idx] = clamp(prof * rand_h, 0.0, 1.0);
+}
+
+// ---------- Directional Normal + Crevice Dust / Snow / Moss Mask (dust_accumulate) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_dust_accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let xi = i32(gid.x);
+    let yi = i32(gid.y);
+    let az = P.p0.x * (PI / 180.0);
+    let t = clamp(P.p0.y, 0.0, 1.0);
+    let dx = cos(az) * t;
+    let dy = -sin(az) * t;
+    let dz = sqrt(max(1.0 - t * t, 0.0));
+    let con = clamp(P.p0.z, 0.2, 8.0);
+    let cb = clamp(P.p0.w, 0.0, 1.0);
+    let max_dim = max(P.dims.x, P.dims.y);
+    let st = 6.0 * max(sqrt(f32(max_dim) / 512.0), 0.5);
+    let r = clamp(i32(max_dim) / 64, 1, 8);
+
+    let tl = s0_wrap(xi - 1, yi - 1);
+    let top = s0_wrap(xi, yi - 1);
+    let tr = s0_wrap(xi + 1, yi - 1);
+    let l = s0_wrap(xi - 1, yi);
+    let c = s0_wrap(xi, yi);
+    let ri = s0_wrap(xi + 1, yi);
+    let bl = s0_wrap(xi - 1, yi + 1);
+    let b = s0_wrap(xi, yi + 1);
+    let br = s0_wrap(xi + 1, yi + 1);
+
+    let gx = (3.0 * tr + 10.0 * ri + 3.0 * br - 3.0 * tl - 10.0 * l - 3.0 * bl) * (st / 32.0);
+    let gy = (3.0 * bl + 10.0 * b + 3.0 * br - 3.0 * tl - 10.0 * top - 3.0 * tr) * (st / 32.0);
+    let inv_len = 1.0 / sqrt(gx * gx + gy * gy + 1.0);
+    let align = clamp((-gx * dx - gy * dy + dz) * inv_len, 0.0, 1.0);
+
+    let avg = 0.125 * (
+        s0_wrap(xi - r, yi) + s0_wrap(xi + r, yi) +
+        s0_wrap(xi, yi - r) + s0_wrap(xi, yi + r) +
+        s0_wrap(xi - r, yi - r) + s0_wrap(xi + r, yi - r) +
+        s0_wrap(xi - r, yi + r) + s0_wrap(xi + r, yi + r)
+    );
+    let crevice = clamp((avg - c) * 4.0 + 0.5, 0.0, 1.0);
+    let raw = align * (1.0 - cb * 0.45) + crevice * (cb * 0.55);
+    out_s[gid.y * P.dims.x + gid.x] = clamp((raw - 0.5) * con + 0.5, 0.0, 1.0);
+}

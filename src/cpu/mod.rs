@@ -10,7 +10,7 @@ use crate::cpu::noise::{
 };
 use crate::cpu::patterns::{
     eval_aniso_scratch, eval_caustics, eval_cracks, eval_crystal_facets, eval_fabric_weave,
-    eval_gabor_noise, eval_gradient, eval_knurling, eval_marble_veins, eval_reaction_diffusion, eval_scales_shingles,
+    eval_gabor_noise, eval_gradient, eval_herringbone_op, eval_knurling, eval_marble_veins, eval_reaction_diffusion, eval_scales_shingles,
     eval_scratches, eval_shape, eval_shape_splatter, eval_splatter, eval_spline_stroke,
     eval_tile_gen, eval_weave, eval_wood_grain, ScratchMode, SplatterBlend,
     SplatterParams, SplatterPattern, TileOutput, TileParams, TilePattern, WeavePattern,
@@ -515,6 +515,20 @@ fn eval_node(
                 eval_scales_shingles(u, v, cols, rows, overlap, bevel, jitter, out_id, seed)
             })))
         }
+        "herringbone" => {
+            let scale = node.get_u32("scale", 4);
+            let ratio = node.get_u32("ratio", 2);
+            let grout = node.get_f32("grout", 0.06);
+            let bevel = node.get_f32("bevel", 0.12);
+            let out_mode: u32 = match node.get_str("out", "height").to_ascii_lowercase().as_str() {
+                "id" => 1,
+                "orient" | "orientation" | "dir" => 2,
+                _ => 0,
+            };
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_herringbone_op(u, v, scale, ratio, grout, bevel, out_mode, seed)
+            })))
+        }
         "knurling" => {
             let cx = node.get_u32("cells_x", 16);
             let cy = node.get_u32("cells_y", 16);
@@ -561,6 +575,20 @@ fn eval_node(
                 || node.get_str("invert", "false").eq_ignore_ascii_case("true");
             Ok(NodeBuf::Scalar(filters::edge_mask(
                 src, width_px, threshold, softness, inv,
+            )))
+        }
+        "dust_accumulate" => {
+            let src = req_scalar(node, "src", bufs)?;
+            let azimuth = node.get_f32("azimuth", 90.0);
+            let tilt = node.get_f32("tilt", 0.5);
+            let contrast = node.get_f32("contrast", 2.0);
+            let crevice_bias = node.get_f32("crevice_bias", 0.4);
+            Ok(NodeBuf::Scalar(filters::dust_accumulate(
+                &src,
+                azimuth,
+                tilt,
+                contrast,
+                crevice_bias,
             )))
         }
         "flood_fill_random" | "flood_fill_gradient" | "flood_fill_bbox" => {

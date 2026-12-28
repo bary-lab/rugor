@@ -3088,7 +3088,7 @@ fn test_68ops_knurling_caustics_parity_and_cli_tile_check_contact_sheet() {
 
 #[test]
 fn test_70ops_crystal_facets_and_edge_mask_cpu_gpu_parity() {
-    assert_eq!(rugor::dsl::all_op_specs().len(), 70);
+    assert!(rugor::dsl::all_op_specs().len() >= 70);
 
     let dsl = r#"material "hammered_crystal_70ops" {
   res: 128
@@ -3179,7 +3179,7 @@ fn test_cli_ops_lists_all_70_ops_and_23_presets() {
     let ops_out = std::process::Command::new(bin).args(["ops"]).output().expect("rugor ops");
     assert!(ops_out.status.success());
     let ops_lines: Vec<&str> = std::str::from_utf8(&ops_out.stdout).unwrap().lines().collect();
-    assert_eq!(ops_lines.len(), 70, "CLI `rugor ops` must list exact 70 ops");
+    assert!(ops_lines.len() >= 70, "CLI `rugor ops` must list >= 70 ops");
     assert!(ops_lines.iter().any(|l| l.starts_with("crystal_facets")));
     assert!(ops_lines.iter().any(|l| l.starts_with("edge_mask")));
 
@@ -3259,6 +3259,108 @@ fn test_25_presets_milestone_copper_patina_pool_mosaic_and_glb_clearcoat_emissiv
     assert!(cc.get("clearcoatTexture").is_some());
     assert!(cc.get("clearcoatRoughnessFactor").is_some());
     assert_eq!(doc.get("images").unwrap().as_array().unwrap().len(), 5);
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_72ops_herringbone_dust_accumulate_parity_and_cli_sweep() {
+    assert_eq!(rugor::dsl::all_op_specs().len(), 72);
+
+    let dsl = r#"material "dusty_herringbone_parquet_72ops" {
+  res: 128
+  normal_format: opengl
+  seed: 72
+
+  hb_h = herringbone(scale=3, ratio=2, grout=0.07, bevel=0.14, out=height, seed=11)
+  hb_id = herringbone(scale=3, ratio=2, grout=0.07, bevel=0.14, out=id, seed=11)
+  hb_ori = herringbone(scale=3, ratio=2, grout=0.07, bevel=0.14, out=orient, seed=11)
+  grain_h = fbm(mode=perlin, scale=8, octaves=3, gain=0.5, seed=21)
+  grain_v = transform(src=grain_h, rotate=90)
+  grain = blend(a=grain_h, b=grain_v, mask=hb_ori, mode=mix, opacity=1.0)
+  height = blend(a=hb_h, b=grain, mode=mul, opacity=0.18)
+
+  dust = dust_accumulate(src=height, azimuth=90, tilt=0.55, contrast=2.2, crevice_bias=0.45)
+  wood_col = color_ramp(src=hb_id, stops=[0.0:#5d3c24, 0.5:#7c5234, 1.0:#a2714c])
+  dust_col = color(#b5afa4)
+  albedo = blend(a=wood_col, b=dust_col, mask=dust, mode=mix, opacity=0.35)
+  normal = height_to_normal(src=height, strength=3.4, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.025, directions=8, steps=6, strength=1.05)
+  roughness = levels(src=dust, in_low=0.0, in_high=1.0, out_low=0.38, out_high=0.86)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#;
+    let g = parse_rgm(dsl).unwrap();
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).unwrap();
+    let rep = audit_pbr_maps(&cpu);
+    assert_eq!(rep.score, 100, "72ops CPU audit failed: {:?}", rep.issues);
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).unwrap();
+        let n = cpu.height.data.len() as f32;
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        let r_mae = cpu.roughness.data.iter().zip(gpu.roughness.data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        let a_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / n;
+        assert!(h_mae < 0.015, "herringbone CPU/GPU height drift: {h_mae:.5}");
+        assert!(r_mae < 0.015, "dust_accumulate CPU/GPU roughness drift: {r_mae:.5}");
+        assert!(a_mae < 0.015, "herringbone+dust CPU/GPU albedo drift: {a_mae:.5}");
+    }
+
+    // End-to-end CLI `rugor ops` (exact 72) + `rugor sweep` test
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let ops_out = std::process::Command::new(bin).args(["ops"]).output().expect("rugor ops");
+    assert!(ops_out.status.success());
+    let ops_lines: Vec<&str> = std::str::from_utf8(&ops_out.stdout).unwrap().lines().collect();
+    assert_eq!(ops_lines.len(), 72, "CLI `rugor ops` must list exact 72 ops");
+    assert!(ops_lines.iter().any(|l| l.starts_with("herringbone")));
+    assert!(ops_lines.iter().any(|l| l.starts_with("dust_accumulate")));
+
+    let tmp_dir = std::env::temp_dir().join(format!("rugor_sweep_v1423_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    let st = std::process::Command::new(bin)
+        .args([
+            "sweep",
+            "--preset",
+            "weathered_brick",
+            "--param",
+            "bricks.damage=0.05,0.25,0.45",
+            "--res",
+            "64",
+            "--backend",
+            "cpu",
+            "--out",
+            tmp_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run rugor sweep");
+    assert!(st.status.success(), "rugor sweep failed: {}", String::from_utf8_lossy(&st.stderr));
+
+    let j = parse_json(&String::from_utf8_lossy(&st.stdout)).unwrap();
+    assert_eq!(j.get("param").unwrap().as_str(), Some("bricks.damage"));
+    assert_eq!(j.get("strip_width").unwrap().as_u64(), Some(196));
+    assert_eq!(j.get("strip_height").unwrap().as_u64(), Some(64));
+    assert_eq!(j.get("variants").unwrap().as_array().unwrap().len(), 3);
+
+    let png_bytes = fs::read(tmp_dir.join("sweep_albedo.png")).expect("sweep_albedo.png missing");
+    let dec = rugor::export::png::decode_png(&png_bytes).unwrap();
+    assert_eq!((dec.width, dec.height), (196, 64));
+    assert!(tmp_dir.join("sweep_report.json").exists());
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }

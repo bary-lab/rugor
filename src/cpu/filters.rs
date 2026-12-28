@@ -744,6 +744,65 @@ pub fn edge_mask(
     }
 }
 
+/// Directional Normal + Crevice Dust / Snow / Moss Accumulation Mask (`dust_accumulate`).
+/// Derives surface normals from input heightfield `src` via periodic Scharr gradients, projects
+/// onto the deposit direction `(azimuth, tilt)`, and combines with local recess `crevice_bias`.
+pub fn dust_accumulate(
+    src: &ScalarBuf,
+    azimuth_deg: f32,
+    tilt: f32,
+    contrast: f32,
+    crevice_bias: f32,
+) -> ScalarBuf {
+    let w = src.width;
+    let h = src.height;
+    let az = azimuth_deg.to_radians();
+    let t = tilt.clamp(0.0, 1.0);
+    let dx = az.cos() * t;
+    let dy = -az.sin() * t; // 90 deg -> -Y (top-facing ledges)
+    let dz = (1.0 - t * t).max(0.0).sqrt();
+    let con = contrast.clamp(0.2, 8.0);
+    let cb = crevice_bias.clamp(0.0, 1.0);
+    let st = 6.0f32 * ((w.max(h) as f32) / 512.0).sqrt().max(0.5);
+    let r = (w.max(h) as i32 / 64).clamp(1, 8);
+
+    parallel_rows_scalar(w, h, |x, y| {
+        let xi = x as i32;
+        let yi = y as i32;
+        let tl = src.get_wrap(xi - 1, yi - 1);
+        let top = src.get_wrap(xi, yi - 1);
+        let tr = src.get_wrap(xi + 1, yi - 1);
+        let l = src.get_wrap(xi - 1, yi);
+        let c = src.get_wrap(xi, yi);
+        let ri = src.get_wrap(xi + 1, yi);
+        let bl = src.get_wrap(xi - 1, yi + 1);
+        let b = src.get_wrap(xi, yi + 1);
+        let br = src.get_wrap(xi + 1, yi + 1);
+
+        let gx = (3.0 * tr + 10.0 * ri + 3.0 * br - 3.0 * tl - 10.0 * l - 3.0 * bl) * (st / 32.0);
+        let gy = (3.0 * bl + 10.0 * b + 3.0 * br - 3.0 * tl - 10.0 * top - 3.0 * tr) * (st / 32.0);
+        let inv_len = 1.0 / (gx * gx + gy * gy + 1.0).sqrt();
+        let nx = -gx * inv_len;
+        let ny = -gy * inv_len;
+        let nz = inv_len;
+        let align = (nx * dx + ny * dy + nz * dz).clamp(0.0, 1.0);
+
+        let avg = 0.125
+            * (src.get_wrap(xi - r, yi)
+                + src.get_wrap(xi + r, yi)
+                + src.get_wrap(xi, yi - r)
+                + src.get_wrap(xi, yi + r)
+                + src.get_wrap(xi - r, yi - r)
+                + src.get_wrap(xi + r, yi - r)
+                + src.get_wrap(xi - r, yi + r)
+                + src.get_wrap(xi + r, yi + r));
+        let crevice = ((avg - c) * 4.0 + 0.5).clamp(0.0, 1.0);
+
+        let raw = align * (1.0 - cb * 0.45) + crevice * (cb * 0.55);
+        ((raw - 0.5) * con + 0.5).clamp(0.0, 1.0)
+    })
+}
+
 /// Height-to-Normal using exact periodic Sobel or Scharr 3x3 derivative filters.
 /// Supports both OpenGL (+Y up) and DirectX (-Y up). Guaranteed unit-length with nz > 0!
 pub fn height_to_normal(
@@ -4130,5 +4189,39 @@ mod tests {
         let e_col = edge_mask(&NodeBuf::Color(col), 1.5, 0.12, 0.05, false);
         assert!(e_col.get_wrap(32, 32) > 0.85, "color edge_mask must detect RGB boundary");
         assert!(e_col.get_wrap(16, 32) < 0.02, "flat color interior must be 0");
+    }
+
+    #[test]
+    fn test_dust_accumulate_directional_flip_and_crevice_bias() {
+        let (w, h) = (64u32, 64u32);
+        // Smooth horizontal bar raised in middle (y in 20..44)
+        let mut bar = ScalarBuf::new(w, h, 0.0);
+        for y in 0..h {
+            let v = if (20..=44).contains(&y) {
+                let d = ((y as f32 - 32.0).abs() / 12.0).clamp(0.0, 1.0);
+                1.0 - d * d
+            } else {
+                0.0
+            };
+            for x in 0..w {
+                bar.data[(y * w + x) as usize] = v;
+            }
+        }
+        let top_dust = dust_accumulate(&bar, 90.0, 0.85, 2.0, 0.1);
+        let bot_dust = dust_accumulate(&bar, 270.0, 0.85, 2.0, 0.1);
+
+        // Top slope (y=23) gets heavy top-down dust (azimuth=90), low under-overhang dust (azimuth=270)
+        assert!(
+            top_dust.get_wrap(32, 23) > top_dust.get_wrap(32, 41) + 0.35,
+            "azimuth=90 must accumulate on top slope vs bottom slope: top={} vs bot={}",
+            top_dust.get_wrap(32, 23),
+            top_dust.get_wrap(32, 41)
+        );
+        assert!(
+            bot_dust.get_wrap(32, 41) > bot_dust.get_wrap(32, 23) + 0.35,
+            "azimuth=270 must flip accumulation to bottom slope: bot={} vs top={}",
+            bot_dust.get_wrap(32, 41),
+            bot_dust.get_wrap(32, 23)
+        );
     }
 }
