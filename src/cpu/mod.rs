@@ -9,10 +9,10 @@ use crate::cpu::noise::{
     FbmMode, VoronoiMode,
 };
 use crate::cpu::patterns::{
-    eval_aniso_scratch, eval_cracks, eval_fabric_weave, eval_gradient, eval_reaction_diffusion,
-    eval_scratches, eval_shape, eval_splatter, eval_spline_stroke, eval_tile_gen, eval_weave,
-    eval_wood_grain, ScratchMode, SplatterBlend, SplatterParams, SplatterPattern, TileOutput,
-    TileParams, TilePattern, WeavePattern,
+    eval_aniso_scratch, eval_cracks, eval_fabric_weave, eval_gabor_noise, eval_gradient,
+    eval_reaction_diffusion, eval_scratches, eval_shape, eval_splatter, eval_spline_stroke,
+    eval_tile_gen, eval_weave, eval_wood_grain, ScratchMode, SplatterBlend, SplatterParams,
+    SplatterPattern, TileOutput, TileParams, TilePattern, WeavePattern,
 };
 use crate::dsl::{ArgVal, MaterialGraph, NodeDef};
 use crate::image::{ColorBuf, NodeBuf, NormalFormat, PbrMaps, ScalarBuf};
@@ -180,6 +180,15 @@ fn eval_node(
             let warp = node.get_f32("warp", 0.0);
             Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
                 eval_fbm(u, v, mode, scale, octaves, lac, gain, warp, seed)
+            })))
+        }
+        "gabor_noise" => {
+            let freq = node.get_f32("freq", 12.0);
+            let angle = node.get_f32("angle", 0.0);
+            let anisotropy = node.get_f32("anisotropy", 0.75);
+            let density = node.get_u32("density", 4);
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_gabor_noise(u, v, freq, angle, anisotropy, density, seed)
             })))
         }
         "voronoi" => {
@@ -494,6 +503,36 @@ fn eval_node(
             let smooth = node.get_f32("smoothness", 0.005);
             let prof = node.get_str("profile", "round");
             Ok(NodeBuf::Scalar(filters::bevel(&src, dist, smooth, prof)))
+        }
+        "distance" => {
+            let src = req_scalar(node, "src", bufs)?;
+            let threshold = node.get_f32("threshold", 0.5);
+            let max_dist = node.get_f32("max_dist", 0.15);
+            let mode = node.get_str("mode", "outside");
+            Ok(NodeBuf::Scalar(filters::distance_transform(
+                &src, threshold, max_dist, mode,
+            )))
+        }
+        "halftone" => {
+            let src = node
+                .get_ref("src")
+                .and_then(|id| bufs.get(id))
+                .map(|b| b.as_scalar());
+            let cells = node.get_u32("cells", 16);
+            let shape = node.get_str("shape", "circle");
+            let angle = node.get_f32("angle", 0.0);
+            let softness = node.get_f32("softness", 0.05);
+            let density = node.get_f32("density", 0.5);
+            Ok(NodeBuf::Scalar(filters::halftone(
+                src.as_ref(),
+                w,
+                h,
+                cells,
+                shape,
+                angle,
+                softness,
+                density,
+            )))
         }
         "blur" => {
             let src = req_scalar(node, "src", bufs)?;

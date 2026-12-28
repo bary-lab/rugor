@@ -1438,6 +1438,67 @@ pub fn eval_scratches(
     acc.clamp(0.0, 1.0)
 }
 
+/// SIGGRAPH Periodic Anisotropic Band-Limited Gabor Noise (`gabor_noise`, Lagae et al. 2009).
+/// Convolves sparse random impulses on a torus grid with a directional Gaussian-windowed cosine
+/// kernel, analytically variance-normalized into `[0, 1]`. Ideal for sand ripples, brushed silk,
+/// wind striations, and fine oriented fibers.
+#[inline]
+pub fn eval_gabor_noise(
+    u: f32,
+    v: f32,
+    freq: f32,
+    angle_deg: f32,
+    anisotropy: f32,
+    density: u32,
+    seed: u32,
+) -> f32 {
+    let uu = u.rem_euclid(1.0);
+    let vv = v.rem_euclid(1.0);
+    let f0 = freq.clamp(2.0, 64.0);
+    let aniso = anisotropy.clamp(0.0, 0.96);
+    let imp = density.clamp(1, 8);
+    let grid = (f0 * 0.5).round().clamp(3.0, 24.0) as i32;
+    let gf = grid as f32;
+
+    let ay = 0.85f32;
+    let ax = ay * (1.0 + aniso * 2.8);
+    let k_cell = (f0 / gf).clamp(1.0, 6.0);
+    let (sa, ca) = angle_deg.to_radians().sin_cos();
+
+    let gx = uu * gf;
+    let gy = vv * gf;
+    let cx = gx.floor() as i32;
+    let cy = gy.floor() as i32;
+    let fx = gx - cx as f32;
+    let fy = gy - cy as f32;
+
+    let mut acc = 0.0f32;
+    for oy in -1..=1 {
+        for ox in -1..=1 {
+            let nx = (cx + ox).rem_euclid(grid);
+            let ny = (cy + oy).rem_euclid(grid);
+            let cell_h = hash2(nx, ny, seed);
+            for k in 0..imp {
+                let h0 = hash_u32(cell_h.wrapping_add(k.wrapping_mul(0x9e37_79b9)));
+                let h1 = hash_u32(h0.wrapping_add(0x85eb_ca6b));
+                let h2 = hash_u32(h1.wrapping_add(0xc2b2_ae35));
+                let dx = fx - (ox as f32 + hash_f32(h0));
+                let dy = fy - (oy as f32 + hash_f32(h1));
+                let lx = dx * ca + dy * sa;
+                let ly = -dx * sa + dy * ca;
+                let env_arg = PI * (lx * lx * ax * ax + ly * ly * ay * ay);
+                if env_arg < 6.0 {
+                    let ph = hash_f32(h2) * TAU;
+                    acc += (-env_arg).exp() * (TAU * k_cell * lx + ph).cos();
+                }
+            }
+        }
+    }
+
+    let rms = ((imp as f32) / (4.0 * ax * ay)).sqrt().max(1e-4);
+    (0.5 + acc / (rms * 3.0)).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1792,5 +1853,54 @@ mod tests {
         assert!(hits_lo > 20, "scratches must generate visible streaks: hits_lo={hits_lo}");
         assert!(hits_hi > hits_lo, "higher count should raise coverage: hi={hits_hi} vs lo={hits_lo}");
         assert!(diff_curv > 10.0, "curvature must visibly bend scratches: diff_curv={diff_curv}");
+    }
+
+    #[test]
+    fn test_gabor_noise_anisotropic_spectrum_and_periodic() {
+        // Exact 4-way torus periodicity
+        for i in 0..32 {
+            let t = (i as f32 + 0.5) / 32.0;
+            let u0 = eval_gabor_noise(0.0, t, 14.0, 25.0, 0.85, 4, 42);
+            let u1 = eval_gabor_noise(1.0, t, 14.0, 25.0, 0.85, 4, 42);
+            let v0 = eval_gabor_noise(t, 0.0, 14.0, 25.0, 0.85, 4, 42);
+            let v1 = eval_gabor_noise(t, 1.0, 14.0, 25.0, 0.85, 4, 42);
+            assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+            assert!((u0 - u1).abs() < 1e-5, "gabor u seam: {u0} vs {u1}");
+            assert!((v0 - v1).abs() < 1e-5, "gabor v seam: {v0} vs {v1}");
+        }
+
+        // Directional spectrum anisotropy: angle=0 oscillates rapidly along X (grad_x >> grad_y),
+        // while angle=90 oscillates rapidly along Y (grad_y >> grad_x)!
+        let n = 64usize;
+        let eval_grads = |angle: f32| -> (f32, f32) {
+            let mut buf = vec![0.0f32; n * n];
+            for y in 0..n {
+                for x in 0..n {
+                    buf[y * n + x] = eval_gabor_noise(
+                        (x as f32 + 0.5) / n as f32,
+                        (y as f32 + 0.5) / n as f32,
+                        16.0,
+                        angle,
+                        0.9,
+                        4,
+                        77,
+                    );
+                }
+            }
+            let mut gx = 0.0f32;
+            let mut gy = 0.0f32;
+            for y in 0..n {
+                for x in 0..n {
+                    let c = buf[y * n + x];
+                    gx += (buf[y * n + (x + 1) % n] - c).abs();
+                    gy += (buf[((y + 1) % n) * n + x] - c).abs();
+                }
+            }
+            (gx, gy)
+        };
+        let (gx0, gy0) = eval_grads(0.0);
+        let (gx90, gy90) = eval_grads(90.0);
+        assert!(gx0 > gy0 * 2.5, "angle=0 must have dominant X oscillation: gx={gx0}, gy={gy0}");
+        assert!(gy90 > gx90 * 2.5, "angle=90 must have dominant Y oscillation: gx={gx90}, gy={gy90}");
     }
 }

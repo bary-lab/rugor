@@ -2233,3 +2233,82 @@ fn test_cli_normal_format_gl_vs_dx_8bit_and_16bit_exact_inversion() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_60ops_gabor_distance_halftone_cpu_gpu_parity() {
+    let dsl = r#"material "perforated_gabor_panel_60ops" {
+  res: 128
+  normal_format: opengl
+  seed: 1413
+
+  ripples = gabor_noise(freq=14, angle=20, anisotropy=0.82, density=4, seed=11)
+  dots = halftone(src=ripples, cells=12, shape=circle, angle=30, softness=0.05)
+  grille = halftone(cells=16, shape=diamond, angle=45, softness=0.04, density=0.4)
+  d_out = distance(src=dots, threshold=0.5, max_dist=0.18, mode=outside)
+  d_sdf = distance(src=grille, threshold=0.5, max_dist=0.15, mode=signed)
+
+  h1 = blend(a=ripples, b=d_out, mode=mix, opacity=0.45)
+  height = blend(a=h1, b=d_sdf, mode=mix, opacity=0.35)
+  albedo = color_ramp(src=height, stops=[0.0:#4a5058, 0.5:#7d8590, 1.0:#b5bec8])
+  normal = height_to_normal(src=height, strength=3.4, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.025, directions=8, steps=6, strength=1.1)
+  roughness = levels(src=d_sdf, in_low=0.0, in_high=1.0, out_low=0.72, out_high=0.28)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#;
+
+    let g = parse_rgm(dsl).expect("parse 60ops");
+    let g_rt = parse_rgm(&g.to_dsl()).expect("roundtrip 60ops");
+    let cpu = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu eval 60ops");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(
+        audit.passed && audit.score == 100,
+        "perforated_gabor_panel_60ops audit failed: {}/100 {:?}",
+        audit.score,
+        audit.issues
+    );
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g_rt, Some(128), EvalBackend::Gpu).expect("gpu eval 60ops");
+        let h_mae = cpu
+            .height
+            .data
+            .iter()
+            .zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let rgh_mae = cpu
+            .roughness
+            .data
+            .iter()
+            .zip(gpu.roughness.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / cpu.roughness.data.len() as f32;
+        let alb_mae = cpu
+            .albedo
+            .data
+            .iter()
+            .zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>()
+            / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "60ops gabor+distance+halftone CPU/GPU height drift: {h_mae:.5}");
+        assert!(rgh_mae < 0.015, "60ops distance signed CPU/GPU roughness drift: {rgh_mae:.5}");
+        assert!(alb_mae < 0.015, "60ops CPU/GPU albedo drift: {alb_mae:.5}");
+    } else {
+        // Headless CI graceful CPU determinism fallback verification
+        let cpu2 = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu determin 60ops");
+        assert_eq!(cpu.height.data, cpu2.height.data);
+    }
+}

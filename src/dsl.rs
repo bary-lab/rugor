@@ -600,6 +600,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "perlin"
             | "simplex"
             | "fbm"
+            | "gabor_noise"
             | "voronoi"
             | "tile_gen"
             | "weave"
@@ -630,6 +631,8 @@ pub fn is_known_op(op: &str) -> bool {
             | "curve"
             | "quantize"
             | "bevel"
+            | "distance"
+            | "halftone"
             | "blur"
             | "kuwahara"
             | "morphology"
@@ -662,6 +665,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("perlin", "generator", "scale, seed"),
         ("simplex", "generator", "scale, seed (4D torus seamless)"),
         ("fbm", "generator", "mode(perlin|simplex|ridged|billow), scale, octaves, lacunarity, gain, warp, seed"),
+        ("gabor_noise", "generator", "freq(2..64), angle(deg), anisotropy(0..0.96), density(1..8), seed (SIGGRAPH band-limited Gabor noise)"),
         ("voronoi", "generator", "scale, scale_x, scale_y, jitter, mode(f1|f2|f2_f1|cracks|cell_id|smooth_f1), metric(euclidean|manhattan|chebyshev), seed"),
         ("tile_gen", "generator", "pattern(brick|herringbone|hex|scales|grid), tiles_x, tiles_y, mortar, bevel, offset, rand_height, rand_rot, rand_scale, damage, out(height|id|mask), seed"),
         ("weave", "generator", "pattern(plain|twill|twill_3_1|satin|basket), threads_x/warp_count, threads_y/weft_count, width/thread_width, arch/crimp, twist, gap"),
@@ -692,6 +696,8 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("curve", "filter", "src, points([(x:y,...)] cubic Hermite)"),
         ("quantize", "filter", "src, steps(2..256), dither(0..1 Bayer 4x4), softness(0..1)"),
         ("bevel", "filter", "src, distance, smoothness, profile(linear|round|step)"),
+        ("distance", "filter", "src, threshold(0..1), max_dist(0.002..1), mode(outside|inside|signed) (exact periodic 2D EDT / JFA)"),
+        ("halftone", "filter", "src(optional), cells(2..128), shape(circle|diamond|line), angle(deg), softness(0.005..0.35), density(0..1)"),
         ("blur", "filter", "src, radius"),
         ("kuwahara", "filter", "src, radius(1..8 px) (periodic 4-quadrant edge-preserving stylization)"),
         ("morphology", "filter", "src, mode(dilate|erode|open|close), radius(1..8 px), kernel(disk|box)"),
@@ -1564,7 +1570,10 @@ mod tests {
         assert!(is_known_op("fabric_weave"));
         assert!(is_known_op("height_blend"));
         assert!(is_known_op("scratches"));
-        assert_eq!(all_op_specs().len(), 57);
+        assert!(is_known_op("gabor_noise"));
+        assert!(is_known_op("distance"));
+        assert!(is_known_op("halftone"));
+        assert_eq!(all_op_specs().len(), 60);
 
         let g1 = parse_rgm(MINIMAL_VALID).unwrap();
         let mut g2 = g1.clone();
@@ -1596,6 +1605,6 @@ mod tests {
         let g = parse_rgm(dsl).unwrap();
         let g2 = parse_rgm(&g.to_dsl()).unwrap();
         assert_eq!(g2.nodes.len(), g.nodes.len());
-        assert_eq!(all_op_specs().len(), 57);
+        assert_eq!(all_op_specs().len(), 60);
     }
 }

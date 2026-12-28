@@ -2401,3 +2401,133 @@ fn op_scratches(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     out_s[gid.y * P.dims.x + gid.x] = clamp(acc, 0.0, 1.0);
 }
+
+// ---------- SIGGRAPH Periodic Anisotropic Gabor Noise (gabor_noise) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_gabor_noise(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let uu = fract1((f32(gid.x) + 0.5) / f32(P.dims.x));
+    let vv = fract1((f32(gid.y) + 0.5) / f32(P.dims.y));
+    let f0 = clamp(P.p0.x, 2.0, 64.0);
+    let ang = P.p0.y * (PI / 180.0);
+    let aniso = clamp(P.p0.z, 0.0, 0.96);
+    let imp = clamp(P.u_extra.x, 1u, 8u);
+    let grid = clamp(i32(round(f0 * 0.5)), 3, 24);
+    let gf = f32(grid);
+
+    let ay = 0.85;
+    let ax = ay * (1.0 + aniso * 2.8);
+    let k_cell = clamp(f0 / gf, 1.0, 6.0);
+    let sa = sin(ang);
+    let ca = cos(ang);
+
+    let gx = uu * gf;
+    let gy = vv * gf;
+    let cx = i32(floor(gx));
+    let cy = i32(floor(gy));
+    let fx = gx - f32(cx);
+    let fy = gy - f32(cy);
+
+    var acc = 0.0;
+    for (var oy = -1; oy <= 1; oy = oy + 1) {
+        for (var ox = -1; ox <= 1; ox = ox + 1) {
+            let nx = rem_i32(cx + ox, grid);
+            let ny = rem_i32(cy + oy, grid);
+            let cell_h = hash2(nx, ny, P.dims.z);
+            for (var k = 0u; k < imp; k = k + 1u) {
+                let h0 = hash_u32(cell_h + k * 0x9e3779b9u);
+                let h1 = hash_u32(h0 + 0x85ebca6bu);
+                let h2 = hash_u32(h1 + 0xc2b2ae35u);
+                let dx = fx - (f32(ox) + hash_f32(h0));
+                let dy = fy - (f32(oy) + hash_f32(h1));
+                let lx = dx * ca + dy * sa;
+                let ly = -dx * sa + dy * ca;
+                let env_arg = PI * (lx * lx * ax * ax + ly * ly * ay * ay);
+                if (env_arg < 6.0) {
+                    let ph = hash_f32(h2) * TAU;
+                    acc += exp(-env_arg) * cos(TAU * k_cell * lx + ph);
+                }
+            }
+        }
+    }
+
+    let rms = max(sqrt(f32(imp) / (4.0 * ax * ay)), 1e-4);
+    out_s[gid.y * P.dims.x + gid.x] = clamp(0.5 + acc / (rms * 3.0), 0.0, 1.0);
+}
+
+// ---------- Exact Torus-Periodic 2D Euclidean Distance Transform via JFA (distance) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_dist_jfa_init(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let thresh = clamp(P.p0.x, 0.001, 0.999);
+    let is_fg = in_s0[idx] >= thresh;
+    let is_seed = select(is_fg, !is_fg, P.u_extra.x == 1u);
+    if (is_seed) {
+        out_c[idx] = vec2<u32>(gid.x, gid.y);
+    } else {
+        out_c[idx] = vec2<u32>(0xffffffffu, 0xffffffffu);
+    }
+}
+
+fn jfa_dist_px(gid: vec2<u32>, seed_px: vec2<u32>, fallback_d: f32) -> f32 {
+    if (seed_px.x == 0xffffffffu) { return fallback_d; }
+    var dx = abs(f32(gid.x) - f32(seed_px.x));
+    var dy = abs(f32(gid.y) - f32(seed_px.y));
+    dx = min(dx, f32(P.dims.x) - dx);
+    dy = min(dy, f32(P.dims.y) - dy);
+    return sqrt(dx * dx + dy * dy);
+}
+
+@compute @workgroup_size(16, 16)
+fn op_dist_jfa_finish(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let max_d = max(clamp(P.p0.x, 0.002, 1.0) * f32(max(P.dims.x, P.dims.y)), 1.0);
+    let inv_max = 1.0 / max_d;
+    if (P.dims.w == 2u) {
+        let d_out = jfa_dist_px(gid.xy, in_c0[idx], max_d);
+        let d_in = jfa_dist_px(gid.xy, in_c1[idx], max_d);
+        out_s[idx] = clamp(0.5 + 0.5 * clamp((d_in - d_out) * inv_max, -1.0, 1.0), 0.0, 1.0);
+    } else {
+        let d = jfa_dist_px(gid.xy, in_c0[idx], max_d);
+        out_s[idx] = clamp(d * inv_max, 0.0, 1.0);
+    }
+}
+
+// ---------- Periodic Perforated Plate / Halftone Dot Generator (halftone) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_halftone(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let u = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let v = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let kxf = P.p0.x;
+    let kyf = P.p0.y;
+    let soft = clamp(P.p0.z, 0.005, 0.35);
+    let dens = clamp(P.p0.w, 0.0, 1.0);
+    let gx = u * kxf + v * kyf;
+    let gy = -u * kyf + v * kxf;
+    let lx = fract1(gx) - 0.5;
+    let ly = fract1(gy) - 0.5;
+
+    let val = clamp(select(dens, in_s0[idx], P.u_extra.x == 1u), 0.0, 1.0);
+    if (val <= 1e-4) {
+        out_s[idx] = 0.0;
+        return;
+    }
+    var d: f32;
+    if (P.dims.w == 1u) {
+        d = (abs(lx) + abs(ly)) - 0.52 * sqrt(val);
+    } else if (P.dims.w == 2u) {
+        d = abs(ly) - 0.48 * val;
+    } else {
+        d = sqrt(lx * lx + ly * ly) - 0.48 * sqrt(val);
+    }
+    let smooth_d = smoothstep(-soft, soft, d);
+    let gate = clamp(val / 0.02, 0.0, 1.0);
+    out_s[idx] = clamp((1.0 - smooth_d) * gate, 0.0, 1.0);
+}

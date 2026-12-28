@@ -1,9 +1,9 @@
 [package]
 name = "rugor"
-version = "1.4.12"
+version = "1.4.13"
 edition = "2024"
 rust-version = "1.87"
-description = "AI-native 100% safe pure-Rust GPU/WASM procedural 4K/8K PBR & Photo-to-PBR engine — 57 periodic procedural ops (incl. height_blend, scratches, wood_grain, fabric_weave, kuwahara, cracks, curvature_ms, gradient_dynamic, Bayer quantize, reaction_diffusion, dir_blur, morphology, hsl_adjust, RNM normal_blend, height_to_thickness, spline_stroke, stochastic_tile, flood_fill), 15 AAA presets, --normal-format gl|dx (8/16-bit), --pack orm|rma|unity, in-memory wasm_api, --variants, OpenUSD .usda, MaterialX .mtlx, 11-ch PBR, HTML5 inspector, glTF .glb, eval --autofix, diff/inspect+histogram CLI & 5-tool MCP."
+description = "AI-native 100% safe pure-Rust GPU/WASM procedural 4K/8K PBR & Photo-to-PBR engine — 60 periodic procedural ops milestone (incl. SIGGRAPH gabor_noise, exact periodic EDT/JFA distance, halftone perforations, height_blend, scratches, wood_grain, fabric_weave, kuwahara, cracks, curvature_ms, gradient_dynamic, Bayer quantize, reaction_diffusion, dir_blur, morphology, hsl_adjust, RNM normal_blend, height_to_thickness, spline_stroke, stochastic_tile, flood_fill), 15 AAA presets, --normal-format gl|dx, --pack orm|rma|unity, in-memory wasm_api, --variants, OpenUSD .usda, MaterialX .mtlx, 11-ch PBR, HTML5 inspector, glTF .glb, eval --autofix, diff/inspect+histogram CLI & 5-tool MCP."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/bary-lab/rugor"

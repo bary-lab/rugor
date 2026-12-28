@@ -1390,6 +1390,16 @@ mod inner {
                 ];
                 Ok(push_s("op_fbm", params, None, None, None, None, pool, dispatches))
             }
+            "gabor_noise" => {
+                params.u_extra[0] = node.get_u32("density", 4).clamp(1, 8);
+                params.p0 = [
+                    node.get_f32("freq", 12.0),
+                    node.get_f32("angle", 0.0),
+                    node.get_f32("anisotropy", 0.75),
+                    0.0,
+                ];
+                Ok(push_s("op_gabor_noise", params, None, None, None, None, pool, dispatches))
+            }
             "voronoi" => {
                 let sc = node.get_f32("scale", 8.0);
                 params.p0 = [
@@ -1894,6 +1904,148 @@ mod inner {
                 } else {
                     Ok(NodeSlot { kind: SlotKind::Scalar, pool_idx: bev_s })
                 }
+            }
+            "distance" => {
+                let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
+                let thresh = node.get_f32("threshold", 0.5).clamp(0.001, 0.999);
+                let max_dist = node.get_f32("max_dist", 0.15).clamp(0.002, 1.0);
+                let mode_id: u32 = match node.get_str("mode", "outside").to_ascii_lowercase().as_str() {
+                    "inside" | "in" => 1,
+                    "signed" | "sdf" => 2,
+                    _ => 0,
+                };
+
+                let run_jfa = |invert_fg: bool,
+                               pool: &mut PoolTracker,
+                               dispatches: &mut Vec<GpuStep>|
+                 -> usize {
+                    let mut c_a = pool.alloc_c();
+                    let mut c_b = pool.alloc_c();
+                    let mut ip = params;
+                    ip.u_extra[0] = u32::from(invert_fg);
+                    ip.p0[0] = thresh;
+                    dispatches.push(GpuStep::dispatch(DispatchSpec {
+                        entry: "op_dist_jfa_init",
+                        params: ip,
+                        in_s0: Some(s0),
+                        in_s1: None,
+                        in_s2: None,
+                        in_c0: None,
+                        in_c1: None,
+                        out_s: None,
+                        out_c: Some(c_a),
+                    }));
+                    let max_r = (max_dist * w.max(h) as f32).ceil() as u32;
+                    let mut step = max_r.next_power_of_two().min(w.max(h) / 2).max(1);
+                    while step >= 1 {
+                        let mut sp = params;
+                        sp.u_extra[0] = step;
+                        dispatches.push(GpuStep::dispatch(DispatchSpec {
+                            entry: "op_jfa_step",
+                            params: sp,
+                            in_s0: None,
+                            in_s1: None,
+                            in_s2: None,
+                            in_c0: Some(c_a),
+                            in_c1: None,
+                            out_s: None,
+                            out_c: Some(c_b),
+                        }));
+                        std::mem::swap(&mut c_a, &mut c_b);
+                        if step == 1 {
+                            break;
+                        }
+                        step /= 2;
+                    }
+                    for polish in [2u32, 1u32] {
+                        let mut sp = params;
+                        sp.u_extra[0] = polish;
+                        dispatches.push(GpuStep::dispatch(DispatchSpec {
+                            entry: "op_jfa_step",
+                            params: sp,
+                            in_s0: None,
+                            in_s1: None,
+                            in_s2: None,
+                            in_c0: Some(c_a),
+                            in_c1: None,
+                            out_s: None,
+                            out_c: Some(c_b),
+                        }));
+                        std::mem::swap(&mut c_a, &mut c_b);
+                    }
+                    pool.free_c(c_b);
+                    c_a
+                };
+
+                let mut fp = params;
+                fp.dims[3] = mode_id;
+                fp.p0[0] = max_dist;
+                let out = if mode_id == 2 {
+                    let c_fg = run_jfa(false, pool, dispatches);
+                    let c_bg = run_jfa(true, pool, dispatches);
+                    let res = push_s(
+                        "op_dist_jfa_finish",
+                        fp,
+                        None,
+                        None,
+                        None,
+                        Some(c_fg),
+                        pool,
+                        dispatches,
+                    );
+                    if let Some(GpuStep::Dispatch(d)) = dispatches.last_mut() {
+                        d.in_c1 = Some(c_bg);
+                    }
+                    pool.free_c(c_fg);
+                    pool.free_c(c_bg);
+                    res
+                } else {
+                    let c_seed = run_jfa(mode_id == 1, pool, dispatches);
+                    let res = push_s(
+                        "op_dist_jfa_finish",
+                        fp,
+                        None,
+                        None,
+                        None,
+                        Some(c_seed),
+                        pool,
+                        dispatches,
+                    );
+                    pool.free_c(c_seed);
+                    res
+                };
+                if let Some(t) = t0 { pool.free_s(t); }
+                Ok(out)
+            }
+            "halftone" => {
+                let (s0, t0) = if node.get_ref("src").is_some() {
+                    let (s, t) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
+                    (Some(s), t)
+                } else {
+                    (None, None)
+                };
+                let c_f = node.get_u32("cells", 16).clamp(2, 128) as f32;
+                let (sa, ca) = node.get_f32("angle", 0.0).to_radians().sin_cos();
+                let mut kx = (c_f * ca).round() as i32;
+                let ky = (c_f * sa).round() as i32;
+                if kx == 0 && ky == 0 {
+                    kx = c_f as i32;
+                }
+                params.dims[3] = match node.get_str("shape", "circle").to_ascii_lowercase().as_str() {
+                    "diamond" | "rhombus" => 1,
+                    "line" | "lines" | "stripe" | "stripes" => 2,
+                    _ => 0,
+                };
+                params.u_extra[0] = u32::from(s0.is_some());
+                params.p0 = [
+                    kx as f32,
+                    ky as f32,
+                    node.get_f32("softness", 0.05),
+                    node.get_f32("density", 0.5),
+                ];
+                let out = push_s("op_halftone", params, s0, None, None, None, pool, dispatches);
+                if let Some(t) = t0 { pool.free_s(t); }
+                Ok(out)
             }
             "blur" => {
                 let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;

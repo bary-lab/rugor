@@ -2436,6 +2436,148 @@ pub fn quantize(src: &NodeBuf, steps: u32, dither: f32, softness: f32) -> NodeBu
     }
 }
 
+/// Exact O(N) periodic 2D Euclidean Distance Transform returning pixel distances to the nearest
+/// `seed_mask == true` pixel on the torus. Returns `fallback_dist` everywhere if no seed exists.
+fn edt_2d_periodic_px(w: u32, h: u32, seed_mask: &[bool], fallback_dist: f32) -> Vec<f32> {
+    let wu = w as usize;
+    let hu = h as usize;
+    let n = wu * hu;
+    if !seed_mask.iter().any(|&b| b) {
+        return vec![fallback_dist; n];
+    }
+    const INF: f32 = 1e18;
+    let mut g = vec![INF; n];
+    for i in 0..n {
+        if seed_mask[i] {
+            g[i] = 0.0;
+        }
+    }
+
+    // Horizontal pass
+    let mut tmp = vec![0.0f32; n];
+    for y in 0..hu {
+        let row = y * wu;
+        edt_1d_periodic(&g[row..row + wu], &mut tmp[row..row + wu]);
+    }
+
+    // Vertical pass
+    let mut dist_px = vec![0.0f32; n];
+    let mut col_in = vec![0.0f32; hu];
+    let mut col_out = vec![0.0f32; hu];
+    for x in 0..wu {
+        for y in 0..hu {
+            col_in[y] = tmp[y * wu + x];
+        }
+        edt_1d_periodic(&col_in, &mut col_out);
+        for y in 0..hu {
+            dist_px[y * wu + x] = col_out[y].max(0.0).sqrt();
+        }
+    }
+    dist_px
+}
+
+/// Exact Torus-Periodic 2D Euclidean Distance Transform (`distance`, Felzenszwalb-Huttenlocher O(N)).
+/// Modes:
+/// - `outside` (default): `0` on foreground (`src >= threshold`), grows to `1` at `max_dist`.
+/// - `inside`: `0` on background (`src < threshold`), grows to `1` at `max_dist` inside foreground.
+/// - `signed`: `0.5` at boundary, `(0.5..=1.0]` inside foreground, `[0.0..0.5)` outside foreground.
+pub fn distance_transform(src: &ScalarBuf, threshold: f32, max_dist: f32, mode: &str) -> ScalarBuf {
+    let w = src.width;
+    let h = src.height;
+    let thresh = threshold.clamp(0.001, 0.999);
+    let max_d = (max_dist.clamp(0.002, 1.0) * w.max(h) as f32).max(1.0);
+    let inv_max = 1.0 / max_d;
+
+    let fg: Vec<bool> = src.data.iter().map(|&v| v >= thresh).collect();
+
+    let data = match mode.to_ascii_lowercase().as_str() {
+        "inside" | "in" => {
+            let bg: Vec<bool> = fg.iter().map(|&b| !b).collect();
+            let d_in = edt_2d_periodic_px(w, h, &bg, max_d);
+            d_in.into_iter().map(|d| (d * inv_max).clamp(0.0, 1.0)).collect()
+        }
+        "signed" | "sdf" => {
+            let bg: Vec<bool> = fg.iter().map(|&b| !b).collect();
+            let d_out = edt_2d_periodic_px(w, h, &fg, max_d);
+            let d_in = edt_2d_periodic_px(w, h, &bg, max_d);
+            d_in.into_iter()
+                .zip(d_out)
+                .map(|(di, do_)| (0.5 + 0.5 * ((di - do_) * inv_max).clamp(-1.0, 1.0)).clamp(0.0, 1.0))
+                .collect()
+        }
+        _ => {
+            let d_out = edt_2d_periodic_px(w, h, &fg, max_d);
+            d_out.into_iter().map(|d| (d * inv_max).clamp(0.0, 1.0)).collect()
+        }
+    };
+
+    ScalarBuf {
+        width: w,
+        height: h,
+        data,
+    }
+}
+
+/// Periodic Perforated Plate / Halftone Dot Generator (`halftone`).
+/// Snaps rotated grid basis to exact orthogonal integer lattice vectors `(kx, ky)` so any angle
+/// tiles with 100% mathematical 4-way periodicity. Supports `circle`, `diamond`, and `line`.
+#[allow(clippy::too_many_arguments)]
+pub fn halftone(
+    src: Option<&ScalarBuf>,
+    width: u32,
+    height: u32,
+    cells: u32,
+    shape: &str,
+    angle_deg: f32,
+    softness: f32,
+    density: f32,
+) -> ScalarBuf {
+    let c_f = cells.clamp(2, 128) as f32;
+    let (sa, ca) = angle_deg.to_radians().sin_cos();
+    let mut kx = (c_f * ca).round() as i32;
+    let ky = (c_f * sa).round() as i32;
+    if kx == 0 && ky == 0 {
+        kx = c_f as i32;
+    }
+    let kxf = kx as f32;
+    let kyf = ky as f32;
+    let soft = softness.clamp(0.005, 0.35);
+    let dens = density.clamp(0.0, 1.0);
+    let shape_id: u8 = match shape.to_ascii_lowercase().as_str() {
+        "diamond" | "rhombus" => 1,
+        "line" | "lines" | "stripe" | "stripes" => 2,
+        _ => 0, // circle
+    };
+    let inv_w = 1.0 / width.max(1) as f32;
+    let inv_h = 1.0 / height.max(1) as f32;
+
+    parallel_rows_scalar(width, height, |x, y| {
+        let u = (x as f32 + 0.5) * inv_w;
+        let v = (y as f32 + 0.5) * inv_h;
+        let gx = u * kxf + v * kyf;
+        let gy = -u * kyf + v * kxf;
+        let lx = gx.rem_euclid(1.0) - 0.5;
+        let ly = gy.rem_euclid(1.0) - 0.5;
+
+        let val = src
+            .map(|s| s.data[(y * width + x) as usize])
+            .unwrap_or(dens)
+            .clamp(0.0, 1.0);
+        if val <= 1e-4 {
+            return 0.0;
+        }
+        let d = match shape_id {
+            1 => (lx.abs() + ly.abs()) - 0.52 * val.sqrt(),
+            2 => ly.abs() - 0.48 * val,
+            _ => (lx * lx + ly * ly).sqrt() - 0.48 * val.sqrt(),
+        };
+        let t = ((d + soft) / (2.0 * soft)).clamp(0.0, 1.0);
+        let smooth_d = t * t * (3.0 - 2.0 * t);
+        let gate = (val / 0.02).clamp(0.0, 1.0);
+        ((1.0 - smooth_d) * gate).clamp(0.0, 1.0)
+    })
+}
+
 /// Substance/Quixel industrial height-priority material blend (`height_blend`).
 /// Competes `ma = ha + (1 - mask)` against `mb = hb + mask` across a contrast-sharpened
 /// transition depth `depth = 0.005 + (1 - contrast) * 0.495`, allowing moss/snow/grime/rust
@@ -3336,5 +3478,74 @@ mod tests {
         let hard_mid = hard_s.get_wrap(7, 0);
         assert!(soft_mid > 0.1 && soft_mid < 0.9, "soft contrast should blend smoothly: {soft_mid}");
         assert!(!(0.05..=0.95).contains(&hard_mid), "contrast=1.0 should snap sharply: {hard_mid}");
+    }
+
+    #[test]
+    fn test_distance_exact_analytical_euclidean_torus_and_signed() {
+        // Single seed pixel at (2, 2) on a 64x64 torus -> test exact analytical sqrt(dx^2 + dy^2)
+        // including shortest cross-seam wrap! (e.g. pixel (62, 2) has wrap dx = 4, NOT 60!)
+        let (w, h) = (64u32, 64u32);
+        let mut dot = ScalarBuf::new(w, h, 0.0);
+        dot.data[(2 * w + 2) as usize] = 1.0;
+
+        let max_dist = 0.5; // 32 px
+        let max_px = max_dist * 64.0;
+        let d_out = distance_transform(&dot, 0.5, max_dist, "outside");
+
+        // Exact analytical check across the entire 64x64 torus!
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                let dx = (x - 2).abs().min(64 - (x - 2).abs()) as f32;
+                let dy = (y - 2).abs().min(64 - (y - 2).abs()) as f32;
+                let expected = ((dx * dx + dy * dy).sqrt() / max_px).clamp(0.0, 1.0);
+                let got = d_out.get_wrap(x, y);
+                assert!(
+                    (got - expected).abs() < 1e-4,
+                    "EDT mismatch at ({x},{y}): got={got} expected={expected}"
+                );
+            }
+        }
+
+        // Check `inside` and `signed` modes on a 16x16 centered square
+        let sq = synthetic_square_buf(64, 64);
+        let d_in = distance_transform(&sq, 0.5, 0.25, "inside");
+        let d_sdf = distance_transform(&sq, 0.5, 0.25, "signed");
+        assert_eq!(d_in.get_wrap(0, 0), 0.0);
+        assert!(d_in.get_wrap(32, 32) > 0.9, "center of square must have high inside distance");
+        assert!(d_sdf.get_wrap(32, 32) > 0.9, "signed interior > 0.5");
+        assert!(d_sdf.get_wrap(0, 0) < 0.1, "signed exterior < 0.5");
+    }
+
+    #[test]
+    fn test_halftone_monotonic_area_shapes_and_periodic_angles() {
+        let (w, h) = (64u32, 64u32);
+        for shape in ["circle", "diamond", "line"] {
+            let mut prev_cov = -1.0f32;
+            for &dens in &[0.0f32, 0.2, 0.5, 0.8, 1.0] {
+                let src = ScalarBuf::new(w, h, dens);
+                let out = halftone(Some(&src), w, h, 8, shape, 30.0, 0.03, dens);
+                let cov: f32 = out.data.iter().sum::<f32>() / out.data.len() as f32;
+                assert!(
+                    cov > prev_cov,
+                    "halftone {shape} coverage must increase monotonically: dens={dens} cov={cov} prev={prev_cov}"
+                );
+                prev_cov = cov;
+            }
+            // Standalone generator mode (src=None) at 45 deg stays finite and 100% periodic!
+            let ht_gen = halftone(None, w, h, 8, shape, 45.0, 0.04, 0.45);
+            assert!(ht_gen.data.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+            let seam_x: f32 = (0..h as i32)
+                .map(|y| (ht_gen.get_wrap(0, y) - ht_gen.get_wrap(63, y)).powi(2))
+                .sum::<f32>()
+                / h as f32;
+            let int_x: f32 = (0..h as i32)
+                .map(|y| (ht_gen.get_wrap(1, y) - ht_gen.get_wrap(0, y)).powi(2))
+                .sum::<f32>()
+                / h as f32;
+            assert!(
+                seam_x <= int_x * 1.15 + 1e-4,
+                "halftone {shape} @45deg wrap seam exceeds interior step: seam={seam_x}, int={int_x}"
+            );
+        }
     }
 }
