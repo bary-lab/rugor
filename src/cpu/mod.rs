@@ -18,9 +18,13 @@ use crate::cpu::patterns::{
 };
 use crate::dsl::{ArgVal, MaterialGraph, NodeDef};
 use crate::image::{ColorBuf, NodeBuf, NormalFormat, PbrMaps, ScalarBuf};
-use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
+
+#[inline]
+fn find_buf<'a>(bufs: &'a [(String, NodeBuf)], id: &str) -> Option<&'a NodeBuf> {
+    bufs.iter().find(|(k, _)| k == id).map(|(_, v)| v)
+}
 
 pub fn evaluate_cpu(graph: &MaterialGraph, res_override: Option<u32>) -> Result<PbrMaps, String> {
     evaluate_cpu_dims(graph, res_override.map(|r| (r, r)))
@@ -92,7 +96,7 @@ pub fn profile_cpu_dims(
     let (w, h) = dims_override.unwrap_or((graph.width, graph.height));
     let live = graph.live_nodes();
 
-    let mut bufs: HashMap<String, NodeBuf> = HashMap::with_capacity(order.len());
+    let mut bufs: Vec<(String, NodeBuf)> = Vec::with_capacity(order.len());
     let mut ff_cache: Vec<((String, u32, bool), filters::FloodFillField)> = Vec::new();
     let mut raw_timings: Vec<(String, String, f64)> = Vec::with_capacity(live.len());
 
@@ -117,7 +121,7 @@ pub fn profile_cpu_dims(
         #[cfg(target_arch = "wasm32")]
         let node_ms = 0.0;
         raw_timings.push((node.id.clone(), node.op.clone(), node_ms));
-        bufs.insert(node.id.clone(), val);
+        bufs.push((node.id.clone(), val));
     }
 
     let total_ms: f64 = raw_timings.iter().map(|(_, _, ms)| *ms).sum();
@@ -163,7 +167,7 @@ pub fn evaluate_cpu_dims(
     let (w, h) = dims_override.unwrap_or((graph.width, graph.height));
     let live = graph.live_nodes();
 
-    let mut bufs: HashMap<String, NodeBuf> = HashMap::with_capacity(order.len());
+    let mut bufs: Vec<(String, NodeBuf)> = Vec::with_capacity(order.len());
     let mut ff_cache: Vec<((String, u32, bool), filters::FloodFillField)> = Vec::new();
 
     for idx in order {
@@ -180,11 +184,11 @@ pub fn evaluate_cpu_dims(
             &bufs,
             &mut ff_cache,
         )?;
-        bufs.insert(node.id.clone(), val);
+        bufs.push((node.id.clone(), val));
     }
 
     let get = |id: &str| -> Result<&NodeBuf, String> {
-        bufs.get(id)
+        find_buf(&bufs, id)
             .ok_or_else(|| format!("missing evaluated node '{id}'"))
     };
 
@@ -241,20 +245,20 @@ pub fn evaluate_cpu_dims(
     })
 }
 
-fn req_scalar(node: &NodeDef, key: &str, bufs: &HashMap<String, NodeBuf>) -> Result<ScalarBuf, String> {
+fn req_scalar(node: &NodeDef, key: &str, bufs: &[(String, NodeBuf)]) -> Result<ScalarBuf, String> {
     let id = node
         .get_ref(key)
         .ok_or_else(|| format!("node '{}' ({}) requires input '{key}'", node.id, node.op))?;
-    bufs.get(id)
+    find_buf(bufs, id)
         .map(|b| b.as_scalar())
         .ok_or_else(|| format!("node '{}' references unknown node '{id}'", node.id))
 }
 
-fn req_node<'a>(node: &NodeDef, key: &str, bufs: &'a HashMap<String, NodeBuf>) -> Result<&'a NodeBuf, String> {
+fn req_node<'a>(node: &NodeDef, key: &str, bufs: &'a [(String, NodeBuf)]) -> Result<&'a NodeBuf, String> {
     let id = node
         .get_ref(key)
         .ok_or_else(|| format!("node '{}' ({}) requires input '{key}'", node.id, node.op))?;
-    bufs.get(id)
+    find_buf(bufs, id)
         .ok_or_else(|| format!("node '{}' references unknown node '{id}'", node.id))
 }
 
@@ -264,7 +268,7 @@ fn eval_node(
     h: u32,
     base_seed: u32,
     mat_normal_fmt: NormalFormat,
-    bufs: &HashMap<String, NodeBuf>,
+    bufs: &[(String, NodeBuf)],
     ff_cache: &mut Vec<((String, u32, bool), filters::FloodFillField)>,
 ) -> Result<NodeBuf, String> {
     let seed = base_seed.wrapping_add(node.get_u32("seed", 0));
@@ -1006,7 +1010,7 @@ fn eval_node(
         "halftone" => {
             let src = node
                 .get_ref("src")
-                .and_then(|id| bufs.get(id))
+                .and_then(|id| find_buf(bufs, id))
                 .map(|b| b.as_scalar());
             let cells = node.get_u32("cells", 16);
             let shape = node.get_str("shape", "circle");
@@ -1057,7 +1061,7 @@ fn eval_node(
             Ok(filters::posterize_smooth(src, levels, softness))
         }
         "crosshatch" => {
-            let src = node.get_ref("src").and_then(|id| bufs.get(id)).map(|v| v.as_scalar());
+            let src = node.get_ref("src").and_then(|id| find_buf(bufs, id)).map(|v| v.as_scalar());
             let cells = node.get_f32("cells", 16.0);
             let angle = node.get_f32("angle", 45.0);
             let layers = node.get_u32("layers", 3);
@@ -1179,7 +1183,7 @@ fn eval_node(
             let b = req_node(node, "b", bufs)?;
             let mask = node
                 .get_ref("mask")
-                .and_then(|id| bufs.get(id))
+                .and_then(|id| find_buf(bufs, id))
                 .map(|m| m.as_scalar());
             let opacity = node.get_f32("opacity", 1.0);
             let mode = node.get_str("mode", "mix");
@@ -1193,7 +1197,7 @@ fn eval_node(
             let hb = req_scalar(node, "hb", bufs)?;
             let mask = node
                 .get_ref("mask")
-                .and_then(|id| bufs.get(id))
+                .and_then(|id| find_buf(bufs, id))
                 .map(|m| m.as_scalar());
             let contrast = node.get_f32("contrast", 0.15);
             Ok(filters::height_blend(a, b, &ha, &hb, mask.as_ref(), contrast))
@@ -1275,7 +1279,7 @@ fn eval_node(
         "math" => {
             let a = req_scalar(node, "a", bufs)
                 .or_else(|_| req_scalar(node, "src", bufs))?;
-            let b = node.get_ref("b").and_then(|id| bufs.get(id)).map(|v| v.as_scalar());
+            let b = node.get_ref("b").and_then(|id| find_buf(bufs, id)).map(|v| v.as_scalar());
             let op = node.get_str("op", "mul");
             let value = node.get_f32("value", 1.0);
             let min_v = node.get_f32("min", 0.0);
@@ -1293,7 +1297,7 @@ fn eval_node(
             let src = req_node(node, "src", bufs)?.as_color();
             let met = node
                 .get_ref("metallic")
-                .and_then(|id| bufs.get(id))
+                .and_then(|id| find_buf(bufs, id))
                 .map(|v| v.as_scalar());
             let min_l = node.get_f32("min_luma", 0.03);
             let max_l = node.get_f32("max_luma", 0.85);

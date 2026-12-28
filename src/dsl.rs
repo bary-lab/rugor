@@ -2,8 +2,9 @@
 //! Designed to represent full AAA 6-channel PBR material graphs in ~150–400 tokens (< 1,000 tokens).
 
 use crate::image::{linear_rgb_to_hex, parse_hex_color_linear, NormalFormat};
-use std::collections::{HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone)]
 pub struct MaterialGraph {
@@ -159,12 +160,12 @@ impl NodeDef {
 impl MaterialGraph {
     /// Validate DAG acyclicity, node references, known ops, and return topological evaluation order.
     pub fn topo_order(&self) -> Result<Vec<usize>, String> {
-        let mut id_to_idx: HashMap<&str, usize> = HashMap::new();
+        let find_idx = |id: &str| self.nodes.iter().position(|n| n.id == id);
         for (idx, n) in self.nodes.iter().enumerate() {
             if !is_known_op(&n.op) {
                 return Err(format!("unknown node op '{}' on node '{}'", n.op, n.id));
             }
-            if id_to_idx.insert(n.id.as_str(), idx).is_some() {
+            if self.nodes[..idx].iter().any(|prev| prev.id == n.id) {
                 return Err(format!("duplicate node id '{}'", n.id));
             }
         }
@@ -178,34 +179,22 @@ impl MaterialGraph {
             ("height", self.output.height.as_str()),
             ("ao", self.output.ao.as_str()),
         ] {
-            if !id_to_idx.contains_key(r) {
+            if find_idx(r).is_none() {
                 return Err(format!("output.{ch} references unknown node '{r}'"));
             }
         }
-        if let Some(ref em) = self.output.emissive
-            && !id_to_idx.contains_key(em.as_str())
-        {
-            return Err(format!("output.emissive references unknown node '{em}'"));
-        }
-        if let Some(ref cc) = self.output.clearcoat
-            && !id_to_idx.contains_key(cc.as_str())
-        {
-            return Err(format!("output.clearcoat references unknown node '{cc}'"));
-        }
-        if let Some(ref bn) = self.output.bent_normal
-            && !id_to_idx.contains_key(bn.as_str())
-        {
-            return Err(format!("output.bent_normal references unknown node '{bn}'"));
-        }
-        if let Some(ref an) = self.output.anisotropy
-            && !id_to_idx.contains_key(an.as_str())
-        {
-            return Err(format!("output.anisotropy references unknown node '{an}'"));
-        }
-        if let Some(ref sss) = self.output.subsurface
-            && !id_to_idx.contains_key(sss.as_str())
-        {
-            return Err(format!("output.subsurface references unknown node '{sss}'"));
+        for (ch, opt) in [
+            ("emissive", self.output.emissive.as_deref()),
+            ("clearcoat", self.output.clearcoat.as_deref()),
+            ("bent_normal", self.output.bent_normal.as_deref()),
+            ("anisotropy", self.output.anisotropy.as_deref()),
+            ("subsurface", self.output.subsurface.as_deref()),
+        ] {
+            if let Some(id) = opt
+                && find_idx(id).is_none()
+            {
+                return Err(format!("output.{ch} references unknown node '{id}'"));
+            }
         }
 
         // DFS topological sort with cycle detection
@@ -216,13 +205,12 @@ impl MaterialGraph {
         fn dfs(
             u: usize,
             nodes: &[NodeDef],
-            id_to_idx: &HashMap<&str, usize>,
             state: &mut [u8],
             order: &mut Vec<usize>,
         ) -> Result<(), String> {
             state[u] = 1;
             for dep_id in nodes[u].input_refs() {
-                let &v = id_to_idx.get(dep_id).ok_or_else(|| {
+                let v = nodes.iter().position(|n| n.id == dep_id).ok_or_else(|| {
                     format!("node '{}' references unknown node '{}'", nodes[u].id, dep_id)
                 })?;
                 if state[v] == 1 {
@@ -232,7 +220,7 @@ impl MaterialGraph {
                     ));
                 }
                 if state[v] == 0 {
-                    dfs(v, nodes, id_to_idx, state, order)?;
+                    dfs(v, nodes, state, order)?;
                 }
             }
             state[u] = 2;
@@ -242,7 +230,7 @@ impl MaterialGraph {
 
         for i in 0..n {
             if state[i] == 0 {
-                dfs(i, &self.nodes, &id_to_idx, &mut state, &mut order)?;
+                dfs(i, &self.nodes, &mut state, &mut order)?;
             }
         }
         Ok(order)
@@ -433,8 +421,8 @@ impl MaterialGraph {
     }
 
     /// Return names of nodes actually reachable from the active PBR outputs.
-    pub fn live_nodes(&self) -> HashSet<String> {
-        let mut live = HashSet::new();
+    pub fn live_nodes(&self) -> BTreeSet<String> {
+        let mut live = BTreeSet::new();
         let mut stack = vec![
             self.output.albedo.clone(),
             self.output.normal.clone(),
@@ -590,214 +578,124 @@ pub fn estimate_tokens(text: &str) -> usize {
 }
 
 pub fn is_known_op(op: &str) -> bool {
-    matches!(
-        op,
-        "constant"
-            | "color"
-            | "perlin"
-            | "simplex"
-            | "fbm"
-            | "gabor_noise"
-            | "voronoi"
-            | "tile_gen"
-            | "scales"
-            | "herringbone"
-            | "chevron"
-            | "diamond_plate"
-            | "stained_glass"
-            | "rivets"
-            | "carbon_fiber"
-            | "circuit_board"
-            | "chainmail"
-            | "fan_cobble"
-            | "lathe_spin"
-            | "tufted_leather"
-            | "rattan_weave"
-            | "zellige"
-            | "knurling"
-            | "caustics"
-            | "crystal_facets"
-            | "weave"
-            | "fabric_weave"
-            | "wood_grain"
-            | "aniso_scratch"
-            | "scratches"
-            | "gradient"
-            | "shape"
-            | "splatter"
-            | "shape_splatter"
-            | "spline_stroke"
-            | "reaction_diffusion"
-            | "cracks"
-            | "marble_veins"
-            | "ripple"
-            | "crater"
-            | "hex_tile"
-            | "tri_tile"
-            | "image_input"
-            | "dir_warp"
-            | "multi_dir_warp"
-            | "flow_warp"
-            | "swirl"
-            | "dir_blur"
-            | "non_uniform_blur"
-            | "non_uniform_dir_blur"
-            | "stochastic_tile"
-            | "tile_heal"
-            | "delight"
-            | "slope_blur"
-            | "edge_detect"
-            | "edge_mask"
-            | "flood_fill_random"
-            | "flood_fill_gradient"
-            | "flood_fill_bbox"
-            | "histogram_scan"
-            | "histogram_range"
-            | "levels"
-            | "auto_levels"
-            | "curve"
-            | "quantize"
-            | "posterize_smooth"
-            | "bevel"
-            | "distance"
-            | "halftone"
-            | "crosshatch"
-            | "blur"
-            | "bilateral_blur"
-            | "unsharp_mask"
-            | "kuwahara"
-            | "morphology"
-            | "emboss"
-            | "height_to_normal"
-            | "height_to_ao"
-            | "height_to_bent_normal"
-            | "height_to_thickness"
-            | "normal_blend"
-            | "curvature"
-            | "curvature_ms"
-            | "weathering"
-            | "dust_accumulate"
-            | "blend"
-            | "height_blend"
-            | "color_ramp"
-            | "gradient_dynamic"
-            | "hsl_adjust"
-            | "tonemap"
-            | "color_balance"
-            | "channel_mix"
-            | "chromatic_shift"
-            | "transform"
-            | "invert"
-            | "math"
-            | "pbr_clamp"
-            | "normal_normalize"
-            | "seam_fix"
-    )
+    all_op_specs().iter().any(|&(name, _, _)| name == op)
 }
 
+const OP_SPECS_PACKED: &str = "\
+constant\tgenerator\tvalue (f32)\n\
+color\tgenerator\tvalue (#RRGGBB)\n\
+perlin\tgenerator\tscale, seed\n\
+simplex\tgenerator\tscale, seed (4D torus seamless)\n\
+fbm\tgenerator\tmode(perlin|simplex|ridged|billow), scale, octaves, lacunarity, gain, warp, seed\n\
+gabor_noise\tgenerator\tfreq(2..64), angle(deg), anisotropy(0..0.96), density(1..8), seed (SIGGRAPH band-limited Gabor noise)\n\
+voronoi\tgenerator\tscale, scale_x, scale_y, jitter, mode(f1|f2|f2_f1|cracks|cell_id|smooth_f1), metric(euclidean|manhattan|chebyshev), seed\n\
+tile_gen\tgenerator\tpattern(brick|herringbone|hex|scales|grid), tiles_x, tiles_y, mortar, bevel, offset, rand_height, rand_rot, rand_scale, damage, out(height|id|mask), seed\n\
+scales\tgenerator\tcols(2..64), rows(2..64), overlap(0..0.8), bevel(0.02..0.8), jitter(0..0.45), out(height|id), seed (overlapping periodic shingles/scales)\n\
+herringbone\tgenerator\tscale(1..16), ratio(2..6), grout(0..0.35), bevel(0.01..0.45), out(height|id|orient), seed (periodic herringbone planks/bricks)\n\
+chevron\tgenerator\tcols(1..32), rows(1..64), slope(0.1..4), grout(0..0.35), bevel(0.01..0.45), out(height|id|side), seed (French mitered chevron parquet/tiles)\n\
+diamond_plate\tgenerator\tscale(2..32), bars(1|3|5), length(0.15..0.92), width(0.05..0.45), bevel(0.05..0.95) (orthogonal alternating industrial tread steel)\n\
+stained_glass\tgenerator\tscale(2..64), lead_width(0.005..0.25), bevel(0.01..0.45), jitter(0..1), out(height|id|lead), seed (exact-width Voronoi leaded stained glass)\n\
+rivets\tgenerator\tcols(1..64), rows(1..64), radius(0.05..0.44), shape(dome|hex|slotted|phillips), recess(0..0.2), stagger(0..1) (industrial fastener & aircraft rivet array)\n\
+carbon_fiber\tgenerator\tscale(2..64), twill(1..4), gap(0..0.25), fibers(2..24), out(height|orient|sheen) (aerospace 2x2 twill carbon-fiber tow weave)\n\
+circuit_board\tgenerator\tcells(2..48), trace_width(0.04..0.4), pad_radius(0.08..0.42), out(height|traces|pads), seed (toroidal Manhattan/45-deg PCB traces & via pads)\n\
+chainmail\tgenerator\tcols(2..48), rows(2..48), wire(0.06..0.3), tilt(0.05..0.85), out(height|mask) (3D Z-sorted European 4-in-1 chainmail rings)\n\
+fan_cobble\tgenerator\tscale(2..24), rings(2..8), stones(3..16), grout(0..0.35), bevel(0.01..0.45), out(height|id), seed (European peacock-tail fan cobblestone)\n\
+lathe_spin\tgenerator\ttiles(1..16), rings(4..256), noise(0..1), radial(0..1), seed (CNC concentric lathe grooves & sunburst spin)\n\
+tufted_leather\tgenerator\tcols(2..32), rows(2..32), puff(0.1..1.5), crease(0..1), button(0.04..0.3) (Chesterfield diamond-tufted quilted leather)\n\
+rattan_weave\tgenerator\tscale(2..64), strip(0.25..0.95), bevel(0.02..0.5), over(1..4) (periodic over-under woven rattan/bamboo cane)\n\
+zellige\tgenerator\tscale(2..32), grout(0..0.35), bevel(0.01..0.45), out(height|id|mask), seed (Moroccan 8-pointed star & cross zellige tile mosaic)\n\
+hex_tile\tgenerator\tscale(2..64), grout(0..0.35), bevel(0.01..0.5), out(height|id|dist), seed (exact periodic hexagonal honeycomb tiles)\n\
+tri_tile\tgenerator\tscale(2..64), grout(0..0.35), bevel(0.01..0.5), out(height|id|dist), seed (exact periodic equilateral triangular mosaic)\n\
+knurling\tgenerator\tcells_x(2..128), cells_y(2..128), mode(diamond|straight), flat_top(0..0.85), bevel(0.02..0.95) (CNC machined knurling)\n\
+caustics\tgenerator\tscale(2..32), sharpness(0.8..16), distortion(0..1), octaves(1..4), seed (periodic refractive caustics network)\n\
+crystal_facets\tgenerator\tscale(2..64), jitter(0..1), tilt(0..1.5), seed (Voronoi planar facets for hammered metal & crystals)\n\
+weave\tgenerator\tpattern(plain|twill|twill_3_1|satin|basket), threads_x/warp_count, threads_y/weft_count, width/thread_width, arch/crimp, twist, gap\n\
+fabric_weave\tgenerator\tpattern(plain|twill|twill_3_1|satin|basket), warp_count, weft_count, thread_width, crimp, twist, gap, out(height|warp_mask|weft_mask|crevice)\n\
+wood_grain\tgenerator\trings(2..64), distortion(0..1), knots(0..8), fiber_scale(4..96), seed (periodic annual-ring wood grain)\n\
+aniso_scratch\tgenerator\tmode(linear|concentric|crosshatch), scale, angle, density, length, depth, roughness_var, seed\n\
+scratches\tgenerator\tcount(4..256), length(0.02..0.6), width(0.0005..0.04), angle(deg), jitter(0..1), curvature(0..1), seed (periodic micro-scratches)\n\
+gradient\tgenerator\tmode(linear|radial|axial|saw|checker), scale, angle\n\
+shape\tgenerator\tkind(circle|square|polygon|star|capsule|paraboloid|thorn), sides, repeat_x, repeat_y, radius, roundness, falloff, rotation\n\
+splatter\tgenerator\tpattern(splat|chip|flake|circle|square|diamond), count, layers, scale, scale_var, rot_var, lum_var, jitter, density, softness, blend_mode(max|add|height), seed\n\
+shape_splatter\tgenerator\tcount(1..256), radius(0.005..0.35), scale_var(0..0.85), shape(circle|square|diamond|pebble), blend(max|add), softness(0.01..0.9), seed (torus-periodic free-position shape scatter)\n\
+spline_stroke\tgenerator\tpoints([(x:y,...)]), width, softness, repeat, closed(0|1), mode(bezier|polyline)\n\
+reaction_diffusion\tgenerator\tfeed(0.01..0.09), kill(0.03..0.075), iters(20..600), scale(1..16), seed (Gray-Scott PDE)\n\
+cracks\tgenerator\tscale(2..64), width(0.005..0.25), warp(0..0.5), octaves(1..4), taper(0..1), seed (Voronoi fracture network)\n\
+marble_veins\tgenerator\tveins(1..24), turbulence(0..2), sharpness(0.5..16), angle(deg), octaves(1..8), seed (periodic marble mineral veins)\n\
+ripple\tgenerator\tsources(1..12), freq(1..64), decay(0..4), phase(rad), seed (multi-source toroidal interference ripples)\n\
+crater\tgenerator\tcount(1..128), radius(0.01..0.35), scale_var(0..0.85), rim_height(0..1), depth(0.05..1), seed (toroidal impact craters & cast-iron pits)\n\
+image_input\tgenerator\tpath(\"file.png\"), mode(luma|rgb), colorspace(srgb|linear)\n\
+dir_warp\tfilter\tsrc, warp_map, intensity, angle\n\
+multi_dir_warp\tfilter\tsrc, warp_map, intensity, directions, angle, mode(avg|min|max|chain)\n\
+flow_warp\tfilter\tsrc, guide, strength(0..0.25), steps(1..16), gravity(-2..2) (downhill + gravity semi-Lagrangian advection)\n\
+swirl\tfilter\tsrc(Scalar|Color), strength(-25..25 rad), radius(0.02..0.5), cx(0..1), cy(0..1), tiles(1..8) (toroidal vortex distortion)\n\
+dir_blur\tfilter\tsrc, angle(deg), length(0.001..0.25), samples(3..64), kernel(gaussian|box)\n\
+non_uniform_blur\tfilter\tsrc(Scalar|Color), blur_map, radius(0..24 px) (mask-driven variable-radius isotropic blur)\n\
+non_uniform_dir_blur\tfilter\tsrc(Scalar|Color), blur_map, angle(deg), length(0..0.25), samples(3..48) (mask-driven directional blur)\n\
+stochastic_tile\tfilter\tsrc, scale, rot_jitter, blend, seed (Deliot-Heitz hex stochastic tiling)\n\
+tile_heal\tfilter\tsrc, blend(0.05..0.48), mode(diamond|hex), seed (variance-preserving seamless tiling healer)\n\
+delight\tfilter\tsrc, radius, strength (high-pass photo shadow/highlight delighting)\n\
+slope_blur\tfilter\tsrc(Scalar|Color), slope|guide, intensity, samples, mode(min|max|blur)\n\
+edge_detect\tfilter\tsrc, width, strength, roundness, mode(sobel|laplacian|morph)\n\
+edge_mask\tfilter\tsrc(Scalar|Color), width(0.5..8 px), threshold(0.001..0.99), softness(0.002..0.5), invert(0|1) (Scharr seam/edge mask)\n\
+flood_fill_random\tfilter\tsrc, threshold, min, max, seed (periodic torus island random ID)\n\
+flood_fill_gradient\tfilter\tsrc, threshold, angle, angle_var, min, max, seed (per-island random slope)\n\
+flood_fill_bbox\tfilter\tsrc, threshold, mode(radial|box|u|v), invert (per-island center/bbox mask)\n\
+histogram_scan\tfilter\tsrc, position, contrast, invert\n\
+histogram_range\tfilter\tsrc, range, position\n\
+levels\tfilter\tsrc, in_low, in_high, gamma, out_low, out_high\n\
+auto_levels\tfilter\tsrc(Scalar|Color), low_clip(0..0.49), high_clip(0.51..1) (automatic dynamic-range normalization to [0,1])\n\
+curve\tfilter\tsrc, points([(x:y,...)] cubic Hermite)\n\
+quantize\tfilter\tsrc, steps(2..256), dither(0..1 Bayer 4x4), softness(0..1)\n\
+posterize_smooth\tfilter\tsrc(Scalar|Color), levels(2..64), softness(0..0.5) (anti-aliased Hermite stepped bands)\n\
+bevel\tfilter\tsrc, distance, smoothness, profile(linear|round|step)\n\
+distance\tfilter\tsrc, threshold(0..1), max_dist(0.002..1), mode(outside|inside|signed) (exact periodic 2D EDT / JFA)\n\
+halftone\tfilter\tsrc(optional), cells(2..128), shape(circle|diamond|line), angle(deg), softness(0.005..0.35), density(0..1)\n\
+crosshatch\tfilter\tsrc(optional), cells(2..128), angle(deg), layers(1..4), line_width(0.03..0.85) (integer-lattice etched crosshatching)\n\
+blur\tfilter\tsrc, radius\n\
+bilateral_blur\tfilter\tsrc(Scalar|Color), radius(1..6 px), sigma_spatial(0.25..12), sigma_range(0.005..2) (edge-preserving bilateral filter)\n\
+unsharp_mask\tfilter\tsrc(Scalar|Color), radius(0..16 px), amount(0..6), threshold(0..0.5) (threshold-gated detail sharpening)\n\
+kuwahara\tfilter\tsrc, radius(1..8 px) (periodic 4-quadrant edge-preserving stylization)\n\
+morphology\tfilter\tsrc, mode(dilate|erode|open|close), radius(1..8 px), kernel(disk|box)\n\
+emboss\tfilter\tsrc, angle(deg), strength(0..16), bias(0..1) (directional bas-relief / embossing filter)\n\
+height_to_normal\tpbr\tsrc, strength, kernel(sobel|scharr), format(opengl|directx)\n\
+height_to_ao\tpbr\tsrc, radius, directions, steps, strength, bias\n\
+height_to_bent_normal\tpbr\tsrc, radius, directions, steps, strength, bias, format(opengl|directx)\n\
+height_to_thickness\tpbr\tsrc, radius, directions, steps, strength, bias, invert (subsurface thickness baker)\n\
+normal_blend\tpbr\tbase, detail, strength, mode(rnm|udn|whiteout) (Reoriented Normal Mapping)\n\
+curvature\tpbr\tsrc, radius, intensity, mode(laplacian|convex|cavity|edge_wear)\n\
+curvature_ms\tpbr\tsrc, radius(0.002..0.08), strength(0.1..10), mode(both|convex|concave) (4-scale curvature baker)\n\
+weathering\tpbr\tkind(moss|rust|water|dust), height, ao, curv, amount, seed\n\
+dust_accumulate\tpbr\tsrc, azimuth(deg), tilt(0..1), contrast(0.2..8), crevice_bias(0..1) (directional normal + crevice dust/snow/moss mask)\n\
+blend\tcomposite\ta, b, mask, opacity, mode(mix|add|sub|mul|screen|overlay|min|max|height_blend|soft_light), contrast\n\
+height_blend\tcomposite\ta, b, ha, hb, mask, contrast(0..1) (Substance/Quixel height-priority material blend)\n\
+color_ramp\tcolor\tsrc, stops([pos:#RRGGBB,...]), hue_shift, sat, val\n\
+gradient_dynamic\tcolor\tsrc, gradient(Color), axis(u|v), v_pos(0..1) (2D palette lookup)\n\
+hsl_adjust\tcolor\tsrc, hue(-360..360), sat(0..3), light(-1..1), contrast(0..4), exposure(-4..4)\n\
+tonemap\tcolor\tsrc(Scalar|Color), mode(aces|reinhard|exposure), exposure(0.05..16), contrast(0.1..4) (filmic highlight compression)\n\
+color_balance\tcolor\tsrc, shadow_r/g/b, mid_r/g/b, high_r/g/b (-1..1), preserve_luma(0|1) (3-way shadows/midtones/highlights color grading)\n\
+channel_mix\tcolor\tsrc, r/g/b(r|g|b|luma|inv_r|inv_g|inv_b|inv_luma|zero|one), gain_r/g/b(0..4) (color channel swizzle & gain)\n\
+chromatic_shift\tcolor\tsrc, offset(-0.25..0.25), angle(deg) (periodic sub-pixel R/B chromatic dispersion shift)\n\
+transform\tfilter\tsrc, offset_x, offset_y, tile_x, tile_y, rot_90\n\
+invert\tmath\tsrc\n\
+math\tmath\ta, b, op(add|sub|mul|div|pow|min|max|abs|clamp|smoothstep), value, min, max\n\
+pbr_clamp\taudit\tsrc, metallic, min_luma, max_luma\n\
+normal_normalize\taudit\tsrc, min_z\n\
+seam_fix\taudit\tsrc, width";
+
 pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
-    &[
-        ("constant", "generator", "value (f32)"),
-        ("color", "generator", "value (#RRGGBB)"),
-        ("perlin", "generator", "scale, seed"),
-        ("simplex", "generator", "scale, seed (4D torus seamless)"),
-        ("fbm", "generator", "mode(perlin|simplex|ridged|billow), scale, octaves, lacunarity, gain, warp, seed"),
-        ("gabor_noise", "generator", "freq(2..64), angle(deg), anisotropy(0..0.96), density(1..8), seed (SIGGRAPH band-limited Gabor noise)"),
-        ("voronoi", "generator", "scale, scale_x, scale_y, jitter, mode(f1|f2|f2_f1|cracks|cell_id|smooth_f1), metric(euclidean|manhattan|chebyshev), seed"),
-        ("tile_gen", "generator", "pattern(brick|herringbone|hex|scales|grid), tiles_x, tiles_y, mortar, bevel, offset, rand_height, rand_rot, rand_scale, damage, out(height|id|mask), seed"),
-        ("scales", "generator", "cols(2..64), rows(2..64), overlap(0..0.8), bevel(0.02..0.8), jitter(0..0.45), out(height|id), seed (overlapping periodic shingles/scales)"),
-        ("herringbone", "generator", "scale(1..16), ratio(2..6), grout(0..0.35), bevel(0.01..0.45), out(height|id|orient), seed (periodic herringbone planks/bricks)"),
-        ("chevron", "generator", "cols(1..32), rows(1..64), slope(0.1..4), grout(0..0.35), bevel(0.01..0.45), out(height|id|side), seed (French mitered chevron parquet/tiles)"),
-        ("diamond_plate", "generator", "scale(2..32), bars(1|3|5), length(0.15..0.92), width(0.05..0.45), bevel(0.05..0.95) (orthogonal alternating industrial tread steel)"),
-        ("stained_glass", "generator", "scale(2..64), lead_width(0.005..0.25), bevel(0.01..0.45), jitter(0..1), out(height|id|lead), seed (exact-width Voronoi leaded stained glass)"),
-        ("rivets", "generator", "cols(1..64), rows(1..64), radius(0.05..0.44), shape(dome|hex|slotted|phillips), recess(0..0.2), stagger(0..1) (industrial fastener & aircraft rivet array)"),
-        ("carbon_fiber", "generator", "scale(2..64), twill(1..4), gap(0..0.25), fibers(2..24), out(height|orient|sheen) (aerospace 2x2 twill carbon-fiber tow weave)"),
-        ("circuit_board", "generator", "cells(2..48), trace_width(0.04..0.4), pad_radius(0.08..0.42), out(height|traces|pads), seed (toroidal Manhattan/45-deg PCB traces & via pads)"),
-        ("chainmail", "generator", "cols(2..48), rows(2..48), wire(0.06..0.3), tilt(0.05..0.85), out(height|mask) (3D Z-sorted European 4-in-1 chainmail rings)"),
-        ("fan_cobble", "generator", "scale(2..24), rings(2..8), stones(3..16), grout(0..0.35), bevel(0.01..0.45), out(height|id), seed (European peacock-tail fan cobblestone)"),
-        ("lathe_spin", "generator", "tiles(1..16), rings(4..256), noise(0..1), radial(0..1), seed (CNC concentric lathe grooves & sunburst spin)"),
-        ("tufted_leather", "generator", "cols(2..32), rows(2..32), puff(0.1..1.5), crease(0..1), button(0.04..0.3) (Chesterfield diamond-tufted quilted leather)"),
-        ("rattan_weave", "generator", "scale(2..64), strip(0.25..0.95), bevel(0.02..0.5), over(1..4) (periodic over-under woven rattan/bamboo cane)"),
-        ("zellige", "generator", "scale(2..32), grout(0..0.35), bevel(0.01..0.45), out(height|id|mask), seed (Moroccan 8-pointed star & cross zellige tile mosaic)"),
-        ("hex_tile", "generator", "scale(2..64), grout(0..0.35), bevel(0.01..0.5), out(height|id|dist), seed (exact periodic hexagonal honeycomb tiles)"),
-        ("tri_tile", "generator", "scale(2..64), grout(0..0.35), bevel(0.01..0.5), out(height|id|dist), seed (exact periodic equilateral triangular mosaic)"),
-        ("knurling", "generator", "cells_x(2..128), cells_y(2..128), mode(diamond|straight), flat_top(0..0.85), bevel(0.02..0.95) (CNC machined knurling)"),
-        ("caustics", "generator", "scale(2..32), sharpness(0.8..16), distortion(0..1), octaves(1..4), seed (periodic refractive caustics network)"),
-        ("crystal_facets", "generator", "scale(2..64), jitter(0..1), tilt(0..1.5), seed (Voronoi planar facets for hammered metal & crystals)"),
-        ("weave", "generator", "pattern(plain|twill|twill_3_1|satin|basket), threads_x/warp_count, threads_y/weft_count, width/thread_width, arch/crimp, twist, gap"),
-        ("fabric_weave", "generator", "pattern(plain|twill|twill_3_1|satin|basket), warp_count, weft_count, thread_width, crimp, twist, gap, out(height|warp_mask|weft_mask|crevice)"),
-        ("wood_grain", "generator", "rings(2..64), distortion(0..1), knots(0..8), fiber_scale(4..96), seed (periodic annual-ring wood grain)"),
-        ("aniso_scratch", "generator", "mode(linear|concentric|crosshatch), scale, angle, density, length, depth, roughness_var, seed"),
-        ("scratches", "generator", "count(4..256), length(0.02..0.6), width(0.0005..0.04), angle(deg), jitter(0..1), curvature(0..1), seed (periodic micro-scratches)"),
-        ("gradient", "generator", "mode(linear|radial|axial|saw|checker), scale, angle"),
-        ("shape", "generator", "kind(circle|square|polygon|star|capsule|paraboloid|thorn), sides, repeat_x, repeat_y, radius, roundness, falloff, rotation"),
-        ("splatter", "generator", "pattern(splat|chip|flake|circle|square|diamond), count, layers, scale, scale_var, rot_var, lum_var, jitter, density, softness, blend_mode(max|add|height), seed"),
-        ("shape_splatter", "generator", "count(1..256), radius(0.005..0.35), scale_var(0..0.85), shape(circle|square|diamond|pebble), blend(max|add), softness(0.01..0.9), seed (torus-periodic free-position shape scatter)"),
-        ("spline_stroke", "generator", "points([(x:y,...)]), width, softness, repeat, closed(0|1), mode(bezier|polyline)"),
-        ("reaction_diffusion", "generator", "feed(0.01..0.09), kill(0.03..0.075), iters(20..600), scale(1..16), seed (Gray-Scott PDE)"),
-        ("cracks", "generator", "scale(2..64), width(0.005..0.25), warp(0..0.5), octaves(1..4), taper(0..1), seed (Voronoi fracture network)"),
-        ("marble_veins", "generator", "veins(1..24), turbulence(0..2), sharpness(0.5..16), angle(deg), octaves(1..8), seed (periodic marble mineral veins)"),
-        ("ripple", "generator", "sources(1..12), freq(1..64), decay(0..4), phase(rad), seed (multi-source toroidal interference ripples)"),
-        ("crater", "generator", "count(1..128), radius(0.01..0.35), scale_var(0..0.85), rim_height(0..1), depth(0.05..1), seed (toroidal impact craters & cast-iron pits)"),
-        ("image_input", "generator", "path(\"file.png\"), mode(luma|rgb), colorspace(srgb|linear)"),
-        ("dir_warp", "filter", "src, warp_map, intensity, angle"),
-        ("multi_dir_warp", "filter", "src, warp_map, intensity, directions, angle, mode(avg|min|max|chain)"),
-        ("flow_warp", "filter", "src, guide, strength(0..0.25), steps(1..16), gravity(-2..2) (downhill + gravity semi-Lagrangian advection)"),
-        ("swirl", "filter", "src(Scalar|Color), strength(-25..25 rad), radius(0.02..0.5), cx(0..1), cy(0..1), tiles(1..8) (toroidal vortex distortion)"),
-        ("dir_blur", "filter", "src, angle(deg), length(0.001..0.25), samples(3..64), kernel(gaussian|box)"),
-        ("non_uniform_blur", "filter", "src(Scalar|Color), blur_map, radius(0..24 px) (mask-driven variable-radius isotropic blur)"),
-        ("non_uniform_dir_blur", "filter", "src(Scalar|Color), blur_map, angle(deg), length(0..0.25), samples(3..48) (mask-driven directional blur)"),
-        ("stochastic_tile", "filter", "src, scale, rot_jitter, blend, seed (Deliot-Heitz hex stochastic tiling)"),
-        ("tile_heal", "filter", "src, blend(0.05..0.48), mode(diamond|hex), seed (variance-preserving seamless tiling healer)"),
-        ("delight", "filter", "src, radius, strength (high-pass photo shadow/highlight delighting)"),
-        ("slope_blur", "filter", "src(Scalar|Color), slope|guide, intensity, samples, mode(min|max|blur)"),
-        ("edge_detect", "filter", "src, width, strength, roundness, mode(sobel|laplacian|morph)"),
-        ("edge_mask", "filter", "src(Scalar|Color), width(0.5..8 px), threshold(0.001..0.99), softness(0.002..0.5), invert(0|1) (Scharr seam/edge mask)"),
-        ("flood_fill_random", "filter", "src, threshold, min, max, seed (periodic torus island random ID)"),
-        ("flood_fill_gradient", "filter", "src, threshold, angle, angle_var, min, max, seed (per-island random slope)"),
-        ("flood_fill_bbox", "filter", "src, threshold, mode(radial|box|u|v), invert (per-island center/bbox mask)"),
-        ("histogram_scan", "filter", "src, position, contrast, invert"),
-        ("histogram_range", "filter", "src, range, position"),
-        ("levels", "filter", "src, in_low, in_high, gamma, out_low, out_high"),
-        ("auto_levels", "filter", "src(Scalar|Color), low_clip(0..0.49), high_clip(0.51..1) (automatic dynamic-range normalization to [0,1])"),
-        ("curve", "filter", "src, points([(x:y,...)] cubic Hermite)"),
-        ("quantize", "filter", "src, steps(2..256), dither(0..1 Bayer 4x4), softness(0..1)"),
-        ("posterize_smooth", "filter", "src(Scalar|Color), levels(2..64), softness(0..0.5) (anti-aliased Hermite stepped bands)"),
-        ("bevel", "filter", "src, distance, smoothness, profile(linear|round|step)"),
-        ("distance", "filter", "src, threshold(0..1), max_dist(0.002..1), mode(outside|inside|signed) (exact periodic 2D EDT / JFA)"),
-        ("halftone", "filter", "src(optional), cells(2..128), shape(circle|diamond|line), angle(deg), softness(0.005..0.35), density(0..1)"),
-        ("crosshatch", "filter", "src(optional), cells(2..128), angle(deg), layers(1..4), line_width(0.03..0.85) (integer-lattice etched crosshatching)"),
-        ("blur", "filter", "src, radius"),
-        ("bilateral_blur", "filter", "src(Scalar|Color), radius(1..6 px), sigma_spatial(0.25..12), sigma_range(0.005..2) (edge-preserving bilateral filter)"),
-        ("unsharp_mask", "filter", "src(Scalar|Color), radius(0..16 px), amount(0..6), threshold(0..0.5) (threshold-gated detail sharpening)"),
-        ("kuwahara", "filter", "src, radius(1..8 px) (periodic 4-quadrant edge-preserving stylization)"),
-        ("morphology", "filter", "src, mode(dilate|erode|open|close), radius(1..8 px), kernel(disk|box)"),
-        ("emboss", "filter", "src, angle(deg), strength(0..16), bias(0..1) (directional bas-relief / embossing filter)"),
-        ("height_to_normal", "pbr", "src, strength, kernel(sobel|scharr), format(opengl|directx)"),
-        ("height_to_ao", "pbr", "src, radius, directions, steps, strength, bias"),
-        ("height_to_bent_normal", "pbr", "src, radius, directions, steps, strength, bias, format(opengl|directx)"),
-        ("height_to_thickness", "pbr", "src, radius, directions, steps, strength, bias, invert (subsurface thickness baker)"),
-        ("normal_blend", "pbr", "base, detail, strength, mode(rnm|udn|whiteout) (Reoriented Normal Mapping)"),
-        ("curvature", "pbr", "src, radius, intensity, mode(laplacian|convex|cavity|edge_wear)"),
-        ("curvature_ms", "pbr", "src, radius(0.002..0.08), strength(0.1..10), mode(both|convex|concave) (4-scale curvature baker)"),
-        ("weathering", "pbr", "kind(moss|rust|water|dust), height, ao, curv, amount, seed"),
-        ("dust_accumulate", "pbr", "src, azimuth(deg), tilt(0..1), contrast(0.2..8), crevice_bias(0..1) (directional normal + crevice dust/snow/moss mask)"),
-        ("blend", "composite", "a, b, mask, opacity, mode(mix|add|sub|mul|screen|overlay|min|max|height_blend|soft_light), contrast"),
-        ("height_blend", "composite", "a, b, ha, hb, mask, contrast(0..1) (Substance/Quixel height-priority material blend)"),
-        ("color_ramp", "color", "src, stops([pos:#RRGGBB,...]), hue_shift, sat, val"),
-        ("gradient_dynamic", "color", "src, gradient(Color), axis(u|v), v_pos(0..1) (2D palette lookup)"),
-        ("hsl_adjust", "color", "src, hue(-360..360), sat(0..3), light(-1..1), contrast(0..4), exposure(-4..4)"),
-        ("tonemap", "color", "src(Scalar|Color), mode(aces|reinhard|exposure), exposure(0.05..16), contrast(0.1..4) (filmic highlight compression)"),
-        ("color_balance", "color", "src, shadow_r/g/b, mid_r/g/b, high_r/g/b (-1..1), preserve_luma(0|1) (3-way shadows/midtones/highlights color grading)"),
-        ("channel_mix", "color", "src, r/g/b(r|g|b|luma|inv_r|inv_g|inv_b|inv_luma|zero|one), gain_r/g/b(0..4) (color channel swizzle & gain)"),
-        ("chromatic_shift", "color", "src, offset(-0.25..0.25), angle(deg) (periodic sub-pixel R/B chromatic dispersion shift)"),
-        ("transform", "filter", "src, offset_x, offset_y, tile_x, tile_y, rot_90"),
-        ("invert", "math", "src"),
-        ("math", "math", "a, b, op(add|sub|mul|div|pow|min|max|abs|clamp|smoothstep), value, min, max"),
-        ("pbr_clamp", "audit", "src, metallic, min_luma, max_luma"),
-        ("normal_normalize", "audit", "src, min_z"),
-        ("seam_fix", "audit", "src, width"),
-    ]
+    static SPECS: OnceLock<Vec<(&'static str, &'static str, &'static str)>> = OnceLock::new();
+    SPECS
+        .get_or_init(|| {
+            OP_SPECS_PACKED
+                .split('\n')
+                .filter_map(|line| {
+                    let mut it = line.splitn(3, '\t');
+                    Some((it.next()?, it.next()?, it.next()?))
+                })
+                .collect()
+        })
+        .as_slice()
 }
 
 fn format_f32(v: f32) -> String {
@@ -1597,9 +1495,9 @@ fn canonical_cse_signature(node: &NodeDef) -> String {
     sig
 }
 
-fn resolve_alias(id: &str, alias: &HashMap<String, String>) -> String {
+fn resolve_alias(id: &str, alias: &[(String, String)]) -> String {
     let mut cur = id;
-    while let Some(next) = alias.get(cur) {
+    while let Some((_, next)) = alias.iter().find(|(k, _)| k == cur) {
         cur = next.as_str();
     }
     cur.to_string()
@@ -1612,8 +1510,8 @@ fn resolve_alias(id: &str, alias: &HashMap<String, String>) -> String {
 pub fn optimize_graph_cse(graph: &MaterialGraph) -> Result<(MaterialGraph, CseReport), String> {
     let order = graph.topo_order()?;
     let before_nodes = graph.nodes.len();
-    let mut alias: HashMap<String, String> = HashMap::new();
-    let mut seen: HashMap<String, String> = HashMap::new();
+    let mut alias: Vec<(String, String)> = Vec::new();
+    let mut seen: Vec<(String, String)> = Vec::with_capacity(before_nodes);
     let mut merged_pairs: Vec<(String, String)> = Vec::new();
     let mut rewritten: Vec<Option<NodeDef>> = vec![None; before_nodes];
 
@@ -1627,11 +1525,11 @@ pub fn optimize_graph_cse(graph: &MaterialGraph) -> Result<(MaterialGraph, CseRe
             }
         }
         let sig = canonical_cse_signature(&node);
-        if let Some(canon_id) = seen.get(&sig) {
-            alias.insert(node.id.clone(), canon_id.clone());
+        if let Some((_, canon_id)) = seen.iter().find(|(s, _)| *s == sig) {
+            alias.push((node.id.clone(), canon_id.clone()));
             merged_pairs.push((node.id.clone(), canon_id.clone()));
         } else {
-            seen.insert(sig, node.id.clone());
+            seen.push((sig, node.id.clone()));
             rewritten[idx] = Some(node);
         }
     }

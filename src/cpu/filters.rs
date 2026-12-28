@@ -5554,8 +5554,9 @@ mod tests {
     fn test_auto_levels_scalar_color_clipping_and_flat_zero_div_safety() {
         // 1. Narrow scalar range [0.35..0.65] -> exact full [0.0..1.0] stretch
         let mut s = ScalarBuf::new(32, 32, 0.35);
-        for i in 0..s.data.len() {
-            s.data[i] = 0.35 + 0.30 * (i as f32 / (s.data.len() - 1) as f32);
+        let denom = (s.data.len() - 1) as f32;
+        for (i, v) in s.data.iter_mut().enumerate() {
+            *v = 0.35 + 0.30 * (i as f32 / denom);
         }
         let stretched = match auto_levels(&NodeBuf::Scalar(s.clone()), 0.0, 1.0) {
             NodeBuf::Scalar(b) => b,
@@ -5583,9 +5584,10 @@ mod tests {
 
         // 4. Color buffer preserves hue ratio while stretching dynamic range to [0, 1]
         let mut cb = ColorBuf::new(16, 16, [0.3, 0.4, 0.5, 1.0]);
-        for i in 0..cb.data.len() {
-            let t = i as f32 / (cb.data.len() - 1) as f32;
-            cb.data[i] = [0.25 + 0.2 * t, 0.30 + 0.25 * t, 0.35 + 0.30 * t, 1.0];
+        let c_denom = (cb.data.len() - 1) as f32;
+        for (i, px) in cb.data.iter_mut().enumerate() {
+            let t = i as f32 / c_denom;
+            *px = [0.25 + 0.2 * t, 0.30 + 0.25 * t, 0.35 + 0.30 * t, 1.0];
         }
         let c_out = match auto_levels(&NodeBuf::Color(cb), 0.0, 1.0) {
             NodeBuf::Color(b) => b,

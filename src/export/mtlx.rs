@@ -150,6 +150,7 @@ pub fn encode_mtlx(maps: &PbrMaps, ext: &str) -> String {
             "    <input name=\"coat_weight\" type=\"float\" nodegraph=\"NG_{id}\" output=\"out_clearcoat\" />"
         );
         out.push_str("    <input name=\"coat_roughness\" type=\"float\" value=\"0.08\" />\n");
+        out.push_str("    <input name=\"coat_ior\" type=\"float\" value=\"1.5\" />\n");
     }
     if maps.anisotropy.is_some() {
         let _ = writeln!(
@@ -162,6 +163,11 @@ pub fn encode_mtlx(maps: &PbrMaps, ext: &str) -> String {
             out,
             "    <input name=\"subsurface_weight\" type=\"float\" nodegraph=\"NG_{id}\" output=\"out_subsurface\" />"
         );
+        let _ = writeln!(
+            out,
+            "    <input name=\"subsurface_color\" type=\"color3\" nodegraph=\"NG_{id}\" output=\"out_albedo\" />"
+        );
+        out.push_str("    <input name=\"subsurface_radius_scale\" type=\"float\" value=\"0.05\" />\n");
     }
     out.push_str("  </open_pbr_surface>\n");
 
@@ -197,6 +203,7 @@ pub fn encode_mtlx(maps: &PbrMaps, ext: &str) -> String {
             "    <input name=\"coat\" type=\"float\" nodegraph=\"NG_{id}\" output=\"out_clearcoat\" />"
         );
         out.push_str("    <input name=\"coat_roughness\" type=\"float\" value=\"0.08\" />\n");
+        out.push_str("    <input name=\"coat_IOR\" type=\"float\" value=\"1.5\" />\n");
     }
     if maps.anisotropy.is_some() {
         let _ = writeln!(
@@ -209,6 +216,11 @@ pub fn encode_mtlx(maps: &PbrMaps, ext: &str) -> String {
             out,
             "    <input name=\"subsurface\" type=\"float\" nodegraph=\"NG_{id}\" output=\"out_subsurface\" />"
         );
+        let _ = writeln!(
+            out,
+            "    <input name=\"subsurface_color\" type=\"color3\" nodegraph=\"NG_{id}\" output=\"out_albedo\" />"
+        );
+        out.push_str("    <input name=\"subsurface_scale\" type=\"float\" value=\"0.05\" />\n");
     }
     out.push_str("  </standard_surface>\n");
 
@@ -221,11 +233,21 @@ pub fn encode_mtlx(maps: &PbrMaps, ext: &str) -> String {
     out.push_str("    <input name=\"scale\" type=\"float\" value=\"0.05\" />\n");
     out.push_str("  </displacement>\n");
 
-    // 5. Material binding
+    // 5. Material bindings (OpenPBR primary + StandardSurface companion for Arnold/Maya/UE5)
     let _ = writeln!(out, "  <surfacematerial name=\"MAT_{id}\" type=\"material\">");
     let _ = writeln!(
         out,
         "    <input name=\"surfaceshader\" type=\"surfaceshader\" nodename=\"SR_{id}\" />"
+    );
+    let _ = writeln!(
+        out,
+        "    <input name=\"displacementshader\" type=\"displacementshader\" nodename=\"DISP_{id}\" />"
+    );
+    out.push_str("  </surfacematerial>\n");
+    let _ = writeln!(out, "  <surfacematerial name=\"MAT_STD_{id}\" type=\"material\">");
+    let _ = writeln!(
+        out,
+        "    <input name=\"surfaceshader\" type=\"surfaceshader\" nodename=\"STD_{id}\" />"
     );
     let _ = writeln!(
         out,
@@ -305,7 +327,51 @@ mod tests {
         assert!(xml.contains("specular_roughness_anisotropy"));
         assert!(xml.contains("img_subsurface"));
         assert!(xml.contains("subsurface_weight"));
+        assert!(xml.contains("subsurface_radius_scale"));
+        assert!(xml.contains("subsurface_scale"));
+        assert!(xml.contains("subsurface_color"));
         assert!(xml.contains("coat_weight"));
+        assert!(xml.contains("name=\"coat\""));
+        assert!(xml.contains("coat_roughness"));
+        assert!(xml.contains("specular_anisotropy"));
+        assert!(xml.contains("name=\"emission\""));
         assert!(xml.contains("emission_color"));
+        assert!(xml.contains("MAT_STD_"));
+    }
+
+    #[test]
+    fn test_mtlx_omits_unused_extended_ports_and_binds_exact_standard_surface_channels() {
+        let base_only = PbrMaps {
+            name: "plain_stone".to_string(),
+            width: 256,
+            height_px: 256,
+            normal_format: NormalFormat::OpenGl,
+            albedo: ColorBuf::new(4, 4, [0.4, 0.4, 0.4, 1.0]),
+            normal: ColorBuf::new(4, 4, [0.5, 0.5, 1.0, 1.0]),
+            roughness: ScalarBuf::new(4, 4, 0.65),
+            metallic: ScalarBuf::new(4, 4, 0.0),
+            height: ScalarBuf::new(4, 4, 0.5),
+            ao: ScalarBuf::new(4, 4, 0.9),
+            emissive: None,
+            clearcoat: None,
+            bent_normal: None,
+            anisotropy: None,
+            subsurface: None,
+            backend: "cpu-simd".to_string(),
+            compute_ms: 1.0,
+            kernel_ms: 1.0,
+        };
+        let xml = encode_mtlx(&base_only, "exr");
+        assert_xml_well_formed(&xml);
+        assert!(xml.contains("plain_stone_albedo.exr"));
+        assert!(xml.contains("MAT_plain_stone"));
+        assert!(xml.contains("MAT_STD_plain_stone"));
+        assert!(!xml.contains("img_clearcoat"));
+        assert!(!xml.contains("img_subsurface"));
+        assert!(!xml.contains("img_anisotropy"));
+        assert!(!xml.contains("img_emissive"));
+        assert!(!xml.contains("subsurface_scale"));
+        assert!(!xml.contains("specular_anisotropy"));
+        assert!(!xml.contains("coat_roughness"));
     }
 }

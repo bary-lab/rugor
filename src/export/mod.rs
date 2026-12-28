@@ -1221,11 +1221,11 @@ mod tests {
         let (w, h) = (4u32, 2u32);
         let n = (w * h) as usize;
         let mut nrm = ColorBuf::new(w, h, [0.5, 0.5, 1.0, 1.0]);
-        for i in 0..n {
+        for (i, px) in nrm.data.iter_mut().enumerate().take(n) {
             let nx = 0.2 + (i as f32) * 0.08;
             let ny = 0.1 + (i as f32) * 0.11;
             let nz = 0.85 + (i as f32) * 0.015;
-            nrm.data[i] = [nx, ny, nz, 1.0];
+            *px = [nx, ny, nz, 1.0];
         }
         let maps = PbrMaps {
             name: "nrm_fmt_test".to_string(),

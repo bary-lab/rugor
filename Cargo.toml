@@ -1,9 +1,9 @@
 [package]
 name = "rugor"
-version = "1.4.37"
+version = "1.4.38"
 edition = "2024"
 rust-version = "1.87"
-description = "AI-native 100% safe pure-Rust GPU/WASM procedural 4K/8K PBR & Photo-to-PBR engine — 100 periodic procedural ops (incl. tufted_leather, rattan_weave, zellige, auto_levels, chainmail, fan_cobble, lathe_spin, carbon_fiber, circuit_board, tonemap, rivets, bilateral_blur, stained_glass, crosshatch, diamond_plate, posterize_smooth, chevron, unsharp_mask, non_uniform_blur, non_uniform_dir_blur & Scalar/Color slope_blur), 40 AAA presets, multi-material Trim-Sheet / Atlas packer (`rugor atlas` + `atlas_manifest.json`), full-channel physical `rugor mix` PBR layer mixer, tiling repetition autocorrelation & seam audit (`rugor inspect`), studio CI `rugor batch` + `catalog.json`, Look-Dev `rugor sweep` strip comparator, glTF 2.0 .glb (KHR_materials_clearcoat + KHR_materials_anisotropy + emissiveTexture), QA --tile-check & --contact-sheet, bit-exact CSE+DNE graph optimizer, per-node `rugor bench`, Mermaid/DOT `rugor graph`, OpenUSD #usda 1.0 (--usda/--usd), physically-based PBR --mipmaps (Toksvig AA), --normal-format gl|dx, --pack orm|rma|unity, from-image --tileable, in-memory wasm_api, MaterialX .mtlx, 11-ch PBR, HTML5 inspector, eval --autofix, diff CLI & 5-tool MCP."
+description = "AI-native 100% safe pure-Rust GPU/WASM procedural 4K/8K PBR & Photo-to-PBR engine — 100 periodic procedural ops, 40 AAA presets, full extended PBR across glTF 2.0 .glb / OpenUSD #usda 1.0 / MaterialX v1.38 .mtlx (coat/subsurface/anisotropy/emission), Trim-Sheet Atlas (`rugor atlas`), physical `rugor mix`, tiling repetition audit (`rugor inspect`), studio CI `rugor batch`, Look-Dev `rugor sweep`, QA --tile-check/--contact-sheet, CSE+DNE optimizer, per-node `rugor bench`, Mermaid/DOT `rugor graph`, Toksvig --mipmaps, --normal-format gl|dx, --pack orm|rma|unity, from-image --tileable, in-memory wasm_api, 11-ch PBR, HTML5 inspector, eval --autofix, diff CLI & 5-tool MCP."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/bary-lab/rugor"
@@ -18,6 +18,9 @@ gpu = ["dep:wgpu", "dep:pollster"]
 [dependencies]
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 pollster = { version = "1.0", optional = true }
+
+[build-dependencies]
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { version = "31", default-features = false, features = ["std", "metal", "wgsl"], optional = true }

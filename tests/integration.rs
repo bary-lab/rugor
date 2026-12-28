@@ -5159,3 +5159,133 @@ fn test_all_40_presets_catalog_integrity_and_fast_smoke_eval() {
         assert!(json.contains("\"score\": 100") || json.contains("\"score\":100"), "preset {id} wasm_api audit failed: {json}");
     }
 }
+
+fn assert_mtlx_xml_balanced(xml: &str) {
+    let mut stack: Vec<String> = Vec::new();
+    let bytes = xml.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let end = xml[i..].find('>').expect("unclosed XML tag") + i;
+            let inner = xml[i + 1..end].trim();
+            if inner.starts_with('?') || inner.starts_with("!--") {
+                i = end + 1;
+                continue;
+            }
+            if let Some(closing) = inner.strip_prefix('/') {
+                let top = stack.pop().expect("unexpected closing tag");
+                assert_eq!(top, closing.trim(), "mismatched XML tag");
+            } else if !inner.ends_with('/') {
+                let tag = inner.split_whitespace().next().unwrap_or("");
+                assert!(!tag.is_empty());
+                stack.push(tag.to_string());
+            }
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    assert!(stack.is_empty(), "unclosed XML tags: {:?}", stack);
+}
+
+#[test]
+fn test_mtlx_clearcoat_presets_moroccan_zellige_and_glossy_carbon() {
+    for id in ["moroccan_zellige_mosaic", "glossy_carbon_fiber"] {
+        let p = find_preset(id).unwrap();
+        let xml = rugor::wasm_api::export_mtlx_string(p.dsl, 64).expect("export_mtlx_string");
+        assert_mtlx_xml_balanced(&xml);
+        assert!(xml.contains("img_clearcoat"), "{id} missing img_clearcoat");
+        assert!(xml.contains("name=\"coat\" type=\"float\""), "{id} standard_surface missing coat");
+        assert!(xml.contains("name=\"coat_roughness\" type=\"float\""), "{id} missing coat_roughness");
+        assert!(xml.contains("name=\"coat_weight\" type=\"float\""), "{id} open_pbr missing coat_weight");
+        assert!(xml.contains(&format!("MAT_STD_{id}")), "{id} missing MAT_STD binding");
+    }
+    // glossy_carbon_fiber also exports anisotropy
+    let cf_xml = rugor::wasm_api::export_mtlx_string(
+        find_preset("glossy_carbon_fiber").unwrap().dsl,
+        64,
+    )
+    .unwrap();
+    assert!(cf_xml.contains("img_anisotropy"));
+    assert!(cf_xml.contains("name=\"specular_anisotropy\""));
+    assert!(cf_xml.contains("name=\"specular_roughness_anisotropy\""));
+}
+
+#[test]
+fn test_mtlx_subsurface_presets_agate_geode_and_kintsugi_porcelain() {
+    for id in ["agate_banded_geode", "kintsugi_cracked_porcelain"] {
+        let p = find_preset(id).unwrap();
+        let xml = rugor::wasm_api::export_mtlx_string(p.dsl, 64).expect("export_mtlx_string");
+        assert_mtlx_xml_balanced(&xml);
+        assert!(xml.contains("img_subsurface"), "{id} missing img_subsurface");
+        assert!(xml.contains("name=\"subsurface\" type=\"float\""), "{id} standard_surface missing subsurface");
+        assert!(xml.contains("name=\"subsurface_scale\" type=\"float\""), "{id} missing subsurface_scale");
+        assert!(xml.contains("name=\"subsurface_color\" type=\"color3\""), "{id} missing subsurface_color");
+        assert!(xml.contains("name=\"subsurface_weight\" type=\"float\""), "{id} open_pbr missing subsurface_weight");
+        assert!(xml.contains("name=\"subsurface_radius_scale\" type=\"float\""), "{id} missing subsurface_radius_scale");
+    }
+}
+
+#[test]
+fn test_mtlx_anisotropy_preset_riveted_aircraft_hull() {
+    let p = find_preset("riveted_aircraft_hull").unwrap();
+    let xml = rugor::wasm_api::export_mtlx_string(p.dsl, 64).expect("export_mtlx_string");
+    assert_mtlx_xml_balanced(&xml);
+    assert!(xml.contains("img_anisotropy"));
+    assert!(xml.contains("out_anisotropy"));
+    assert!(xml.contains("name=\"specular_anisotropy\" type=\"float\""));
+    assert!(xml.contains("name=\"specular_roughness_anisotropy\" type=\"float\""));
+}
+
+#[test]
+fn test_mtlx_emissive_presets_cathedral_glass_and_pool_caustics() {
+    for id in ["cathedral_stained_glass", "pool_caustics_mosaic"] {
+        let p = find_preset(id).unwrap();
+        let xml = rugor::wasm_api::export_mtlx_string(p.dsl, 64).expect("export_mtlx_string");
+        assert_mtlx_xml_balanced(&xml);
+        assert!(xml.contains("img_emissive"), "{id} missing img_emissive");
+        assert!(xml.contains("name=\"emission\" type=\"float\" value=\"1.0\""), "{id} standard_surface missing emission");
+        assert!(xml.contains("name=\"emission_color\" type=\"color3\""), "{id} missing emission_color");
+        assert!(xml.contains("name=\"emission_luminance\" type=\"float\""), "{id} open_pbr missing emission_luminance");
+        assert!(xml.contains("name=\"coat\" type=\"float\""), "{id} missing coat");
+    }
+}
+
+#[test]
+fn test_cli_build_mtlx_full_extended_pbr_end_to_end() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp = std::env::temp_dir().join(format!("rugor_mtlx_v1438_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    for (preset, must_have) in [
+        ("moroccan_zellige_mosaic", &["name=\"coat\"", "name=\"coat_roughness\"", "MAT_STD_moroccan_zellige_mosaic"][..]),
+        ("agate_banded_geode", &["name=\"subsurface\"", "name=\"subsurface_scale\"", "name=\"coat\""][..]),
+        ("cathedral_stained_glass", &["name=\"emission\"", "name=\"emission_color\"", "name=\"coat\""][..]),
+    ] {
+        let out_dir = tmp.join(preset);
+        let st = std::process::Command::new(bin)
+            .args([
+                "build",
+                "--preset",
+                preset,
+                "-r",
+                "64",
+                "--mtlx",
+                "--no-glb",
+                "--backend",
+                "cpu",
+                "-o",
+                out_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run rugor build --mtlx");
+        assert!(st.status.success(), "CLI mtlx {preset} failed: {}", String::from_utf8_lossy(&st.stderr));
+        let xml = fs::read_to_string(out_dir.join(format!("{preset}.mtlx"))).expect("read .mtlx");
+        assert_mtlx_xml_balanced(&xml);
+        for tok in must_have {
+            assert!(xml.contains(tok), "{preset}.mtlx missing {tok}");
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}

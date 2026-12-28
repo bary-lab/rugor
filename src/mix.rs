@@ -725,8 +725,7 @@ mod tests {
         assert!(mixed.clearcoat.as_ref().unwrap().data[groove] < 0.10);
 
         // Every single mixed normal texel must remain strictly unit-length (|‖n‖ - 1| < 0.02)!
-        for i in 0..n {
-            let p = mixed.normal.data[i];
+        for (i, &p) in mixed.normal.data.iter().enumerate().take(n) {
             let nx = p[0] * 2.0 - 1.0;
             let ny = p[1] * 2.0 - 1.0;
             let nz = p[2] * 2.0 - 1.0;
