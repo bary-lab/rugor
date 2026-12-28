@@ -4374,15 +4374,15 @@ material "chevron_sweep" {
 #[test]
 fn test_86ops_and_32_presets_milestone_catalog() {
     let specs = rugor::dsl::all_op_specs();
-    assert_eq!(specs.len(), 86, "v1.4.32 must expose exactly 86 periodic procedural ops");
-    assert_eq!(PRESETS.len(), 32, "v1.4.32 must ship exactly 32 flagship AAA presets");
+    assert!(specs.len() >= 86, "v1.4.32+ must expose >= 86 periodic procedural ops");
+    assert!(PRESETS.len() >= 32, "v1.4.32+ must ship >= 32 flagship AAA presets");
     for required in ["diamond_plate", "posterize_smooth"] {
         assert!(specs.iter().any(|&(op, _, _)| op == required));
     }
     let bin = env!("CARGO_BIN_EXE_rugor");
     let out = std::process::Command::new(bin).arg("ops").output().expect("run rugor ops");
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).count(), 86);
+    assert!(String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).count() >= 86);
 }
 
 #[test]
@@ -4478,5 +4478,99 @@ fn test_preset_32_industrial_diamond_steel_cpu_gpu_parity() {
             .sum::<f32>() / cpu.albedo.data.len() as f32;
         assert!(h_mae < 0.015, "preset #32 height MAE={h_mae:.5}");
         assert!(alb_mae < 0.015, "preset #32 albedo MAE={alb_mae:.5}");
+    }
+}
+
+#[test]
+fn test_88ops_and_33_presets_milestone_catalog() {
+    let specs = rugor::dsl::all_op_specs();
+    assert_eq!(specs.len(), 88, "v1.4.33 must expose exactly 88 periodic procedural ops");
+    assert_eq!(PRESETS.len(), 33, "v1.4.33 must ship exactly 33 flagship AAA presets");
+    for required in ["stained_glass", "crosshatch"] {
+        assert!(specs.iter().any(|&(op, _, _)| op == required));
+    }
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let out = std::process::Command::new(bin).arg("ops").output().expect("run rugor ops");
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).count(), 88);
+}
+
+#[test]
+fn test_88ops_stained_glass_and_crosshatch_cpu_gpu_parity() {
+    let dsl = r#"
+material "cathedral_etched_glass_88ops" {
+  res: 128
+  seed: 330
+
+  sg_h = stained_glass(scale=6, lead_width=0.05, bevel=0.12, jitter=0.82, out=height, seed=42)
+  sg_id = stained_glass(scale=6, lead_width=0.05, bevel=0.12, jitter=0.82, out=id, seed=42)
+  sg_lead = stained_glass(scale=6, lead_width=0.05, bevel=0.12, jitter=0.82, out=lead, seed=42)
+  etch_tone = crosshatch(src=sg_id, cells=16, angle=45, layers=3, line_width=0.25)
+  etch_bg = crosshatch(cells=12, angle=30, layers=2, line_width=0.22)
+  h1 = blend(a=sg_h, b=sg_lead, mode=max)
+  height = blend(a=h1, b=etch_bg, mode=mul, opacity=0.12)
+  glass_col = color_ramp(src=sg_id, stops=[0:#2d5a8c, 0.35:#8c3248, 0.7:#c29436, 1:#368468])
+  lead_col = color(#3b3e42)
+  albedo = blend(a=glass_col, b=lead_col, mask=sg_lead, mode=mix)
+  normal = height_to_normal(src=height, strength=3.0, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.02, directions=8, steps=5, strength=1.0)
+  roughness = levels(src=etch_tone, in_low=0.0, in_high=1.0, out_low=0.48, out_high=0.16)
+  metallic = levels(src=sg_lead, in_low=0.0, in_high=1.0, out_low=0.0, out_high=0.35)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#;
+    let g = parse_rgm(dsl).expect("parse 88ops");
+    let g_rt = parse_rgm(&g.to_dsl()).expect("roundtrip 88ops");
+    let cpu = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu 88ops");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(audit.passed && audit.score == 100, "88ops audit failed: {}/100 {:?}", audit.score, audit.issues);
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g_rt, Some(128), EvalBackend::Gpu).expect("gpu 88ops");
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let r_mae = cpu.roughness.data.iter().zip(gpu.roughness.data.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>()
+            / cpu.roughness.data.len() as f32;
+        let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "88ops stained_glass+crosshatch height MAE={h_mae:.5}");
+        assert!(r_mae < 0.015, "88ops crosshatch(src) roughness MAE={r_mae:.5}");
+        assert!(alb_mae < 0.015, "88ops stained_glass albedo MAE={alb_mae:.5}");
+    } else {
+        let cpu2 = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu determin 88ops");
+        assert_eq!(cpu.height.data, cpu2.height.data);
+    }
+}
+
+#[test]
+fn test_preset_33_agate_banded_geode_cpu_gpu_parity() {
+    let p = find_preset("agate_banded_geode").expect("preset #33 missing");
+    let g = parse_rgm(p.dsl).expect("parse preset #33");
+    assert!(g.estimated_tokens() < 600, "preset #33 tokens={}", g.estimated_tokens());
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).expect("cpu preset #33");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(audit.passed && audit.score == 100, "preset #33 CPU audit: {}/100 {:?}", audit.score, audit.issues);
+    assert!(cpu.clearcoat.is_some() && cpu.subsurface.is_some());
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).expect("gpu preset #33");
+        let g_audit = audit_pbr_maps(&gpu);
+        assert!(g_audit.passed && g_audit.score == 100, "preset #33 GPU audit: {}/100 {:?}", g_audit.score, g_audit.issues);
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "preset #33 height MAE={h_mae:.5}");
+        assert!(alb_mae < 0.015, "preset #33 albedo MAE={alb_mae:.5}");
     }
 }

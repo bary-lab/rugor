@@ -3255,6 +3255,37 @@ mod inner {
                 };
                 Ok(out)
             }
+            "stained_glass" => {
+                params.u_extra[0] = node.get_u32("scale", 8);
+                params.u_extra[1] = match node.get_str("out", "height").to_ascii_lowercase().as_str() {
+                    "id" => 1,
+                    "lead" | "frame" | "solder" => 2,
+                    _ => 0,
+                };
+                params.p0[0] = node.get_f32("lead_width", 0.05);
+                params.p0[1] = node.get_f32("bevel", 0.12);
+                params.p0[2] = node.get_f32("jitter", 0.85);
+                Ok(push_s("op_stained_glass", params, None, None, None, None, pool, dispatches))
+            }
+            "crosshatch" => {
+                let (s0, tmp) = if node.get_ref("src").is_some() {
+                    let (s, t) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
+                    params.dims[3] = 1;
+                    (Some(s), t)
+                } else {
+                    params.dims[3] = 0;
+                    (None, None)
+                };
+                params.p0[0] = node.get_f32("cells", 16.0);
+                params.p0[1] = node.get_f32("angle", 45.0);
+                params.p0[2] = node.get_f32("line_width", 0.25);
+                params.u_extra[0] = node.get_u32("layers", 3);
+                let out = push_s("op_crosshatch", params, s0, None, None, None, pool, dispatches);
+                if let Some(t) = tmp {
+                    pool.free_s(t);
+                }
+                Ok(out)
+            }
             "dust_accumulate" => {
                 let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
                 params.p0[0] = node.get_f32("azimuth", 90.0);

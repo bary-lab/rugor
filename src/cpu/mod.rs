@@ -555,6 +555,20 @@ fn eval_node(
                 patterns::eval_diamond_plate(u, v, scale, bars, length, width, bevel)
             })))
         }
+        "stained_glass" => {
+            let scale = node.get_u32("scale", 8);
+            let lead_width = node.get_f32("lead_width", 0.05);
+            let bevel = node.get_f32("bevel", 0.12);
+            let jitter = node.get_f32("jitter", 0.85);
+            let out_mode: u32 = match node.get_str("out", "height").to_ascii_lowercase().as_str() {
+                "id" => 1,
+                "lead" | "frame" | "solder" => 2,
+                _ => 0,
+            };
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                patterns::eval_stained_glass(u, v, scale, lead_width, bevel, jitter, out_mode, seed)
+            })))
+        }
         "ripple" => {
             let sources = node.get_u32("sources", 4);
             let freq = node.get_f32("freq", 8.0);
@@ -907,6 +921,22 @@ fn eval_node(
             let levels = node.get_f32("levels", 6.0);
             let softness = node.get_f32("softness", 0.15);
             Ok(filters::posterize_smooth(src, levels, softness))
+        }
+        "crosshatch" => {
+            let src = node.get_ref("src").and_then(|id| bufs.get(id)).map(|v| v.as_scalar());
+            let cells = node.get_f32("cells", 16.0);
+            let angle = node.get_f32("angle", 45.0);
+            let layers = node.get_u32("layers", 3);
+            let line_width = node.get_f32("line_width", 0.25);
+            Ok(NodeBuf::Scalar(filters::crosshatch(
+                src.as_ref(),
+                w,
+                h,
+                cells,
+                angle,
+                layers,
+                line_width,
+            )))
         }
         "kuwahara" => {
             let src = req_node(node, "src", bufs)?;

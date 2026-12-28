@@ -3911,3 +3911,129 @@ fn op_posterize_smooth(@builtin(global_invocation_id) gid: vec3<u32>) {
         out_s[idx] = posterize_ch(in_s0[idx], lv, sf);
     }
 }
+
+// ---------- Periodic Leaded Stained Glass Mosaic (stained_glass) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_stained_glass(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let sc = i32(clamp(P.u_extra.x, 2u, 64u));
+    let out_mode = P.u_extra.y;
+    let lw = clamp(P.p0.x, 0.005, 0.25);
+    let bev = clamp(P.p0.y, 0.01, 0.45);
+    let jit = clamp(P.p0.z, 0.0, 1.0);
+    let seed = P.dims.z;
+
+    let uu = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let vv = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let gx = uu * f32(sc);
+    let gy = vv * f32(sc);
+    let ix = i32(floor(gx));
+    let iy = i32(floor(gy));
+    let fx = gx - f32(ix);
+    let fy = gy - f32(iy);
+
+    var best_d2 = 1e9;
+    var best_r = vec2<f32>(0.0);
+    var best_cx = 0;
+    var best_cy = 0;
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let cx = ((ix + dx) % sc + sc) % sc;
+            let cy = ((iy + dy) % sc + sc) % sc;
+            let h = hash2(cx, cy, seed);
+            let ox = 0.5 + (hash_f32(h) - 0.5) * jit;
+            let oy = 0.5 + (hash_f32(hash_u32(h + 0x9e3779b9u)) - 0.5) * jit;
+            let r = vec2<f32>(f32(dx) + ox - fx, f32(dy) + oy - fy);
+            let d2 = dot(r, r);
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_r = r;
+                best_cx = cx;
+                best_cy = cy;
+            }
+        }
+    }
+
+    let h0 = hash2(best_cx, best_cy, seed + 0x517cc1b7u);
+    if (out_mode == 1u) {
+        out_s[idx] = hash_f32(h0);
+        return;
+    }
+
+    var min_edge = 1e9;
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let cx = ((ix + dx) % sc + sc) % sc;
+            let cy = ((iy + dy) % sc + sc) % sc;
+            if (cx == best_cx && cy == best_cy) { continue; }
+            let h = hash2(cx, cy, seed);
+            let ox = 0.5 + (hash_f32(h) - 0.5) * jit;
+            let oy = 0.5 + (hash_f32(hash_u32(h + 0x9e3779b9u)) - 0.5) * jit;
+            let r = vec2<f32>(f32(dx) + ox - fx, f32(dy) + oy - fy);
+            let b = r - best_r;
+            let blen = length(b);
+            if (blen > 1e-5) {
+                let ed = dot(0.5 * (best_r + r), b) / blen;
+                min_edge = min(min_edge, ed);
+            }
+        }
+    }
+
+    if (out_mode == 2u) {
+        if (min_edge >= lw) {
+            out_s[idx] = 0.0;
+        } else {
+            let t = clamp(max(min_edge, 0.0) / lw, 0.0, 1.0);
+            out_s[idx] = sqrt(max(1.0 - t * t, 0.0));
+        }
+        return;
+    }
+
+    let pane = smoothstep(lw, lw + bev, min_edge);
+    let rand_h = 0.85 + 0.15 * hash_f32(hash_u32(h0 + 0x9e3779b9u));
+    out_s[idx] = clamp(pane * rand_h, 0.0, 1.0);
+}
+
+// ---------- Integer-Lattice Etched Crosshatch (crosshatch) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_crosshatch(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let u = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let v = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let c = clamp(P.p0.x, 2.0, 128.0);
+    let ang0 = P.p0.y;
+    let lw = clamp(P.p0.z, 0.03, 0.85);
+    let n_layers = clamp(P.u_extra.x, 1u, 4u);
+    let has_src = P.dims.w != 0u;
+    let v_lum = select(0.0, clamp(in_s0[idx], 0.0, 1.0), has_src);
+
+    var hatch = 0.0;
+    let e0 = max(min(lw * 0.72, lw - 0.01), 0.0);
+    for (var k = 0u; k < n_layers; k = k + 1u) {
+        var off = 0.0;
+        if (k == 1u) { off = 90.0; }
+        else if (k == 2u) { off = 45.0; }
+        else if (k == 3u) { off = 135.0; }
+        let rad = (ang0 + off) * (PI / 180.0);
+        var kx = round(c * cos(rad));
+        var ky = round(c * sin(rad));
+        if (kx == 0.0 && ky == 0.0) { kx = 1.0; }
+        let phase = fract1(u * kx + v * ky);
+        let d = abs(phase - 0.5) * 2.0;
+        let q = clamp((d - e0) / max(lw - e0, 1e-4), 0.0, 1.0);
+        let stroke = 1.0 - q * q * (3.0 - 2.0 * q);
+        var act = 1.0;
+        if (has_src) {
+            let thr = 1.0 - (f32(k) + 0.5) / (f32(n_layers) + 0.5);
+            let tq = clamp((v_lum - (thr - 0.12)) / 0.24, 0.0, 1.0);
+            act = 1.0 - tq * tq * (3.0 - 2.0 * tq);
+        }
+        hatch = max(hatch, stroke * act);
+    }
+    let depth = select(0.85, 0.92, has_src);
+    out_s[idx] = clamp(1.0 - hatch * depth, 0.0, 1.0);
+}

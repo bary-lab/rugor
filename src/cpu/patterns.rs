@@ -2353,6 +2353,105 @@ pub fn eval_diamond_plate(
     (0.18 + 0.82 * best_h).clamp(0.0, 1.0)
 }
 
+/// Periodic leaded stained-glass mosaic (`stained_glass`):
+/// Uses exact Voronoi perpendicular-bisector border distance across the flat 2-torus so lead
+/// came strips keep uniform width at all cell angles. `out_mode`: `0 = height`, `1 = id`, `2 = lead`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_stained_glass(
+    u: f32,
+    v: f32,
+    scale: u32,
+    lead_width: f32,
+    bevel: f32,
+    jitter: f32,
+    out_mode: u32,
+    seed: u32,
+) -> f32 {
+    let sc = scale.clamp(2, 64) as i32;
+    let jit = jitter.clamp(0.0, 1.0);
+    let uu = u.rem_euclid(1.0);
+    let vv = v.rem_euclid(1.0);
+    let gx = uu * sc as f32;
+    let gy = vv * sc as f32;
+    let ix = gx.floor() as i32;
+    let iy = gy.floor() as i32;
+    let fx = gx - ix as f32;
+    let fy = gy - iy as f32;
+
+    let mut best_d2 = 1e9_f32;
+    let mut best_rx = 0.0_f32;
+    let mut best_ry = 0.0_f32;
+    let mut best_cx = 0_i32;
+    let mut best_cy = 0_i32;
+
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let cx = (ix + dx).rem_euclid(sc);
+            let cy = (iy + dy).rem_euclid(sc);
+            let h = hash2(cx, cy, seed);
+            let ox = 0.5 + (hash_f32(h) - 0.5) * jit;
+            let oy = 0.5 + (hash_f32(hash_u32(h.wrapping_add(0x9e37_79b9))) - 0.5) * jit;
+            let rx = dx as f32 + ox - fx;
+            let ry = dy as f32 + oy - fy;
+            let d2 = rx * rx + ry * ry;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_rx = rx;
+                best_ry = ry;
+                best_cx = cx;
+                best_cy = cy;
+            }
+        }
+    }
+
+    let h0 = hash2(best_cx, best_cy, seed.wrapping_add(0x517c_c1b7));
+    if out_mode == 1 {
+        return hash_f32(h0);
+    }
+
+    let mut min_edge = 1e9_f32;
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let cx = (ix + dx).rem_euclid(sc);
+            let cy = (iy + dy).rem_euclid(sc);
+            if cx == best_cx && cy == best_cy {
+                continue;
+            }
+            let h = hash2(cx, cy, seed);
+            let ox = 0.5 + (hash_f32(h) - 0.5) * jit;
+            let oy = 0.5 + (hash_f32(hash_u32(h.wrapping_add(0x9e37_79b9))) - 0.5) * jit;
+            let rx = dx as f32 + ox - fx;
+            let ry = dy as f32 + oy - fy;
+            let bx = rx - best_rx;
+            let by = ry - best_ry;
+            let blen = (bx * bx + by * by).sqrt();
+            if blen > 1e-5 {
+                let mx = 0.5 * (best_rx + rx);
+                let my = 0.5 * (best_ry + ry);
+                let ed = (mx * bx + my * by) / blen;
+                if ed < min_edge {
+                    min_edge = ed;
+                }
+            }
+        }
+    }
+
+    let lw = lead_width.clamp(0.005, 0.25);
+    if out_mode == 2 {
+        if min_edge >= lw {
+            return 0.0;
+        }
+        let t = (min_edge.max(0.0) / lw).clamp(0.0, 1.0);
+        return (1.0 - t * t).max(0.0).sqrt();
+    }
+
+    let bev = bevel.clamp(0.01, 0.45);
+    let pane = smoothstep(lw, lw + bev, min_edge);
+    let rand_h = 0.85 + 0.15 * hash_f32(hash_u32(h0.wrapping_add(0x9e37_79b9)));
+    (pane * rand_h).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3134,5 +3233,41 @@ mod tests {
         let c1_horiz = eval_diamond_plate((1.5 + 0.25) / 4.0, 0.5 / 4.0, 4, 1, 0.72, 0.20, 0.20);
         let c1_vert = eval_diamond_plate(1.5 / 4.0, (0.5 + 0.25) / 4.0, 4, 1, 0.72, 0.20, 0.20);
         assert!(c0_horiz > 0.5 && c1_vert > 0.5 && c1_horiz < 0.25, "adjacent cells must alternate 0/90 deg");
+    }
+
+    #[test]
+    fn test_stained_glass_three_outputs_uniform_lead_and_periodic() {
+        for out_mode in 0..=2u32 {
+            for i in 0..32 {
+                let t = (i as f32 + 0.5) / 32.0;
+                let u0 = eval_stained_glass(0.0, t, 8, 0.05, 0.12, 0.85, out_mode, 42);
+                let u1 = eval_stained_glass(1.0, t, 8, 0.05, 0.12, 0.85, out_mode, 42);
+                let v0 = eval_stained_glass(t, 0.0, 8, 0.05, 0.12, 0.85, out_mode, 42);
+                let v1 = eval_stained_glass(t, 1.0, 8, 0.05, 0.12, 0.85, out_mode, 42);
+                assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+                assert!((u0 - u1).abs() < 1e-5, "stained_glass(out={out_mode}) u seam: {u0} vs {u1}");
+                assert!((v0 - v1).abs() < 1e-5, "stained_glass(out={out_mode}) v seam: {v0} vs {v1}");
+            }
+        }
+        // Lead and glass height must be geometric complements: where lead > 0.5, height == 0; where height > 0.5, lead == 0
+        let mut lead_hits = 0usize;
+        let mut pane_hits = 0usize;
+        for y in 0..64 {
+            for x in 0..64 {
+                let u = (x as f32 + 0.5) / 64.0;
+                let v = (y as f32 + 0.5) / 64.0;
+                let h = eval_stained_glass(u, v, 6, 0.06, 0.10, 0.8, 0, 42);
+                let l = eval_stained_glass(u, v, 6, 0.06, 0.10, 0.8, 2, 42);
+                if l > 0.5 {
+                    assert!(h < 1e-4, "glass height must be 0 inside lead came: h={h}, l={l}");
+                    lead_hits += 1;
+                }
+                if h > 0.5 {
+                    assert!(l < 1e-4, "lead must be 0 inside glass pane interior: h={h}, l={l}");
+                    pane_hits += 1;
+                }
+            }
+        }
+        assert!(lead_hits > 100 && pane_hits > 1000, "expected both lead ({lead_hits}) and panes ({pane_hits})");
     }
 }

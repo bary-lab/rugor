@@ -3825,6 +3825,66 @@ pub fn posterize_smooth(src: &NodeBuf, levels: f32, softness: f32) -> NodeBuf {
     }
 }
 
+/// Multi-layer integer-lattice etched crosshatching (`crosshatch`):
+/// Snaps each angular hatch layer onto an exact integer wave vector `(kx, ky)` so every angle is
+/// 100% 4-way torus periodic. When `src` is provided, darker values progressively activate more layers.
+pub fn crosshatch(
+    src: Option<&ScalarBuf>,
+    width: u32,
+    height: u32,
+    cells: f32,
+    angle_deg: f32,
+    layers: u32,
+    line_width: f32,
+) -> ScalarBuf {
+    let w = src.map(|s| s.width).unwrap_or(width);
+    let h = src.map(|s| s.height).unwrap_or(height);
+    let inv_w = 1.0 / w.max(1) as f32;
+    let inv_h = 1.0 / h.max(1) as f32;
+    let c = cells.clamp(2.0, 128.0);
+    let n_layers = layers.clamp(1, 4) as usize;
+    let lw = line_width.clamp(0.03, 0.85);
+    const LAYER_OFFSETS: [f32; 4] = [0.0, 90.0, 45.0, 135.0];
+
+    let mut kv = [(1.0_f32, 0.0_f32); 4];
+    for k in 0..n_layers {
+        let rad = (angle_deg + LAYER_OFFSETS[k]).to_radians();
+        let mut kx = (c * rad.cos()).round();
+        let ky = (c * rad.sin()).round();
+        if kx == 0.0 && ky == 0.0 {
+            kx = 1.0;
+        }
+        kv[k] = (kx, ky);
+    }
+
+    parallel_rows_scalar(w, h, |x, y| {
+        let u = (x as f32 + 0.5) * inv_w;
+        let v = (y as f32 + 0.5) * inv_h;
+        let val = src.map(|s| s.get_wrap(x as i32, y as i32).clamp(0.0, 1.0));
+        let mut hatch = 0.0_f32;
+        for (k, &(kx, ky)) in kv.iter().enumerate().take(n_layers) {
+            let phase = (u * kx + v * ky).rem_euclid(1.0);
+            let d = (phase - 0.5).abs() * 2.0;
+            let e0 = (lw * 0.72).min(lw - 0.01).max(0.0);
+            let q = ((d - e0) / (lw - e0).max(1e-4)).clamp(0.0, 1.0);
+            let stroke = 1.0 - q * q * (3.0 - 2.0 * q);
+            let act = if let Some(v_lum) = val {
+                let thr = 1.0 - (k as f32 + 0.5) / (n_layers as f32 + 0.5);
+                let tq = ((v_lum - (thr - 0.12)) / 0.24).clamp(0.0, 1.0);
+                1.0 - tq * tq * (3.0 - 2.0 * tq)
+            } else {
+                1.0
+            };
+            let s_val = stroke * act;
+            if s_val > hatch {
+                hatch = s_val;
+            }
+        }
+        let depth = if val.is_some() { 0.92 } else { 0.85 };
+        (1.0 - hatch * depth).clamp(0.0, 1.0)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5166,5 +5226,27 @@ mod tests {
         };
         assert!((col_out.data[0][0] - 0.0).abs() < 1e-5 && (col_out.data[0][1] - 1.0).abs() < 1e-5);
         assert!((col_out.data[(w - 1) as usize][0] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_crosshatch_standalone_tonal_layers_and_arbitrary_angle_periodic() {
+        // 1. Standalone mode: adding layers (1 -> 3) strictly increases ink coverage (lowers mean brightness)
+        let l1 = crosshatch(None, 64, 64, 12.0, 37.0, 1, 0.25);
+        let l3 = crosshatch(None, 64, 64, 12.0, 37.0, 3, 0.25);
+        let m1: f32 = l1.data.iter().sum::<f32>() / l1.data.len() as f32;
+        let m3: f32 = l3.data.iter().sum::<f32>() / l3.data.len() as f32;
+        assert!(m3 < m1 - 0.05, "3-layer crosshatch must etch darker than 1-layer: m3={m3} vs m1={m1}");
+
+        // 2. Tone-driven mode: bright input stays clean white (~1.0), dark input gets dense hatching
+        let bright = ScalarBuf::new(64, 64, 0.98);
+        let mid = ScalarBuf::new(64, 64, 0.50);
+        let dark = ScalarBuf::new(64, 64, 0.05);
+        let cb = crosshatch(Some(&bright), 64, 64, 14.0, 45.0, 3, 0.28);
+        let cm = crosshatch(Some(&mid), 64, 64, 14.0, 45.0, 3, 0.28);
+        let cd = crosshatch(Some(&dark), 64, 64, 14.0, 45.0, 3, 0.28);
+        let mb: f32 = cb.data.iter().sum::<f32>() / cb.data.len() as f32;
+        let mm: f32 = cm.data.iter().sum::<f32>() / cm.data.len() as f32;
+        let md: f32 = cd.data.iter().sum::<f32>() / cd.data.len() as f32;
+        assert!(mb > 0.99 && mm < mb - 0.05 && md < mm - 0.05, "tonal crosshatch monotonicity failed: {mb} > {mm} > {md}");
     }
 }

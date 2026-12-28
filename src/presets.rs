@@ -1253,6 +1253,50 @@ ao: ao
 }
 "#,
     },
+    PresetInfo {
+        id: "agate_banded_geode",
+        category: "stone",
+        summary: "Lapidary-polished banded agate geode uniting anti-aliased posterize_smooth chalcedony strata, domain-warped marble_veins, Voronoi crystal_facets druzy pockets, height_to_thickness subsurface scattering, and glossy clearcoat.",
+        dsl: r#"material "agate_banded_geode" {
+res: 1024
+normal_format: opengl
+seed: 3333
+flow = fbm(mode=simplex, scale=3, octaves=5, gain=0.55, warp=0.45, seed=33)
+strata = posterize_smooth(src=flow, levels=8, softness=0.22)
+veins = marble_veins(veins=5.0, turbulence=0.72, sharpness=3.2, angle=28.0, octaves=4, seed=61)
+druzy = crystal_facets(scale=18, jitter=0.85, tilt=0.5, seed=91)
+druzy_mask = histogram_scan(src=flow, position=0.78, contrast=0.72, invert=0)
+h1 = blend(a=strata, b=veins, mode=overlay, opacity=0.26)
+height = blend(a=h1, b=druzy, mask=druzy_mask, mode=mix, opacity=0.45)
+agate_col = color_ramp(src=strata, stops=[0.0:#264653, 0.25:#2a7f8a, 0.5:#74b3b8, 0.72:#d9ccb4, 0.88:#c98a5b, 1.0:#6b4e3d])
+vein_col = color(#e8e0cf)
+col_v = blend(a=agate_col, b=vein_col, mask=veins, mode=mix, opacity=0.32)
+druzy_col = color(#dcd8e4)
+albedo = blend(a=col_v, b=druzy_col, mask=druzy_mask, mode=mix, opacity=0.35)
+normal = height_to_normal(src=height, strength=2.6, kernel=scharr)
+ao = height_to_ao(src=height, radius=0.022, directions=10, steps=6, strength=1.1)
+r_polish = levels(src=strata, in_low=0.0, in_high=1.0, out_low=0.26, out_high=0.14)
+r_druzy = levels(src=druzy, in_low=0.0, in_high=1.0, out_low=0.46, out_high=0.24)
+roughness = blend(a=r_polish, b=r_druzy, mask=druzy_mask, mode=mix, opacity=0.7)
+metallic = constant(0.0)
+thick = height_to_thickness(src=height, radius=0.03, directions=8, steps=6, strength=1.1, bias=0.15, invert=0)
+subsurface = levels(src=thick, in_low=0.05, in_high=0.95, out_low=0.18, out_high=0.78)
+cc_polish = constant(0.88)
+cc_druzy = constant(0.28)
+clearcoat = blend(a=cc_polish, b=cc_druzy, mask=druzy_mask, mode=mix, opacity=0.75)
+output {
+albedo: albedo
+normal: normal
+roughness: roughness
+metallic: metallic
+height: height
+ao: ao
+clearcoat: clearcoat
+subsurface: subsurface
+}
+}
+"#,
+    },
 ];
 
 pub fn find_preset(name: &str) -> Option<&'static PresetInfo> {
