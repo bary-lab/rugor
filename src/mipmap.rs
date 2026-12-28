@@ -242,6 +242,7 @@ mod tests {
             bent_normal: None,
             anisotropy: None,
             subsurface: None,
+            opacity: None,
             backend: "cpu-simd".to_string(),
             compute_ms: 0.1,
             kernel_ms: 0.1,

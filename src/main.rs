@@ -67,7 +67,7 @@ OPTIONS:
   -i, --input <file.rgm>   Input .rgm graph         --preset <id>           Built-in preset
   -o, --out <dir>          Output dir (./out)       -r, --res <px|WxH>      Resolution (64..8192)
   --width/--height <px>    Non-square trim sheets   --backend <auto|gpu|cpu> Execution backend
-  --pack <orm|rma|unity|godot|all>                  --engine <godot|unity|threejs|all>
+  --pack <orm|rma|unity|godot|all>                  --engine <godot|unity|threejs|unreal|blender|all>
   --normal-format <gl|dx>  --normal-16bit           --mipmaps  --tile-check  --contact-sheet
   --exr  --no-glb  --html  --mtlx  --usda/--usd
   --obj [--mesh-res 64] [--disp-scale 0.08]         (export displaced 3D relief .obj mesh)

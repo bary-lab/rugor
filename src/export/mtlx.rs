@@ -93,6 +93,15 @@ pub fn encode_mtlx(maps: &PbrMaps, ext: &str) -> String {
             "    <tiledimage name=\"img_subsurface\" type=\"float\">\n      <input name=\"file\" type=\"filename\" value=\"{id}_subsurface.{e}\" colorspace=\"none\" />\n    </tiledimage>"
         );
     }
+    if maps.opacity.is_some() {
+        let _ = writeln!(
+            out,
+            "    <tiledimage name=\"img_opacity\" type=\"float\">\n      <input name=\"file\" type=\"filename\" value=\"{id}_opacity.{e}\" colorspace=\"none\" />\n    </tiledimage>"
+        );
+        out.push_str(
+            "    <convert name=\"opacity_c3\" type=\"color3\">\n      <input name=\"in\" type=\"float\" nodename=\"img_opacity\" />\n    </convert>\n",
+        );
+    }
 
     // NodeGraph output ports
     out.push_str("    <output name=\"out_albedo\" type=\"color3\" nodename=\"img_albedo\" />\n");
@@ -115,6 +124,10 @@ pub fn encode_mtlx(maps: &PbrMaps, ext: &str) -> String {
     }
     if maps.subsurface.is_some() {
         out.push_str("    <output name=\"out_subsurface\" type=\"float\" nodename=\"img_subsurface\" />\n");
+    }
+    if maps.opacity.is_some() {
+        out.push_str("    <output name=\"out_opacity\" type=\"float\" nodename=\"img_opacity\" />\n");
+        out.push_str("    <output name=\"out_opacity_c3\" type=\"color3\" nodename=\"opacity_c3\" />\n");
     }
     out.push_str("  </nodegraph>\n");
 
@@ -169,6 +182,12 @@ pub fn encode_mtlx(maps: &PbrMaps, ext: &str) -> String {
         );
         out.push_str("    <input name=\"subsurface_radius_scale\" type=\"float\" value=\"0.05\" />\n");
     }
+    if maps.opacity.is_some() {
+        let _ = writeln!(
+            out,
+            "    <input name=\"geometry_opacity\" type=\"float\" nodegraph=\"NG_{id}\" output=\"out_opacity\" />"
+        );
+    }
     out.push_str("  </open_pbr_surface>\n");
 
     // 3. Companion Autodesk Standard Surface shader (Arnold / Maya / UE5 Interchange compatibility)
@@ -221,6 +240,12 @@ pub fn encode_mtlx(maps: &PbrMaps, ext: &str) -> String {
             "    <input name=\"subsurface_color\" type=\"color3\" nodegraph=\"NG_{id}\" output=\"out_albedo\" />"
         );
         out.push_str("    <input name=\"subsurface_scale\" type=\"float\" value=\"0.05\" />\n");
+    }
+    if maps.opacity.is_some() {
+        let _ = writeln!(
+            out,
+            "    <input name=\"opacity\" type=\"color3\" nodegraph=\"NG_{id}\" output=\"out_opacity_c3\" />"
+        );
     }
     out.push_str("  </standard_surface>\n");
 
@@ -309,6 +334,7 @@ mod tests {
             bent_normal: Some(ColorBuf::new(4, 4, [0.5, 0.5, 1.0, 1.0])),
             anisotropy: Some(ScalarBuf::new(4, 4, 0.7)),
             subsurface: Some(ScalarBuf::new(4, 4, 0.45)),
+            opacity: Some(ScalarBuf::new(4, 4, 0.75)),
             backend: "cpu-simd".to_string(),
             compute_ms: 1.0,
             kernel_ms: 1.0,
@@ -357,6 +383,7 @@ mod tests {
             bent_normal: None,
             anisotropy: None,
             subsurface: None,
+            opacity: None,
             backend: "cpu-simd".to_string(),
             compute_ms: 1.0,
             kernel_ms: 1.0,
@@ -373,5 +400,42 @@ mod tests {
         assert!(!xml.contains("subsurface_scale"));
         assert!(!xml.contains("specular_anisotropy"));
         assert!(!xml.contains("coat_roughness"));
+        assert!(!xml.contains("img_opacity"));
+    }
+
+    #[test]
+    fn test_mtlx_opacity_cutout_openpbr_and_standard_surface() {
+        let mut m = PbrMaps {
+            name: "perforated_mesh".to_string(),
+            width: 64,
+            height_px: 64,
+            normal_format: NormalFormat::OpenGl,
+            albedo: ColorBuf::new(4, 4, [0.5, 0.5, 0.5, 1.0]),
+            normal: ColorBuf::new(4, 4, [0.5, 0.5, 1.0, 1.0]),
+            roughness: ScalarBuf::new(4, 4, 0.4),
+            metallic: ScalarBuf::new(4, 4, 0.9),
+            height: ScalarBuf::new(4, 4, 0.5),
+            ao: ScalarBuf::new(4, 4, 1.0),
+            emissive: None,
+            clearcoat: None,
+            bent_normal: None,
+            anisotropy: None,
+            subsurface: None,
+            opacity: Some(ScalarBuf::new(4, 4, 0.5)),
+            backend: "cpu-simd".to_string(),
+            compute_ms: 1.0,
+            kernel_ms: 1.0,
+        };
+        let xml = encode_mtlx(&m, "png");
+        assert_xml_well_formed(&xml);
+        assert!(xml.contains("img_opacity"));
+        assert!(xml.contains("perforated_mesh_opacity.png"));
+        assert!(xml.contains("<input name=\"geometry_opacity\" type=\"float\" nodegraph=\"NG_perforated_mesh\" output=\"out_opacity\" />"));
+        assert!(xml.contains("<input name=\"opacity\" type=\"color3\" nodegraph=\"NG_perforated_mesh\" output=\"out_opacity_c3\" />"));
+
+        m.opacity = None;
+        let xml_opaque = encode_mtlx(&m, "png");
+        assert!(!xml_opaque.contains("geometry_opacity"));
+        assert!(!xml_opaque.contains("out_opacity_c3"));
     }
 }

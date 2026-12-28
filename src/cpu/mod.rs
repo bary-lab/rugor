@@ -218,6 +218,10 @@ pub fn evaluate_cpu_dims(
         Some(ref id) => Some(get(id)?.as_scalar()),
         None => None,
     };
+    let opacity = match graph.output.opacity {
+        Some(ref id) => Some(get(id)?.as_scalar()),
+        None => None,
+    };
 
     #[cfg(not(target_arch = "wasm32"))]
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -239,6 +243,7 @@ pub fn evaluate_cpu_dims(
         bent_normal,
         anisotropy,
         subsurface,
+        opacity,
         backend: "cpu-simd".to_string(),
         compute_ms: ms,
         kernel_ms: ms,

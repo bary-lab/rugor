@@ -338,6 +338,18 @@ pub fn mix_pbr_materials(a: &PbrMaps, b: &PbrMaps, opts: &MixOptions) -> Result<
         ),
         anisotropy: mix_opt_scalar(a.anisotropy.as_ref(), b.anisotropy.as_ref(), &weights, w, h),
         subsurface: mix_opt_scalar(a.subsurface.as_ref(), b.subsurface.as_ref(), &weights, w, h),
+        opacity: match (a.opacity.as_ref(), b.opacity.as_ref()) {
+            (None, None) => None,
+            (oa, ob) => {
+                let mut data = Vec::with_capacity(n);
+                for (i, &wt) in weights.iter().enumerate() {
+                    let va = oa.map_or(1.0, |s| s.data[i]);
+                    let vb = ob.map_or(1.0, |s| s.data[i]);
+                    data.push((va + (vb - va) * wt).clamp(0.0, 1.0));
+                }
+                Some(ScalarBuf { width: w, height: h, data })
+            }
+        },
         backend: format!("{}+mix", a.backend),
         compute_ms: a.compute_ms + b.compute_ms,
         kernel_ms: a.kernel_ms + b.kernel_ms,
@@ -412,6 +424,9 @@ impl AtlasResult {
         }
         if self.maps.subsurface.is_some() {
             channels.push("subsurface");
+        }
+        if self.maps.opacity.is_some() {
+            channels.push("opacity");
         }
         JsonValue::obj(vec![
             ("name", JsonValue::s(&self.maps.name)),
@@ -532,6 +547,10 @@ pub fn pack_material_atlas(
         .iter()
         .any(|(_, m)| m.subsurface.is_some())
         .then(|| ScalarBuf::new(aw, ah, 0.0));
+    let mut opacity = items
+        .iter()
+        .any(|(_, m)| m.opacity.is_some())
+        .then(|| ScalarBuf::new(aw, ah, 1.0));
 
     let mut tiles = Vec::with_capacity(items.len());
     let mut total_compute = 0.0f64;
@@ -564,6 +583,9 @@ pub fn pack_material_atlas(
             blit_scalar(dst, src, ox, oy);
         }
         if let (Some(dst), Some(src)) = (subsurface.as_mut(), m.subsurface.as_ref()) {
+            blit_scalar(dst, src, ox, oy);
+        }
+        if let (Some(dst), Some(src)) = (opacity.as_mut(), m.opacity.as_ref()) {
             blit_scalar(dst, src, ox, oy);
         }
 
@@ -613,6 +635,7 @@ pub fn pack_material_atlas(
             bent_normal,
             anisotropy,
             subsurface,
+            opacity,
             backend: format!("{}+atlas", items[0].1.backend),
             compute_ms: total_compute,
             kernel_ms: total_kernel,
@@ -700,6 +723,7 @@ mod tests {
             bent_normal: None,
             anisotropy: None,
             subsurface: None,
+            opacity: None,
             backend: "cpu-simd".to_string(),
             compute_ms: 0.1,
             kernel_ms: 0.1,

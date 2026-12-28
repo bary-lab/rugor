@@ -16,6 +16,42 @@ pub struct PresetInfo {
 
 const PRESETS_ZLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/presets.zlib"));
 
+fn parse_presets_str(raw: &'static str) -> Vec<PresetInfo> {
+    let mut out = Vec::with_capacity(40);
+    for block in raw.split("=== PRESET ") {
+        if block.is_empty() {
+            continue;
+        }
+        let Some((header, rest)) = block.split_once(" ===\n") else {
+            continue;
+        };
+        let Some((id, category)) = header.split_once(" | ") else {
+            continue;
+        };
+        let Some((summary, dsl_raw)) = rest.split_once("\n---\n") else {
+            continue;
+        };
+        let dsl = dsl_raw.strip_suffix('\n').unwrap_or(dsl_raw);
+        out.push(PresetInfo {
+            id: id.trim(),
+            category: category.trim(),
+            summary: summary.trim(),
+            dsl,
+        });
+    }
+    out
+}
+
+fn parse_presets_normalized(text: String) -> Vec<PresetInfo> {
+    let clean = if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text
+    };
+    let leaked: &'static str = Box::leak(clean.into_boxed_str());
+    parse_presets_str(leaked)
+}
+
 fn all_presets() -> &'static [PresetInfo] {
     static CACHE: OnceLock<Vec<PresetInfo>> = OnceLock::new();
     CACHE
@@ -26,30 +62,7 @@ fn all_presets() -> &'static [PresetInfo] {
             let Ok(text) = String::from_utf8(bytes) else {
                 return Vec::new();
             };
-            let leaked: &'static str = Box::leak(text.into_boxed_str());
-            let mut out = Vec::with_capacity(40);
-            for block in leaked.split("=== PRESET ") {
-                if block.is_empty() {
-                    continue;
-                }
-                let Some((header, rest)) = block.split_once(" ===\n") else {
-                    continue;
-                };
-                let Some((id, category)) = header.split_once(" | ") else {
-                    continue;
-                };
-                let Some((summary, dsl_raw)) = rest.split_once("\n---\n") else {
-                    continue;
-                };
-                let dsl = dsl_raw.strip_suffix('\n').unwrap_or(dsl_raw);
-                out.push(PresetInfo {
-                    id,
-                    category,
-                    summary,
-                    dsl,
-                });
-            }
-            out
+            parse_presets_normalized(text)
         })
         .as_slice()
 }
@@ -123,7 +136,14 @@ pub fn find_preset(name: &str) -> Option<&'static PresetInfo> {
 pub fn preset_extended_channels(p: &PresetInfo) -> Vec<&'static str> {
     let mut out = Vec::new();
     let tail = p.dsl.split("output {").nth(1).unwrap_or("");
-    for ch in ["clearcoat", "subsurface", "emissive", "anisotropy", "bent_normal"] {
+    for ch in [
+        "clearcoat",
+        "subsurface",
+        "emissive",
+        "anisotropy",
+        "bent_normal",
+        "opacity",
+    ] {
         if tail.contains(&format!("{ch}:")) {
             out.push(ch);
         }
@@ -742,5 +762,24 @@ mod tests {
         assert!((emitted.sat_scale - 1.0).abs() < 0.1);
         assert!(emitted.light_offset.abs() < 0.05);
         assert!(crate::dsl::parse_rgm(&emitted.rgm_source).is_ok());
+    }
+
+    #[test]
+    fn test_presets_catalog_parser_crlf_resilience_all_40_presets() {
+        let raw_bytes = miniz_oxide::inflate::decompress_to_vec_zlib(PRESETS_ZLIB).unwrap();
+        let raw_lf = String::from_utf8(raw_bytes).unwrap();
+        assert!(!raw_lf.contains('\r'), "build.rs presets.zlib must store canonical LF");
+
+        // Simulate a Windows git autocrlf checkout by converting every LF to CRLF
+        let crlf_text = raw_lf.replace('\n', "\r\n");
+        let parsed = parse_presets_normalized(crlf_text);
+        assert_eq!(parsed.len(), 40, "CRLF catalog must parse all 40 presets");
+        for (a, b) in parsed.iter().zip(PRESETS.iter()) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.category, b.category);
+            assert_eq!(a.summary, b.summary);
+            assert_eq!(a.dsl, b.dsl);
+            assert!(!a.id.contains('\r') && !a.summary.contains('\r') && !a.dsl.contains('\r'));
+        }
     }
 }

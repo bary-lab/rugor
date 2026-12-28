@@ -233,6 +233,8 @@ pub struct PbrMaps {
     pub anisotropy: Option<ScalarBuf>,
     /// Optional linear subsurface scattering / thickness weight map [0, 1] (marble, jade, wax, foliage, ceramics).
     pub subsurface: Option<ScalarBuf>,
+    /// Optional linear alpha / cutout opacity mask [0, 1] (`0.0` = transparent hole, `1.0` = solid).
+    pub opacity: Option<ScalarBuf>,
     /// Execution backend name ("gpu-metal", "gpu-vulkan", "cpu-simd", etc.)
     pub backend: String,
     /// Total synthesis time (compute + readback) in milliseconds.

@@ -98,6 +98,7 @@ mod inner {
         st_bn: Option<wgpu::Buffer>,
         st_aniso: Option<wgpu::Buffer>,
         st_sss: Option<wgpu::Buffer>,
+        st_op: Option<wgpu::Buffer>,
     }
 
     struct GpuContext {
@@ -423,6 +424,9 @@ mod inner {
         if let Some(ref sss) = graph.output.subsurface {
             out_ids.insert(sss.as_str());
         }
+        if let Some(ref op) = graph.output.opacity {
+            out_ids.insert(op.as_str());
+        }
 
         let mut last_use: HashMap<&str, usize> = HashMap::new();
         for (step, &node_idx) in active_indices.iter().enumerate() {
@@ -553,6 +557,10 @@ mod inner {
             Some(ref id) => Some(ensure_scalar(id, &slots, &mut pool, &mut steps)?),
             None => None,
         };
+        let op_s = match graph.output.opacity {
+            Some(ref id) => Some(ensure_scalar(id, &slots, &mut pool, &mut steps)?),
+            None => None,
+        };
 
         // Pack (roughness, metallic, ao) into one compact f16 RGBA buffer for fast 4K readback!
         let rma_c = pool.alloc_c();
@@ -620,6 +628,7 @@ mod inner {
                 st_bn: None,
                 st_aniso: None,
                 st_sss: None,
+                st_op: None,
             });
         }
         let cached = cache_guard
@@ -639,6 +648,9 @@ mod inner {
         }
         if sss_s.is_some() && cached.st_sss.is_none() {
             cached.st_sss = Some(mk_staging("st-subsurface", s_bytes));
+        }
+        if op_s.is_some() && cached.st_op.is_none() {
+            cached.st_op = Some(mk_staging("st-opacity", s_bytes));
         }
         while cached.s_bufs.len() < pool.scalar_total {
             let i = cached.s_bufs.len();
@@ -673,6 +685,7 @@ mod inner {
         let st_bn = cached.st_bn.as_ref();
         let st_aniso = cached.st_aniso.as_ref();
         let st_sss = cached.st_sss.as_ref();
+        let st_op = cached.st_op.as_ref();
 
         // Pack all dispatch uniforms into ONE contiguous buffer
         let dispatch_count = steps
@@ -1008,6 +1021,9 @@ mod inner {
         if let (Some(ss_i), Some(buf)) = (sss_s, st_sss) {
             encoder.copy_buffer_to_buffer(&s_bufs[ss_i], 0, buf, 0, s_bytes);
         }
+        if let (Some(op_i), Some(buf)) = (op_s, st_op) {
+            encoder.copy_buffer_to_buffer(&s_bufs[op_i], 0, buf, 0, s_bytes);
+        }
 
         ctx.queue.submit(std::iter::once(encoder.finish()));
 
@@ -1021,6 +1037,7 @@ mod inner {
         let sl_bn = bn_c.and_then(|_| st_bn.map(|b| b.slice(..)));
         let sl_an = an_s.and_then(|_| st_aniso.map(|b| b.slice(..)));
         let sl_sss = sss_s.and_then(|_| st_sss.map(|b| b.slice(..)));
+        let sl_op = op_s.and_then(|_| st_op.map(|b| b.slice(..)));
 
         sl_alb.map_async(wgpu::MapMode::Read, |_| {});
         sl_nrm.map_async(wgpu::MapMode::Read, |_| {});
@@ -1039,6 +1056,9 @@ mod inner {
             sl.map_async(wgpu::MapMode::Read, |_| {});
         }
         if let Some(ref sl) = sl_sss {
+            sl.map_async(wgpu::MapMode::Read, |_| {});
+        }
+        if let Some(ref sl) = sl_op {
             sl.map_async(wgpu::MapMode::Read, |_| {});
         }
 
@@ -1094,6 +1114,13 @@ mod inner {
             ),
             None => None,
         };
+        let v_op = match sl_op {
+            Some(ref sl) => Some(
+                sl.get_mapped_range()
+                    .map_err(|e| format!("map opacity failed: {e}"))?,
+            ),
+            None => None,
+        };
 
         let n_px = (w as usize) * (h as usize);
         let (albedo_data, normal_data, (rough_data, metal_data, ao_data), height_data) =
@@ -1135,6 +1162,11 @@ mod inner {
             height: h,
             data: le_bytes_to_f32_vec(buf, n_px),
         });
+        let opacity = v_op.as_ref().map(|buf| ScalarBuf {
+            width: w,
+            height: h,
+            data: le_bytes_to_f32_vec(buf, n_px),
+        });
 
         drop(v_alb);
         drop(v_nrm);
@@ -1145,6 +1177,7 @@ mod inner {
         drop(v_bn);
         drop(v_an);
         drop(v_sss);
+        drop(v_op);
         st_alb.unmap();
         st_nrm.unmap();
         st_rma.unmap();
@@ -1171,6 +1204,11 @@ mod inner {
         }
         if sss_s.is_some()
             && let Some(buf) = st_sss
+        {
+            buf.unmap();
+        }
+        if op_s.is_some()
+            && let Some(buf) = st_op
         {
             buf.unmap();
         }
@@ -1215,6 +1253,7 @@ mod inner {
             bent_normal,
             anisotropy,
             subsurface,
+            opacity,
             backend: ctx.backend_name.clone(),
             compute_ms: t0.elapsed().as_secs_f64() * 1000.0,
             kernel_ms,

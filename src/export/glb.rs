@@ -3,7 +3,7 @@
 //! - Embeds PNG textures: `baseColorTexture` (sRGB), `normalTexture` (OpenGL +Y), and shared `ORM` texture (`occlusionTexture` R + `metallicRoughnessTexture` G/B).
 //! - Strictly Khronos glTF 2.0 conformant (4-byte chunk alignment, exact accessor min/max, REPEAT sampler), verified directly with Blender and `bary`.
 
-use crate::export::png::encode_rgb8;
+use crate::export::png::{encode_rgb8, encode_rgba8};
 use crate::image::{f32_to_u8, linear_to_srgb, NormalFormat, PbrMaps};
 use crate::json::JsonValue;
 use std::f32::consts::{PI, TAU};
@@ -86,16 +86,43 @@ pub fn encode_glb_material_sphere(maps: &PbrMaps, max_tex_res: u32) -> Vec<u8> {
         }
     }
 
-    // 2. Encode embedded PNG textures (baseColor sRGB, normal OpenGL +Y, ORM)
-    let (tw, th, alb_rgb) = downsample_rgb8(maps.width, maps.height_px, max_tex_res, |i| {
-        let c = maps.albedo.data[i];
-        [
-            f32_to_u8(linear_to_srgb(c[0])),
-            f32_to_u8(linear_to_srgb(c[1])),
-            f32_to_u8(linear_to_srgb(c[2])),
-        ]
-    });
-    let alb_png = encode_rgb8(tw, th, &alb_rgb);
+    // 2. Encode embedded PNG textures (baseColor sRGB or sRGB+Alpha when opacity present, normal OpenGL +Y, ORM)
+    let (tw, th, alb_png) = if let Some(ref op) = maps.opacity {
+        let max_dim = maps.width.max(maps.height_px).max(1);
+        let (out_w, out_h) = if max_dim > max_tex_res {
+            let scale = max_tex_res as f64 / max_dim as f64;
+            (
+                ((maps.width as f64 * scale).round() as u32).max(1),
+                ((maps.height_px as f64 * scale).round() as u32).max(1),
+            )
+        } else {
+            (maps.width, maps.height_px)
+        };
+        let mut rgba = Vec::with_capacity((out_w as usize) * (out_h as usize) * 4);
+        for y in 0..out_h {
+            let sy = ((y as u64 * maps.height_px as u64) / out_h as u64) as usize;
+            for x in 0..out_w {
+                let sx = ((x as u64 * maps.width as u64) / out_w as u64) as usize;
+                let idx = sy * maps.width as usize + sx;
+                let c = maps.albedo.data[idx];
+                rgba.push(f32_to_u8(linear_to_srgb(c[0])));
+                rgba.push(f32_to_u8(linear_to_srgb(c[1])));
+                rgba.push(f32_to_u8(linear_to_srgb(c[2])));
+                rgba.push(f32_to_u8(op.data[idx]));
+            }
+        }
+        (out_w, out_h, encode_rgba8(out_w, out_h, &rgba))
+    } else {
+        let (out_w, out_h, alb_rgb) = downsample_rgb8(maps.width, maps.height_px, max_tex_res, |i| {
+            let c = maps.albedo.data[i];
+            [
+                f32_to_u8(linear_to_srgb(c[0])),
+                f32_to_u8(linear_to_srgb(c[1])),
+                f32_to_u8(linear_to_srgb(c[2])),
+            ]
+        });
+        (out_w, out_h, encode_rgb8(out_w, out_h, &alb_rgb))
+    };
 
     // glTF 2.0 mandates OpenGL (+Y) normal convention — flip G automatically if material was authored DirectX!
     let flip_y = maps.normal_format == NormalFormat::DirectX;
@@ -324,6 +351,12 @@ pub fn encode_glb_material_sphere(maps: &PbrMaps, max_tex_res: u32) -> Vec<u8> {
         ),
     ];
 
+    if maps.opacity.is_some() {
+        mat_entries.push(("alphaMode", JsonValue::s("MASK")));
+        mat_entries.push(("alphaCutoff", JsonValue::n(0.5)));
+        mat_entries.push(("doubleSided", JsonValue::b(true)));
+    }
+
     if let Some(ti) = emi_tex_idx {
         mat_entries.push((
             "emissiveTexture",
@@ -527,6 +560,7 @@ mod tests {
             bent_normal: None,
             anisotropy: None,
             subsurface: None,
+            opacity: None,
             backend: "cpu-simd".to_string(),
             compute_ms: 1.0,
             kernel_ms: 1.0,
@@ -632,5 +666,33 @@ mod tests {
             let dec = crate::export::png::decode_png(png_slice).expect("valid embedded PNG in GLB");
             assert_eq!((dec.width, dec.height), (32, 32));
         }
+    }
+
+    #[test]
+    fn test_glb_opacity_channel_sets_alpha_mode_mask_and_rgba_basecolor() {
+        let mut m = sample_maps(false, NormalFormat::OpenGl, 16, 16);
+        let mut op = ScalarBuf::new(16, 16, 1.0);
+        for y in 0..16usize {
+            for x in 0..8usize {
+                op.data[y * 16 + x] = 0.0; // left half transparent hole
+            }
+        }
+        m.opacity = Some(op);
+        let glb = encode_glb_material_sphere(&m, 16);
+        let doc = parse_glb_json(&glb);
+        let mat = &doc.get("materials").unwrap().as_array().unwrap()[0];
+        assert_eq!(mat.get("alphaMode").unwrap().as_str(), Some("MASK"));
+        assert_eq!(mat.get("alphaCutoff").unwrap().as_f64(), Some(0.5));
+        assert_eq!(mat.get("doubleSided").unwrap().as_bool(), Some(true));
+
+        // Decode embedded baseColorTexture PNG and check exact alpha = 0 on left, 1 on right
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let bin_start = 20 + json_len + 8;
+        let bv = &doc.get("bufferViews").unwrap().as_array().unwrap()[5];
+        let off = bv.get("byteOffset").unwrap().as_u64().unwrap() as usize;
+        let len = bv.get("byteLength").unwrap().as_u64().unwrap() as usize;
+        let dec = crate::export::png::decode_png(&glb[bin_start + off..bin_start + off + len]).unwrap();
+        assert_eq!(dec.rgba[0][3], 0.0, "hole pixel must have alpha == 0.0");
+        assert_eq!(dec.rgba[15][3], 1.0, "solid pixel must have alpha == 1.0");
     }
 }

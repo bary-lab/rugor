@@ -206,6 +206,13 @@ pub fn encode_usda(maps: &PbrMaps, ext: &str) -> String {
             "                custom float inputs:subsurface.connect = <{mat_path}/TexSubsurface.outputs:r>"
         );
     }
+    if maps.opacity.is_some() {
+        let _ = writeln!(
+            out,
+            "                float inputs:opacity.connect = <{mat_path}/TexOpacity.outputs:r>"
+        );
+        out.push_str("                float inputs:opacityThreshold = 0.5\n");
+    }
     out.push_str("                int inputs:useSpecularWorkflow = 0\n");
     out.push_str("                token outputs:surface\n");
     out.push_str("            }\n\n");
@@ -267,6 +274,9 @@ pub fn encode_usda(maps: &PbrMaps, ext: &str) -> String {
     if maps.subsurface.is_some() {
         write_tex(&mut out, "TexSubsurface", "subsurface", "raw", "(0, 0, 0, 1)", false, false);
     }
+    if maps.opacity.is_some() {
+        write_tex(&mut out, "TexOpacity", "opacity", "raw", "(1, 1, 1, 1)", false, false);
+    }
 
     out.push_str("        }\n");
     out.push_str("    }\n");
@@ -309,6 +319,11 @@ mod tests {
             },
             subsurface: if extended {
                 Some(ScalarBuf::new(64, 64, 0.5))
+            } else {
+                None
+            },
+            opacity: if extended {
+                Some(ScalarBuf::new(64, 64, 0.8))
             } else {
                 None
             },
@@ -426,5 +441,19 @@ mod tests {
                 "{raw_shader} must connect st to PrimvarReader"
             );
         }
+    }
+
+    #[test]
+    fn test_usda_opacity_cutout_bindings() {
+        let usda_ext = export_usda(&dummy_maps(true));
+        assert_balanced_delimiters(&usda_ext);
+        assert!(usda_ext.contains("float inputs:opacity.connect = </RugorMaterialPreview/Looks/brushed_titanium/TexOpacity.outputs:r>"));
+        assert!(usda_ext.contains("float inputs:opacityThreshold = 0.5"));
+        assert!(usda_ext.contains("def Shader \"TexOpacity\""));
+        assert!(usda_ext.contains("@./brushed_titanium_opacity.png@"));
+
+        let usda_base = export_usda(&dummy_maps(false));
+        assert!(!usda_base.contains("inputs:opacityThreshold"));
+        assert!(!usda_base.contains("TexOpacity"));
     }
 }

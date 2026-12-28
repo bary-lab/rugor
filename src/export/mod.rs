@@ -606,6 +606,7 @@ pub fn export_pbr_maps(
 
     enum EncodeTask<'a> {
         Srgb(&'a ColorBuf),
+        SrgbAlpha(&'a ColorBuf, &'a [f32]),
         Gray8(&'a [f32]),
         Gray16(&'a [f32]),
         Normal(NormalFormat),
@@ -627,6 +628,16 @@ pub fn export_pbr_maps(
                     rgb.push(f32_to_u8(linear_to_srgb(p[2])));
                 }
                 png::encode_rgb8(w, h, &rgb)
+            }
+            EncodeTask::SrgbAlpha(buf, alpha) => {
+                let mut rgba = Vec::with_capacity(n * 4);
+                for (p, &a) in buf.data.iter().zip(alpha.iter()) {
+                    rgba.push(f32_to_u8(linear_to_srgb(p[0])));
+                    rgba.push(f32_to_u8(linear_to_srgb(p[1])));
+                    rgba.push(f32_to_u8(linear_to_srgb(p[2])));
+                    rgba.push(f32_to_u8(a));
+                }
+                png::encode_rgba8(w, h, &rgba)
             }
             EncodeTask::Gray8(data) => {
                 let gray: Vec<u8> = data.iter().map(|&v| f32_to_u8(v)).collect();
@@ -693,8 +704,12 @@ pub fn export_pbr_maps(
         let want_unity_mask = opts.orm && opts.pack.want_unity();
         let want_godot_gl_nrm = opts.pack.want_godot_gl_normal();
 
+        let alb_task = match maps.opacity {
+            Some(ref op) => EncodeTask::SrgbAlpha(&maps.albedo, &op.data),
+            None => EncodeTask::Srgb(&maps.albedo),
+        };
         let mut jobs: Vec<(Vec<PathBuf>, EncodeTask<'_>)> = vec![
-            mk_job("albedo.png", EncodeTask::Srgb(&maps.albedo)),
+            mk_job("albedo.png", alb_task),
             mk_job("normal.png", EncodeTask::Normal(out_normal_fmt)),
             mk_job("roughness.png", EncodeTask::Gray8(&maps.roughness.data)),
             mk_job("metallic.png", EncodeTask::Gray8(&maps.metallic.data)),
@@ -737,6 +752,9 @@ pub fn export_pbr_maps(
         if let Some(ref sss) = maps.subsurface {
             jobs.push(mk_job("subsurface.png", EncodeTask::Gray8(&sss.data)));
         }
+        if let Some(ref op) = maps.opacity {
+            jobs.push(mk_job("opacity.png", EncodeTask::Gray8(&op.data)));
+        }
         run_jobs(jobs, &mut files)?;
     }
 
@@ -763,6 +781,9 @@ pub fn export_pbr_maps(
         }
         if let Some(ref sss) = maps.subsurface {
             jobs.push(mk_job("subsurface.exr", EncodeTask::ExrScalar(&sss.data)));
+        }
+        if let Some(ref op) = maps.opacity {
+            jobs.push(mk_job("opacity.exr", EncodeTask::ExrScalar(&op.data)));
         }
         run_jobs(jobs, &mut files)?;
     }
@@ -837,6 +858,18 @@ pub fn export_pbr_maps(
     if opts.engine.has_threejs() {
         let p = out_dir.join(format!("{prefix}_threejs.mjs"));
         fs::write(&p, engine::encode_threejs_mjs(maps).as_bytes())
+            .map_err(|e| format!("write {} failed: {e}", p.display()))?;
+        files.push(p);
+    }
+    if opts.engine.has_unreal() {
+        let p = out_dir.join(format!("{prefix}_unreal.py"));
+        fs::write(&p, engine::encode_unreal_py(maps).as_bytes())
+            .map_err(|e| format!("write {} failed: {e}", p.display()))?;
+        files.push(p);
+    }
+    if opts.engine.has_blender() {
+        let p = out_dir.join(format!("{prefix}_blender.py"));
+        fs::write(&p, engine::encode_blender_py(maps).as_bytes())
             .map_err(|e| format!("write {} failed: {e}", p.display()))?;
         files.push(p);
     }
@@ -923,6 +956,7 @@ pub fn export_pbr_maps(
         ("has_bent_normal", JsonValue::b(maps.bent_normal.is_some())),
         ("has_anisotropy", JsonValue::b(maps.anisotropy.is_some())),
         ("has_subsurface", JsonValue::b(maps.subsurface.is_some())),
+        ("has_opacity", JsonValue::b(maps.opacity.is_some())),
         ("backend", JsonValue::s(maps.backend.clone())),
         ("compute_ms", JsonValue::n((maps.compute_ms * 100.0).round() / 100.0)),
         (
@@ -1239,6 +1273,7 @@ mod tests {
             bent_normal: None,
             anisotropy: None,
             subsurface: None,
+            opacity: None,
             backend: "cpu-simd".to_string(),
             compute_ms: 0.1,
             kernel_ms: 0.1,
@@ -1305,6 +1340,7 @@ mod tests {
             bent_normal: None,
             anisotropy: None,
             subsurface: None,
+            opacity: None,
             backend: "cpu-simd".to_string(),
             compute_ms: 0.1,
             kernel_ms: 0.1,
@@ -1379,6 +1415,7 @@ mod tests {
             bent_normal: None,
             anisotropy: None,
             subsurface: None,
+            opacity: None,
             backend: "cpu-simd".to_string(),
             compute_ms: 0.1,
             kernel_ms: 0.1,

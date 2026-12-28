@@ -47,6 +47,7 @@ pub fn synthesize_and_audit_json(dsl: &str, res: u32) -> Result<String, String> 
         ("has_bent_normal", JsonValue::b(maps.bent_normal.is_some())),
         ("has_anisotropy", JsonValue::b(maps.anisotropy.is_some())),
         ("has_subsurface", JsonValue::b(maps.subsurface.is_some())),
+        ("has_opacity", JsonValue::b(maps.opacity.is_some())),
         ("audit", audit.to_json()),
     ]);
     Ok(obj.to_json_pretty())
@@ -905,6 +906,10 @@ mod tests {
         assert!(mat.starts_with("%YAML 1.1") && mat.contains("_MaskMap") && mat.contains("_EmissionMap"));
         let js = export_engine_material_str(dsl_a, 64, "threejs").unwrap();
         assert!(js.contains("MeshPhysicalMaterial") && js.contains("emissiveMap"));
+        let ue = export_engine_material_str(dsl_a, 64, "unreal").unwrap();
+        assert!(ue.contains("import unreal") && ue.contains("MaterialInstanceConstant"));
+        let bl = export_engine_material_str(dsl_a, 64, "blender").unwrap();
+        assert!(bl.contains("import bpy") && bl.contains("BSDF_PRINCIPLED") && bl.contains("Emission Color"));
         assert!(export_engine_material_str(dsl_a, 64, "unknown").is_err());
 
         let same_hm = diff_dsl_heatmap_png_bytes(dsl_a, dsl_a, 64).unwrap();
@@ -914,5 +919,48 @@ mod tests {
         let diff_hm = diff_dsl_heatmap_png_bytes(dsl_a, dsl_b, 64).unwrap();
         let diff_dec = png::decode_png(&diff_hm).unwrap();
         assert!(diff_dec.rgba.iter().any(|p| p[0] > 0.5 || p[1] > 0.5));
+    }
+
+    #[test]
+    fn test_wasm_api_opacity_channel_glb_usda_mtlx_and_ir() {
+        let dsl = r#"material "wasm_cutout_mesh" {
+  res: 64
+  dots = halftone(cells=6, shape=circle, softness=0.04)
+  mask = invert(src=dots)
+  alb = color(#9aa4b0)
+  n = height_to_normal(src=mask, strength=2.0)
+  r = constant(0.32)
+  m = constant(0.88)
+  ao = constant(0.95)
+  output {
+    albedo: alb
+    normal: n
+    roughness: r
+    metallic: m
+    height: mask
+    ao: ao
+    opacity: mask
+  }
+}"#;
+        let synth = parse_json(&synthesize_and_audit_json(dsl, 64).unwrap()).unwrap();
+        assert_eq!(synth.get("has_opacity").unwrap().as_bool(), Some(true));
+
+        let ir = dsl_to_ir_json(dsl).unwrap();
+        let back = ir_json_to_dsl(&ir).unwrap();
+        assert!(back.contains("opacity: mask"));
+
+        let glb = export_glb_bytes(dsl, 64, 64).unwrap();
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let glb_json = std::str::from_utf8(&glb[20..20 + json_len]).unwrap();
+        assert!(glb_json.contains("\"alphaMode\":\"MASK\"") || glb_json.contains("\"alphaMode\": \"MASK\""));
+
+        let usda = export_usda_string(dsl, 64).unwrap();
+        assert!(usda.contains("inputs:opacity.connect") && usda.contains("inputs:opacityThreshold = 0.5"));
+
+        let mtlx = export_mtlx_string(dsl, 64).unwrap();
+        assert!(mtlx.contains("geometry_opacity") && mtlx.contains("out_opacity_c3"));
+
+        let bl = export_engine_material_str(dsl, 64, "blender").unwrap();
+        assert!(bl.contains("bsdf.inputs['Alpha']") && bl.contains("mat.blend_method = 'CLIP'"));
     }
 }

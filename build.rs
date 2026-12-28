@@ -8,8 +8,10 @@ use std::path::Path;
 
 fn main() {
     println!("cargo:rerun-if-changed=src/presets_data.txt");
-    let raw = fs::read("src/presets_data.txt").expect("read src/presets_data.txt");
-    let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 9);
+    let raw = fs::read_to_string("src/presets_data.txt").expect("read src/presets_data.txt");
+    // Normalize Windows CRLF checkouts to canonical LF so presets.zlib is byte-identical on all OSes.
+    let normalized = raw.replace("\r\n", "\n");
+    let compressed = miniz_oxide::deflate::compress_to_vec_zlib(normalized.as_bytes(), 9);
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR not set");
     let dst = Path::new(&out_dir).join("presets.zlib");
     fs::write(dst, compressed).expect("write presets.zlib");

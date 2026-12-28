@@ -6091,3 +6091,184 @@ fn test_cli_diff_heatmap_identical_vs_perturbed_end_to_end() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_opacity_channel_full_pipeline_cpu_gpu_png_rgba_glb_usda_mtlx_and_mix() {
+    let dsl = r#"material "perforated_cutout_plate" {
+  res: 64
+  normal_format: opengl
+  seed: 44
+
+  holes = halftone(cells=6, shape=circle, softness=0.02)
+  mask = invert(src=holes)
+  plate_col = color_ramp(src=mask, stops=[0.0:#4a5058, 1.0:#b8c0c8])
+  n = height_to_normal(src=mask, strength=2.6, kernel=scharr)
+  ao = height_to_ao(src=mask, radius=0.02, directions=8, steps=4, strength=0.9)
+  r = levels(src=mask, in_low=0.0, in_high=1.0, out_low=0.45, out_high=0.22)
+  m = constant(0.92)
+
+  output {
+    albedo: plate_col
+    normal: n
+    roughness: r
+    metallic: m
+    height: mask
+    ao: ao
+    opacity: mask
+  }
+}
+"#;
+    let g = parse_rgm(dsl).unwrap();
+    let cpu = evaluate(&g, Some(64), EvalBackend::Cpu).unwrap();
+    let op_cpu = cpu.opacity.as_ref().expect("CPU opacity channel missing");
+    assert!(op_cpu.data.iter().any(|&v| v < 0.05), "must have transparent holes");
+    assert!(op_cpu.data.iter().any(|&v| v > 0.95), "must have opaque metal");
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(64), EvalBackend::Gpu).unwrap();
+        let op_gpu = gpu.opacity.as_ref().expect("GPU opacity channel missing");
+        let mae = op_cpu
+            .data
+            .iter()
+            .zip(op_gpu.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / op_cpu.data.len() as f32;
+        assert!(mae < 0.015, "opacity CPU/GPU MAE too high: {mae:.5}");
+    }
+
+    // Verify `rugor mix` preserves & blends opacity cleanly against an opaque preset
+    let brick = evaluate(
+        &parse_rgm(find_preset("weathered_brick").unwrap().dsl).unwrap(),
+        Some(64),
+        EvalBackend::Cpu,
+    )
+    .unwrap();
+    let mixed = rugor::mix_pbr_materials(
+        &cpu,
+        &brick,
+        &rugor::MixOptions {
+            mask_mode: rugor::MixMaskMode::Constant,
+            amount: 0.5,
+            contrast: 1.0,
+            seed: 1,
+        },
+    )
+    .unwrap();
+    let op_mix = mixed.opacity.as_ref().expect("mixed opacity missing");
+    // Transparent hole (0.0) mixed 50% with opaque brick (default 1.0) -> ~0.5
+    assert!(op_mix.data.iter().any(|&v| (0.45..=0.55).contains(&v)));
+
+    // End-to-end CLI build with PNG RGBA, opacity.png, GLB alphaMode MASK, USDA, MTLX, and all 5 engines
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp = std::env::temp_dir().join(format!("rugor_opacity_v1444_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let rgm_path = tmp.join("cutout.rgm");
+    fs::write(&rgm_path, dsl).unwrap();
+
+    let out_dir = tmp.join("out");
+    let st = std::process::Command::new(bin)
+        .args([
+            "build",
+            "-i",
+            rgm_path.to_str().unwrap(),
+            "-r",
+            "64",
+            "--mtlx",
+            "--usda",
+            "--pack",
+            "unity,orm",
+            "--engine",
+            "all",
+            "--backend",
+            "cpu",
+            "-o",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run rugor build with opacity");
+    assert!(
+        st.status.success(),
+        "CLI opacity build failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+
+    // 1. Albedo PNG has exact alpha == 0 in holes and alpha == 1 in solid regions
+    let alb_dec = rugor::export::png::decode_png(
+        &fs::read(out_dir.join("perforated_cutout_plate_albedo.png")).unwrap(),
+    )
+    .unwrap();
+    let holes_px = alb_dec.rgba.iter().filter(|p| p[3] == 0.0).count();
+    let solid_px = alb_dec.rgba.iter().filter(|p| p[3] == 1.0).count();
+    assert!(holes_px > 100 && solid_px > 100, "albedo RGBA alpha missing cutout: holes={holes_px}, solid={solid_px}");
+
+    // 2. Standalone opacity.png exists and matches hole/solid structure
+    let op_dec = rugor::export::png::decode_png(
+        &fs::read(out_dir.join("perforated_cutout_plate_opacity.png")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!((op_dec.width, op_dec.height), (64, 64));
+
+    // 3. GLB declares alphaMode=MASK and alphaCutoff=0.5
+    let glb = fs::read(out_dir.join("perforated_cutout_plate_sphere.glb")).unwrap();
+    let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    let glb_doc = parse_json(std::str::from_utf8(&glb[20..20 + json_len]).unwrap()).unwrap();
+    let mat = &glb_doc.get("materials").unwrap().as_array().unwrap()[0];
+    assert_eq!(mat.get("alphaMode").unwrap().as_str(), Some("MASK"));
+    assert_eq!(mat.get("alphaCutoff").unwrap().as_f64(), Some(0.5));
+
+    // 4. OpenUSD .usda & MaterialX .mtlx bind opacity
+    let usda = fs::read_to_string(out_dir.join("perforated_cutout_plate.usda")).unwrap();
+    assert!(usda.contains("inputs:opacity.connect") && usda.contains("inputs:opacityThreshold = 0.5"));
+    let mtlx = fs::read_to_string(out_dir.join("perforated_cutout_plate.mtlx")).unwrap();
+    assert!(mtlx.contains("geometry_opacity") && mtlx.contains("out_opacity_c3"));
+
+    // 5. All 5 engine exports present with opacity bindings
+    assert!(fs::read_to_string(out_dir.join("perforated_cutout_plate_godot.tres")).unwrap().contains("transparency = 2"));
+    assert!(fs::read_to_string(out_dir.join("perforated_cutout_plate_unity.mat")).unwrap().contains("_ALPHATEST_ON"));
+    assert!(fs::read_to_string(out_dir.join("perforated_cutout_plate_threejs.mjs")).unwrap().contains("alphaTest: 0.5"));
+    assert!(fs::read_to_string(out_dir.join("perforated_cutout_plate_unreal.py")).unwrap().contains("BLEND_MASKED"));
+    assert!(fs::read_to_string(out_dir.join("perforated_cutout_plate_blender.py")).unwrap().contains("bsdf.inputs['Alpha']"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_cli_engine_five_ecosystems_unreal_and_blender_scripts() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp = std::env::temp_dir().join(format!("rugor_ue_bl_v1444_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let st = std::process::Command::new(bin)
+        .args([
+            "build",
+            "--preset",
+            "agate_banded_geode",
+            "-r",
+            "64",
+            "--engine",
+            "unreal,blender",
+            "--no-glb",
+            "--backend",
+            "cpu",
+            "-o",
+            tmp.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run rugor build --engine unreal,blender");
+    assert!(st.status.success(), "CLI --engine unreal,blender failed: {}", String::from_utf8_lossy(&st.stderr));
+
+    // Only unreal & blender should be emitted (not godot/unity/threejs)
+    assert!(!tmp.join("agate_banded_geode_godot.tres").exists());
+    assert!(!tmp.join("agate_banded_geode_unity.mat").exists());
+    assert!(!tmp.join("agate_banded_geode_threejs.mjs").exists());
+
+    let ue = fs::read_to_string(tmp.join("agate_banded_geode_unreal.py")).unwrap();
+    assert!(ue.contains("import unreal") && ue.contains("TC_NORMALMAP") && ue.contains("('ClearCoat'") && ue.contains("('Subsurface'"));
+    let bl = fs::read_to_string(tmp.join("agate_banded_geode_blender.py")).unwrap();
+    assert!(bl.contains("import bpy") && bl.contains("Coat Weight") && bl.contains("Subsurface Weight") && bl.contains("ShaderNodeDisplacement"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}

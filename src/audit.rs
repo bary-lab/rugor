@@ -268,6 +268,9 @@ pub fn audit_pbr_maps(maps: &PbrMaps) -> AuditReport {
     if let Some(ref sss) = maps.subsurface {
         channel_seams.push(("subsurface", scalar_seam_metrics(sss)));
     }
+    if let Some(ref op) = maps.opacity {
+        channel_seams.push(("opacity", scalar_seam_metrics(op)));
+    }
     let mut seam_mse_max = 0.0f64;
     let mut seam_ratio_max = 1.0f64;
     for (ch, (mse, ratio)) in channel_seams {
@@ -519,6 +522,10 @@ pub fn autofix_graph(
                 Some(r) => r,
                 None => continue,
             },
+            "opacity" => match fixed.output.opacity.clone() {
+                Some(r) => r,
+                None => continue,
+            },
             _ => continue,
         };
         fixed.nodes.push(NodeDef {
@@ -541,6 +548,7 @@ pub fn autofix_graph(
             "bent_normal" => fixed.output.bent_normal = Some(fix_id.clone()),
             "anisotropy" => fixed.output.anisotropy = Some(fix_id.clone()),
             "subsurface" => fixed.output.subsurface = Some(fix_id.clone()),
+            "opacity" => fixed.output.opacity = Some(fix_id.clone()),
             _ => {}
         }
         patches.push(format!(
@@ -740,6 +748,9 @@ pub fn diff_pbr_maps(old: &PbrMaps, new: &PbrMaps) -> VisualDiff {
     }
     if let (Some(a), Some(b)) = (&old.subsurface, &new.subsurface) {
         channels.push(scalar_delta("subsurface", a, b));
+    }
+    if let (Some(a), Some(b)) = (&old.opacity, &new.opacity) {
+        channels.push(scalar_delta("opacity", a, b));
     }
     VisualDiff {
         width: new.width,
@@ -1043,6 +1054,9 @@ pub fn analyze_pbr_histograms(maps: &PbrMaps) -> MaterialHistogramReport {
     }
     if let Some(ref sss) = maps.subsurface {
         channels.push(compute_scalar_histogram("subsurface", &sss.data));
+    }
+    if let Some(ref op) = maps.opacity {
+        channels.push(compute_scalar_histogram("opacity", &op.data));
     }
 
     let warnings: Vec<String> = channels
@@ -1521,6 +1535,7 @@ mod tests {
             bent_normal: None,
             anisotropy: None,
             subsurface: None,
+            opacity: None,
             backend: "cpu-simd".to_string(),
             compute_ms: 1.0,
             kernel_ms: 1.0,

@@ -79,6 +79,7 @@ pub struct PbrOutputRefs {
     pub bent_normal: Option<String>,
     pub anisotropy: Option<String>,
     pub subsurface: Option<String>,
+    pub opacity: Option<String>,
 }
 
 impl NodeDef {
@@ -189,6 +190,7 @@ impl MaterialGraph {
             ("bent_normal", self.output.bent_normal.as_deref()),
             ("anisotropy", self.output.anisotropy.as_deref()),
             ("subsurface", self.output.subsurface.as_deref()),
+            ("opacity", self.output.opacity.as_deref()),
         ] {
             if let Some(id) = opt
                 && find_idx(id).is_none()
@@ -300,6 +302,9 @@ impl MaterialGraph {
         if let Some(ref sss) = self.output.subsurface {
             let _ = writeln!(out, "    subsurface: {sss}");
         }
+        if let Some(ref op) = self.output.opacity {
+            let _ = writeln!(out, "    opacity: {op}");
+        }
         out.push_str("  }\n");
         out.push_str("}\n");
         out
@@ -399,6 +404,13 @@ impl MaterialGraph {
                         Some(v.to_string())
                     };
                 }
+                "opacity" | "alpha" | "cutout" => {
+                    self.output.opacity = if v.eq_ignore_ascii_case("none") {
+                        None
+                    } else {
+                        Some(v.to_string())
+                    };
+                }
                 _ => return Err(format!("unknown output channel '{ch}'")),
             }
             self.topo_order()?;
@@ -445,6 +457,9 @@ impl MaterialGraph {
         }
         if let Some(ref sss) = self.output.subsurface {
             stack.push(sss.clone());
+        }
+        if let Some(ref op) = self.output.opacity {
+            stack.push(op.clone());
         }
         while let Some(id) = stack.pop() {
             if live.insert(id.clone())
@@ -517,6 +532,9 @@ impl MaterialGraph {
         }
         if self.output.subsurface.is_some() {
             channels.push("subsurface".to_string());
+        }
+        if self.output.opacity.is_some() {
+            channels.push("opacity".to_string());
         }
 
         // Estimate working memory:
@@ -1053,6 +1071,7 @@ impl DslParser {
         let mut bent_normal = None;
         let mut anisotropy = None;
         let mut subsurface = None;
+        let mut opacity = None;
         let mut closed = false;
 
         while let Some(tok) = self.peek() {
@@ -1085,6 +1104,7 @@ impl DslParser {
                 "bent_normal" => bent_normal = Some(node_ref),
                 "anisotropy" => anisotropy = Some(node_ref),
                 "subsurface" | "sss" | "thickness" => subsurface = Some(node_ref),
+                "opacity" | "alpha" | "cutout" => opacity = Some(node_ref),
                 other => return Err(format!("unknown output channel '{other}'")),
             }
         }
@@ -1104,6 +1124,7 @@ impl DslParser {
             bent_normal,
             anisotropy,
             subsurface,
+            opacity,
         })
     }
 
@@ -1336,6 +1357,7 @@ pub fn diff_graphs(old: &MaterialGraph, new: &MaterialGraph) -> GraphDiff {
     cmp_opt("bent_normal", &old.output.bent_normal, &new.output.bent_normal, &mut output_changes);
     cmp_opt("anisotropy", &old.output.anisotropy, &new.output.anisotropy, &mut output_changes);
     cmp_opt("subsurface", &old.output.subsurface, &new.output.subsurface, &mut output_changes);
+    cmp_opt("opacity", &old.output.opacity, &new.output.opacity, &mut output_changes);
 
     let old_tokens = old.estimated_tokens();
     let new_tokens = new.estimated_tokens();
@@ -1559,6 +1581,9 @@ pub fn optimize_graph_cse(graph: &MaterialGraph) -> Result<(MaterialGraph, CseRe
     if let Some(ref mut sss) = optimized.output.subsurface {
         *sss = resolve_alias(sss, &alias);
     }
+    if let Some(ref mut op) = optimized.output.opacity {
+        *op = resolve_alias(op, &alias);
+    }
 
     let after_nodes = optimized.nodes.len();
     let cse_merged = merged_pairs.len();
@@ -1636,6 +1661,9 @@ fn output_channel_pairs(graph: &MaterialGraph) -> Vec<(&'static str, &str)> {
     }
     if let Some(ref sss) = graph.output.subsurface {
         pairs.push(("subsurface", sss.as_str()));
+    }
+    if let Some(ref op) = graph.output.opacity {
+        pairs.push(("opacity", op.as_str()));
     }
     pairs
 }
@@ -1921,6 +1949,9 @@ pub fn graph_to_ir_json(graph: &MaterialGraph) -> Result<String, String> {
     if let Some(ref sss) = graph.output.subsurface {
         outputs.push(("subsurface".to_string(), JsonValue::s(sss)));
     }
+    if let Some(ref op) = graph.output.opacity {
+        outputs.push(("opacity".to_string(), JsonValue::s(op)));
+    }
 
     let res_val = if graph.width == graph.height {
         JsonValue::u(graph.width as usize)
@@ -2053,6 +2084,7 @@ pub fn ir_json_to_graph(ir_json: &str) -> Result<MaterialGraph, String> {
         bent_normal: opt_out("bent_normal"),
         anisotropy: opt_out("anisotropy"),
         subsurface: opt_out("subsurface"),
+        opacity: opt_out("opacity"),
     };
 
     let graph = MaterialGraph {
@@ -2476,6 +2508,49 @@ output { ao: ao  height: h_mix  metallic: m  roughness: r  normal: n  albedo: al
             assert_eq!(g0.output.subsurface, g1.output.subsurface);
             assert_eq!(g0.output.anisotropy, g1.output.anisotropy);
             assert_eq!(g0.output.emissive, g1.output.emissive);
+            assert_eq!(g0.output.opacity, g1.output.opacity);
         }
+    }
+
+    #[test]
+    fn test_opacity_channel_dsl_fmt_ir_and_diff_roundtrip() {
+        let dsl = r#"material "cutout_grate" {
+  res: 64
+  h = halftone(cells=8, shape=circle, softness=0.05)
+  alb = color(#66707a)
+  n = height_to_normal(src=h, strength=2.0)
+  r = constant(0.35)
+  m = constant(0.9)
+  ao = constant(0.95)
+  output {
+    albedo: alb
+    normal: n
+    roughness: r
+    metallic: m
+    height: h
+    ao: ao
+    opacity: h
+  }
+}"#;
+        let g = parse_rgm(dsl).unwrap();
+        assert_eq!(g.output.opacity.as_deref(), Some("h"));
+        let stats = g.inspect_stats(None).unwrap();
+        assert!(stats.channels.contains(&"opacity".to_string()));
+
+        let f1 = format_graph(&g).unwrap();
+        let f2 = format_dsl(&f1, false).unwrap();
+        assert_eq!(f1, f2);
+        assert!(f1.contains("opacity: h"));
+
+        let ir = graph_to_ir_json(&g).unwrap();
+        assert!(ir.contains("\"opacity\""));
+        let g_back = ir_json_to_graph(&ir).unwrap();
+        assert_eq!(g_back.output.opacity.as_deref(), Some("h"));
+
+        let mut g_opaque = g.clone();
+        g_opaque.apply_patch("output.opacity", "none").unwrap();
+        assert!(g_opaque.output.opacity.is_none());
+        let diff = diff_graphs(&g, &g_opaque);
+        assert!(diff.output_changes.iter().any(|c| c.contains("opacity")));
     }
 }
