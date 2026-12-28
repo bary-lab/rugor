@@ -377,6 +377,29 @@ pub fn match_png_bytes_json(png_bytes: &[u8], top_k: usize, res: u32) -> Result<
     .to_json_pretty())
 }
 
+/// Match raw PNG reference photo bytes against built-in presets and emit cleanly formatted,
+/// auto-tinted editable `.rgm` procedural DSL source (with an inserted `hsl_adjust` node).
+pub fn match_and_emit_rgm(png_bytes: &[u8], res: u32) -> Result<String, String> {
+    Ok(crate::presets::match_png_bytes_and_emit_rgm(png_bytes, 3, res)?.rgm_source)
+}
+
+/// Synthesize a `.rgm` DSL and export its heightfield as a strictly closed, watertight 2-manifold
+/// binary `.stl` 3D relief solid tile (`X,Y in [0, size_mm]`, flat bottom `Z=0`, top `base_mm + h*disp_mm`).
+pub fn export_displaced_stl_bytes(
+    dsl: &str,
+    res: u32,
+    mesh_res: u32,
+    size_mm: f32,
+    disp_mm: f32,
+    base_mm: f32,
+) -> Result<Vec<u8>, String> {
+    let graph = parse_rgm(dsl)?;
+    let maps = evaluate(&graph, Some(res.clamp(64, 1024)), EvalBackend::Auto)?;
+    Ok(crate::export::stl::export_displaced_stl(
+        &maps, mesh_res, size_mm, disp_mm, base_mm,
+    ))
+}
+
 /// Format a `.rgm` DSL string into canonical form (optionally running CSE+DNE optimization first).
 pub fn format_dsl_str(dsl: &str, optimize: bool) -> Result<String, String> {
     format_dsl(dsl, optimize)
@@ -825,5 +848,26 @@ mod tests {
         let top0 = &mj.get("matches").unwrap().as_array().unwrap()[0];
         assert_eq!(top0.get("id").unwrap().as_str(), Some("weathered_brick"));
         assert!(top0.get("similarity").unwrap().as_f64().unwrap() > 98.0);
+    }
+
+    #[test]
+    fn test_wasm_api_stl_bytes_and_match_emit_rgm() {
+        let dsl = find_preset("weathered_brick").unwrap().dsl;
+        let stl = export_displaced_stl_bytes(dsl, 64, 12, 50.0, 3.0, 2.0).unwrap();
+        let expected_tris = 2 * 12 * 12 + 12 * 12;
+        assert_eq!(stl.len(), 84 + 50 * expected_tris);
+
+        let g = parse_rgm(dsl).unwrap();
+        let maps = evaluate(&g, Some(64), EvalBackend::Cpu).unwrap();
+        let mut rgb = Vec::with_capacity(64 * 64 * 3);
+        for px in &maps.albedo.data {
+            rgb.push(f32_to_u8(linear_to_srgb(px[0])));
+            rgb.push(f32_to_u8(linear_to_srgb(px[1])));
+            rgb.push(f32_to_u8(linear_to_srgb(px[2])));
+        }
+        let png_bytes = png::encode_rgb8(64, 64, &rgb);
+        let emitted_dsl = match_and_emit_rgm(&png_bytes, 64).unwrap();
+        assert!(emitted_dsl.contains("hsl_adjust"));
+        assert!(parse_rgm(&emitted_dsl).is_ok());
     }
 }

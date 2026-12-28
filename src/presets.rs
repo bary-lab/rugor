@@ -481,6 +481,151 @@ pub fn match_png_bytes_to_presets(
     rank_features(&feat, top_k, r)
 }
 
+/// Auto-tinted editable `.rgm` result produced by `match_png_bytes_and_emit_rgm` (`rugor match --emit-rgm`).
+#[derive(Debug, Clone)]
+pub struct MatchedRgm {
+    pub best_match: PresetMatch,
+    pub matches: Vec<PresetMatch>,
+    pub hue_shift_deg: f32,
+    pub sat_scale: f32,
+    pub light_offset: f32,
+    pub rgm_source: String,
+}
+
+fn rgb_to_hsl(rgb: [f32; 3]) -> [f32; 3] {
+    let r = rgb[0].clamp(0.0, 1.0);
+    let g = rgb[1].clamp(0.0, 1.0);
+    let b = rgb[2].clamp(0.0, 1.0);
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let d = mx - mn;
+    let l = 0.5 * (mx + mn);
+    let s = if d < 1e-6 {
+        0.0
+    } else {
+        (d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-6)).clamp(0.0, 1.0)
+    };
+    let h = if d < 1e-6 {
+        0.0
+    } else if (mx - r).abs() < 1e-6 {
+        ((g - b) / d).rem_euclid(6.0) / 6.0
+    } else if (mx - g).abs() < 1e-6 {
+        ((b - r) / d + 2.0) / 6.0
+    } else {
+        ((r - g) / d + 4.0) / 6.0
+    };
+    [h, s, l]
+}
+
+fn mean_linear_rgb_buf(buf: &crate::image::ColorBuf) -> [f32; 3] {
+    let n = buf.data.len().max(1) as f64;
+    let mut s = [0.0f64; 3];
+    for px in &buf.data {
+        s[0] += px[0].clamp(0.0, 1.0) as f64;
+        s[1] += px[1].clamp(0.0, 1.0) as f64;
+        s[2] += px[2].clamp(0.0, 1.0) as f64;
+    }
+    [(s[0] / n) as f32, (s[1] / n) as f32, (s[2] / n) as f32]
+}
+
+/// Match raw PNG reference photo bytes against all 40 built-in presets, then automatically compute
+/// linear-space HSL tint deltas between the photo and the Top-1 preset's albedo, insert a canonical
+/// `hsl_adjust` node before `output.albedo`, and emit cleanly formatted editable `.rgm` DSL source.
+pub fn match_png_bytes_and_emit_rgm(
+    png_bytes: &[u8],
+    top_k: usize,
+    res: u32,
+) -> Result<MatchedRgm, String> {
+    let r = res.clamp(32, 128);
+    let matches = match_png_bytes_to_presets(png_bytes, top_k.max(1), r)?;
+    let best = matches
+        .first()
+        .cloned()
+        .ok_or_else(|| "no presets available for matching".to_string())?;
+    let info = find_preset(best.id)
+        .ok_or_else(|| format!("matched preset '{}' not found", best.id))?;
+    let mut graph = crate::dsl::parse_rgm(info.dsl)?;
+    let preset_maps = crate::evaluate(&graph, Some(r), crate::EvalBackend::Cpu)?;
+
+    let dec = crate::export::png::decode_png(png_bytes)?;
+    let n = dec.rgba.len().max(1) as f64;
+    let mut ts_lin = [0.0f64; 3];
+    for px in &dec.rgba {
+        ts_lin[0] += crate::image::srgb_to_linear(px[0]) as f64;
+        ts_lin[1] += crate::image::srgb_to_linear(px[1]) as f64;
+        ts_lin[2] += crate::image::srgb_to_linear(px[2]) as f64;
+    }
+    let target_lin = [(ts_lin[0] / n) as f32, (ts_lin[1] / n) as f32, (ts_lin[2] / n) as f32];
+    let preset_lin = mean_linear_rgb_buf(&preset_maps.albedo);
+
+    let thsl = rgb_to_hsl(target_lin);
+    let phsl = rgb_to_hsl(preset_lin);
+
+    let hue_deg = if thsl[1] >= 0.03 && phsl[1] >= 0.03 {
+        let mut dh = (thsl[0] - phsl[0]).rem_euclid(1.0);
+        if dh > 0.5 {
+            dh -= 1.0;
+        }
+        (dh * 360.0).clamp(-180.0, 180.0)
+    } else {
+        0.0
+    };
+    let mut sat_mul = if phsl[1] >= 0.03 {
+        (thsl[1] / phsl[1]).clamp(0.0, 2.5)
+    } else {
+        1.0
+    };
+    let mut light_off = (thsl[2] - phsl[2]).clamp(-0.5, 0.5);
+
+    // One-pass nonlinear HSL refinement against the actual evaluated preset albedo buffer.
+    let trial = crate::cpu::filters::hsl_adjust(
+        &preset_maps.albedo,
+        hue_deg,
+        sat_mul,
+        light_off,
+        1.0,
+        0.0,
+    );
+    let trial_hsl = rgb_to_hsl(mean_linear_rgb_buf(&trial));
+    light_off = (light_off + (thsl[2] - trial_hsl[2])).clamp(-0.5, 0.5);
+    if phsl[1] >= 0.03 && trial_hsl[1] > 0.02 {
+        sat_mul = (sat_mul * (thsl[1] / trial_hsl[1])).clamp(0.0, 2.5);
+    }
+
+    let hue_r = (hue_deg * 10.0).round() / 10.0;
+    let sat_r = (sat_mul * 100.0).round() / 100.0;
+    let light_r = (light_off * 1000.0).round() / 1000.0;
+
+    let mut tint_id = "match_tint".to_string();
+    let mut suffix = 1u32;
+    while graph.nodes.iter().any(|n| n.id == tint_id) {
+        tint_id = format!("match_tint_{suffix}");
+        suffix += 1;
+    }
+    let orig_albedo = graph.output.albedo.clone();
+    graph.nodes.push(crate::dsl::NodeDef {
+        id: tint_id.clone(),
+        op: "hsl_adjust".to_string(),
+        args: vec![
+            ("src".to_string(), crate::dsl::ArgVal::Ident(orig_albedo)),
+            ("hue".to_string(), crate::dsl::ArgVal::Float(hue_r)),
+            ("sat".to_string(), crate::dsl::ArgVal::Float(sat_r)),
+            ("light".to_string(), crate::dsl::ArgVal::Float(light_r)),
+        ],
+    });
+    graph.output.albedo = tint_id;
+    let rgm_source = crate::dsl::format_graph(&graph)?;
+
+    Ok(MatchedRgm {
+        best_match: best,
+        matches,
+        hue_shift_deg: hue_r,
+        sat_scale: sat_r,
+        light_offset: light_r,
+        rgm_source,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,5 +672,75 @@ mod tests {
                 top[0].similarity
             );
         }
+    }
+
+    fn rgb_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+        let dr = a[0] - b[0];
+        let dg = a[1] - b[1];
+        let db = a[2] - b[2];
+        (dr * dr + dg * dg + db * db).sqrt()
+    }
+
+    #[test]
+    fn test_match_and_emit_rgm_pulls_albedo_color_toward_tinted_photo() {
+        // Take weathered_brick and synthesize a noticeably shifted reference photo (warmer/brighter)
+        let base_p = find_preset("weathered_brick").unwrap();
+        let base_g = crate::dsl::parse_rgm(base_p.dsl).unwrap();
+        let base_maps = crate::evaluate(&base_g, Some(64), crate::EvalBackend::Cpu).unwrap();
+        let tinted_buf =
+            crate::cpu::filters::hsl_adjust(&base_maps.albedo, 48.0, 1.35, 0.14, 1.0, 0.0);
+        let target_lin = mean_linear_rgb_buf(&tinted_buf);
+
+        let mut rgb = Vec::with_capacity(64 * 64 * 3);
+        for px in &tinted_buf.data {
+            rgb.push(crate::image::f32_to_u8(crate::image::linear_to_srgb(px[0])));
+            rgb.push(crate::image::f32_to_u8(crate::image::linear_to_srgb(px[1])));
+            rgb.push(crate::image::f32_to_u8(crate::image::linear_to_srgb(px[2])));
+        }
+        let photo_png = crate::export::png::encode_rgb8(64, 64, &rgb);
+
+        let emitted = match_png_bytes_and_emit_rgm(&photo_png, 3, 64).unwrap();
+        assert!(emitted.rgm_source.contains("hsl_adjust"));
+        assert!(emitted.rgm_source.contains("match_tint"));
+
+        // Compare un-tinted matched preset vs auto-tinted emitted .rgm against target photo
+        let matched_orig = find_preset(emitted.best_match.id).unwrap();
+        let orig_maps = crate::evaluate(
+            &crate::dsl::parse_rgm(matched_orig.dsl).unwrap(),
+            Some(64),
+            crate::EvalBackend::Cpu,
+        )
+        .unwrap();
+        let dist_before = rgb_dist(mean_linear_rgb_buf(&orig_maps.albedo), target_lin);
+
+        let new_g = crate::dsl::parse_rgm(&emitted.rgm_source).unwrap();
+        let new_maps = crate::evaluate(&new_g, Some(64), crate::EvalBackend::Cpu).unwrap();
+        let dist_after = rgb_dist(mean_linear_rgb_buf(&new_maps.albedo), target_lin);
+
+        assert!(
+            dist_after < dist_before * 0.5,
+            "auto-tinted .rgm should pull albedo much closer to photo (before={dist_before:.4}, after={dist_after:.4}, best={})",
+            emitted.best_match.id
+        );
+    }
+
+    #[test]
+    fn test_match_and_emit_rgm_self_photo_near_identity() {
+        let p = find_preset("moroccan_zellige_mosaic").unwrap();
+        let g = crate::dsl::parse_rgm(p.dsl).unwrap();
+        let maps = crate::evaluate(&g, Some(64), crate::EvalBackend::Cpu).unwrap();
+        let mut rgb = Vec::with_capacity(64 * 64 * 3);
+        for px in &maps.albedo.data {
+            rgb.push(crate::image::f32_to_u8(crate::image::linear_to_srgb(px[0])));
+            rgb.push(crate::image::f32_to_u8(crate::image::linear_to_srgb(px[1])));
+            rgb.push(crate::image::f32_to_u8(crate::image::linear_to_srgb(px[2])));
+        }
+        let png = crate::export::png::encode_rgb8(64, 64, &rgb);
+        let emitted = match_png_bytes_and_emit_rgm(&png, 3, 64).unwrap();
+        assert_eq!(emitted.best_match.id, "moroccan_zellige_mosaic");
+        assert!(emitted.hue_shift_deg.abs() < 5.0);
+        assert!((emitted.sat_scale - 1.0).abs() < 0.1);
+        assert!(emitted.light_offset.abs() < 0.05);
+        assert!(crate::dsl::parse_rgm(&emitted.rgm_source).is_ok());
     }
 }

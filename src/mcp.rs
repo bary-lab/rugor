@@ -437,6 +437,10 @@ fn dispatch_tool(name: &str, args: &JsonValue) -> Result<JsonValue, String> {
                     obj: args.get("obj").and_then(|v| v.as_bool()).unwrap_or(false),
                     mesh_res: args.get("mesh_res").and_then(|v| v.as_u64()).unwrap_or(64) as u32,
                     disp_scale: args.get("disp_scale").and_then(|v| v.as_f64()).unwrap_or(0.08) as f32,
+                    stl: args.get("stl").and_then(|v| v.as_bool()).unwrap_or(false),
+                    size_mm: args.get("size_mm").and_then(|v| v.as_f64()).unwrap_or(50.0) as f32,
+                    disp_mm: args.get("disp_mm").and_then(|v| v.as_f64()).unwrap_or(3.0) as f32,
+                    base_mm: args.get("base_mm").and_then(|v| v.as_f64()).unwrap_or(2.0) as f32,
                 };
                 let summary = export_pbr_maps(&maps, &PathBuf::from(dir), &opts)?;
                 export_ms = summary.export_ms;

@@ -21,8 +21,8 @@ use rugor::mix::{
 };
 use rugor::photo::{photo_to_pbr, PhotoToPbrOptions};
 use rugor::presets::{
-    find_preset, match_png_bytes_to_presets, preset_extended_channels, preset_tags, search_presets,
-    PRESETS,
+    find_preset, match_png_bytes_and_emit_rgm, match_png_bytes_to_presets,
+    preset_extended_channels, preset_tags, search_presets, PRESETS,
 };
 use rugor::preview::{render_contact_sheet_png, render_material_ball_png, render_tiled_2x2_png};
 use rugor::{evaluate, evaluate_dims, EvalBackend};
@@ -57,7 +57,7 @@ COMMANDS:
   bench       Per-node profiler (--res 512 [--json]) or multi-res 1K/2K/4K/8K benchmark
   presets     List 40 built-in AAA PBR presets (--dump <id>)
   search      Search 40 presets by query/tags & --has clearcoat|subsurface|emissive|anisotropy
-  match       Reverse-match reference <photo.png> to Top-K built-in presets (--top 3 --res 64)
+  match       Reverse-match reference <photo.png> to Top-K presets (--top 3 --emit-rgm <out.rgm>)
   ops         List all 100 periodic procedural ops & params
   fmt         Format & validate .rgm (--optimize, --check, -w/--write)
   ir          Bidirectional lossless JSON Graph IR (<file.rgm>|--preset <id> | --from-ir <f.json> --to-dsl)
@@ -70,6 +70,7 @@ OPTIONS:
   --pack <orm|rma|unity|godot|all>                  --normal-format <gl|dx> --normal-16bit
   --mipmaps  --tile-check  --contact-sheet  --exr   --no-glb  --html  --mtlx  --usda/--usd
   --obj [--mesh-res 64] [--disp-scale 0.08]         (export displaced 3D relief .obj mesh)
+  --stl [--mesh-res 64] [--size-mm 50] [--disp-mm 3.0] [--base-mm 2.0]  (watertight binary .stl solid)
   --variants <N>  --tile/--no-tile  --tileable  --autofix  --write-fixed <f>  --write-rgm <f>  --json
 "#,
         env!("CARGO_PKG_VERSION"),
@@ -192,13 +193,11 @@ fn parse_export_options(args: &[String]) -> Result<ExportOptions, String> {
         contact_sheet: has_flag(args, "--contact-sheet"),
         obj: has_flag(args, "--obj"),
         mesh_res: parse_u32_flag(args, "", "--mesh-res")?.unwrap_or(64),
-        disp_scale: flag_val(args, "", "--disp-scale")
-            .map(|s| {
-                s.parse::<f32>()
-                    .map_err(|_| format!("invalid --disp-scale '{s}'"))
-            })
-            .transpose()?
-            .unwrap_or(0.08),
+        disp_scale: parse_f32_flag(args, "--disp-scale", 0.08)?,
+        stl: has_flag(args, "--stl"),
+        size_mm: parse_f32_flag(args, "--size-mm", 50.0)?,
+        disp_mm: parse_f32_flag(args, "--disp-mm", 3.0)?,
+        base_mm: parse_f32_flag(args, "--base-mm", 2.0)?,
     })
 }
 
@@ -339,11 +338,12 @@ fn run() -> Result<(), String> {
         "match" => {
             let top_k = parse_u32_flag(rest, "", "--top")?.unwrap_or(3) as usize;
             let res = parse_u32_flag(rest, "-r", "--res")?.unwrap_or(64);
+            let emit_rgm = flag_val(rest, "", "--emit-rgm");
             let photo_path = flag_val(rest, "-i", "--input").or_else(|| {
                 let mut i = 0usize;
                 while i < rest.len() {
                     let a = rest[i].as_str();
-                    if matches!(a, "--top" | "-r" | "--res" | "-i" | "--input") {
+                    if matches!(a, "--top" | "-r" | "--res" | "-i" | "--input" | "--emit-rgm") {
                         i += 2;
                         continue;
                     }
@@ -354,13 +354,26 @@ fn run() -> Result<(), String> {
                 }
                 None
             });
-            let path = photo_path
-                .ok_or_else(|| "usage: rugor match <photo.png> [--top 3] [--res 64] [--json]".to_string())?;
+            let path = photo_path.ok_or_else(|| {
+                "usage: rugor match <photo.png> [--top 3] [--res 64] [--emit-rgm <out.rgm>] [--json]"
+                    .to_string()
+            })?;
             let bytes = fs::read(&path).map_err(|e| format!("read '{path}' failed: {e}"))?;
-            let matches = match_png_bytes_to_presets(&bytes, top_k, res)?;
+
+            let (matches, emitted_info) = if let Some(ref out_rgm) = emit_rgm {
+                let res_m = match_png_bytes_and_emit_rgm(&bytes, top_k, res)?;
+                write_file(&PathBuf::from(out_rgm), &res_m.rgm_source)?;
+                (
+                    res_m.matches,
+                    Some((out_rgm.clone(), res_m.hue_shift_deg, res_m.sat_scale, res_m.light_offset)),
+                )
+            } else {
+                (match_png_bytes_to_presets(&bytes, top_k, res)?, None)
+            };
+
             if has_flag(rest, "--json") {
                 use rugor::json::JsonValue;
-                let obj = JsonValue::obj(vec![
+                let mut fields = vec![
                     ("photo", JsonValue::s(&path)),
                     ("top_k", JsonValue::u(matches.len())),
                     ("res", JsonValue::u(res.clamp(32, 128) as usize)),
@@ -368,8 +381,14 @@ fn run() -> Result<(), String> {
                         "matches",
                         JsonValue::arr(matches.iter().map(|m| m.to_json()).collect()),
                     ),
-                ]);
-                println!("{}", obj.to_json_pretty());
+                ];
+                if let Some((ref rgm_path, hue, sat, light)) = emitted_info {
+                    fields.push(("emitted_rgm", JsonValue::s(rgm_path)));
+                    fields.push(("hue_shift_deg", JsonValue::n(hue as f64)));
+                    fields.push(("sat_scale", JsonValue::n(sat as f64)));
+                    fields.push(("light_offset", JsonValue::n(light as f64)));
+                }
+                println!("{}", JsonValue::obj(fields).to_json_pretty());
             } else {
                 println!("Top-{} preset matches for '{}' (res={}):", matches.len(), path, res);
                 for (idx, m) in matches.iter().enumerate() {
@@ -381,6 +400,11 @@ fn run() -> Result<(), String> {
                         m.distance,
                         m.category,
                         m.summary
+                    );
+                }
+                if let Some((ref rgm_path, hue, sat, light)) = emitted_info {
+                    println!(
+                        "  -> emitted auto-tinted .rgm: {rgm_path} (hue={hue:.1}deg, sat={sat:.2}x, light={light:+.3})"
                     );
                 }
             }

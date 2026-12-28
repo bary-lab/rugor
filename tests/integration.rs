@@ -5772,3 +5772,199 @@ fn test_cli_build_obj_relief_mesh_end_to_end_topology_and_normals() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_cli_build_stl_closed_manifold_euler_2_and_positive_volume() {
+    use std::collections::BTreeMap;
+
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp = std::env::temp_dir().join(format!("rugor_stl_v1442_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let st = std::process::Command::new(bin)
+        .args([
+            "build",
+            "--preset",
+            "weathered_brick",
+            "-r",
+            "64",
+            "--stl",
+            "--mesh-res",
+            "20",
+            "--size-mm",
+            "40",
+            "--disp-mm",
+            "4.0",
+            "--base-mm",
+            "2.5",
+            "--no-glb",
+            "--backend",
+            "cpu",
+            "-o",
+            tmp.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run rugor build --stl");
+    assert!(
+        st.status.success(),
+        "CLI --stl failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+
+    let bytes = fs::read(tmp.join("weathered_brick_relief.stl")).expect("read _relief.stl");
+    let n = 20usize;
+    let expected_tris = 2 * n * n + 12 * n;
+    let tri_count = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
+    assert_eq!(tri_count, expected_tris);
+    assert_eq!(bytes.len(), 84 + 50 * tri_count);
+
+    let read_f32 = |off: usize| -> f32 {
+        f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    };
+    let mut verts: BTreeMap<[u32; 3], usize> = BTreeMap::new();
+    let mut edges: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut vol6 = 0.0f64;
+
+    for t in 0..tri_count {
+        let base = 84 + t * 50;
+        let mut pts = [[0.0f32; 3]; 3];
+        let mut ids = [0usize; 3];
+        for k in 0..3 {
+            let po = base + 12 + k * 12;
+            let p = [read_f32(po), read_f32(po + 4), read_f32(po + 8)];
+            pts[k] = p;
+            let key = [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()];
+            let nid = verts.len();
+            ids[k] = *verts.entry(key).or_insert(nid);
+        }
+        for &(u, v) in &[(ids[0], ids[1]), (ids[1], ids[2]), (ids[2], ids[0])] {
+            *edges.entry((u, v)).or_insert(0) += 1;
+        }
+        let a = [pts[0][0] as f64, pts[0][1] as f64, pts[0][2] as f64];
+        let b = [pts[1][0] as f64, pts[1][1] as f64, pts[1][2] as f64];
+        let c = [pts[2][0] as f64, pts[2][1] as f64, pts[2][2] as f64];
+        vol6 += a[0] * (b[1] * c[2] - b[2] * c[1])
+            + a[1] * (b[2] * c[0] - b[0] * c[2])
+            + a[2] * (b[0] * c[1] - b[1] * c[0]);
+    }
+    for (&(u, v), &cnt) in &edges {
+        assert_eq!(cnt, 1, "duplicate directed edge ({u}, {v})");
+        assert_eq!(edges.get(&(v, u)).copied(), Some(1), "missing twin ({v}, {u})");
+    }
+    let v_cnt = verts.len();
+    let e_cnt = edges.len() / 2;
+    assert_eq!(v_cnt as isize - e_cnt as isize + tri_count as isize, 2);
+    let vol = vol6 / 6.0;
+    // Slab base volume alone is 40*40*2.5 = 4000 mm^3; upper bound is 40*40*(2.5+4.0) = 10400 mm^3
+    assert!(vol > 4000.0 && vol < 10400.0, "unexpected relief solid volume: {vol:.2} mm^3");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_cli_match_emit_rgm_auto_tinted_recompiles_and_matches_photo_color() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp = std::env::temp_dir().join(format!("rugor_emit_rgm_v1442_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // Synthesize a hue/lightness-shifted photo PNG based on weathered_brick
+    let base_g = parse_rgm(find_preset("weathered_brick").unwrap().dsl).unwrap();
+    let base_maps = evaluate(&base_g, Some(64), EvalBackend::Cpu).unwrap();
+    let shifted = rugor::cpu::filters::hsl_adjust(&base_maps.albedo, -42.0, 1.3, 0.12, 1.0, 0.0);
+    let mean_rgb = |buf: &rugor::image::ColorBuf| -> [f32; 3] {
+        let n = buf.data.len() as f32;
+        let mut s = [0.0f32; 3];
+        for px in &buf.data {
+            s[0] += px[0];
+            s[1] += px[1];
+            s[2] += px[2];
+        }
+        [s[0] / n, s[1] / n, s[2] / n]
+    };
+    let dist = |a: [f32; 3], b: [f32; 3]| -> f32 {
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    };
+    let target_mean = mean_rgb(&shifted);
+
+    let mut rgb = Vec::with_capacity(64 * 64 * 3);
+    for px in &shifted.data {
+        rgb.push(rugor::image::f32_to_u8(rugor::image::linear_to_srgb(px[0])));
+        rgb.push(rugor::image::f32_to_u8(rugor::image::linear_to_srgb(px[1])));
+        rgb.push(rugor::image::f32_to_u8(rugor::image::linear_to_srgb(px[2])));
+    }
+    let photo_path = tmp.join("tinted_ref.png");
+    fs::write(&photo_path, rugor::export::png::encode_rgb8(64, 64, &rgb)).unwrap();
+
+    let out_rgm = tmp.join("matched_auto.rgm");
+    let m_out = std::process::Command::new(bin)
+        .args([
+            "match",
+            photo_path.to_str().unwrap(),
+            "--top",
+            "3",
+            "--res",
+            "64",
+            "--emit-rgm",
+            out_rgm.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run rugor match --emit-rgm");
+    assert!(
+        m_out.status.success(),
+        "rugor match --emit-rgm failed: {}",
+        String::from_utf8_lossy(&m_out.stderr)
+    );
+    let j = parse_json(&String::from_utf8_lossy(&m_out.stdout)).unwrap();
+    let best_id = j.get("matches").unwrap().as_array().unwrap()[0]
+        .get("id")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert_eq!(j.get("emitted_rgm").unwrap().as_str(), out_rgm.to_str());
+
+    let emitted_src = fs::read_to_string(&out_rgm).expect("read emitted .rgm");
+    assert!(emitted_src.contains("hsl_adjust"));
+
+    // Verify emitted .rgm compiles cleanly via CLI `rugor build`
+    let build_dir = tmp.join("rebuilt");
+    let b_out = std::process::Command::new(bin)
+        .args([
+            "build",
+            "-i",
+            out_rgm.to_str().unwrap(),
+            "-r",
+            "64",
+            "--no-glb",
+            "--backend",
+            "cpu",
+            "-o",
+            build_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run rugor build on emitted .rgm");
+    assert!(
+        b_out.status.success(),
+        "rebuild emitted .rgm failed: {}",
+        String::from_utf8_lossy(&b_out.stderr)
+    );
+
+    // Confirm mean color moved significantly closer to reference photo than un-tinted matched preset
+    let orig_maps = evaluate(
+        &parse_rgm(find_preset(best_id).unwrap().dsl).unwrap(),
+        Some(64),
+        EvalBackend::Cpu,
+    )
+    .unwrap();
+    let new_maps = evaluate(&parse_rgm(&emitted_src).unwrap(), Some(64), EvalBackend::Cpu).unwrap();
+    let d_before = dist(mean_rgb(&orig_maps.albedo), target_mean);
+    let d_after = dist(mean_rgb(&new_maps.albedo), target_mean);
+    assert!(
+        d_after < d_before * 0.5,
+        "emitted .rgm color should be significantly closer to photo (before={d_before:.4}, after={d_after:.4}, best={best_id})"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

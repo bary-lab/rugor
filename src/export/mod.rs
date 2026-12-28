@@ -8,6 +8,7 @@ pub mod html;
 pub mod mtlx;
 pub mod obj;
 pub mod png;
+pub mod stl;
 pub mod usd;
 
 use crate::image::{f32_to_u16, f32_to_u8, linear_to_srgb, ColorBuf, NormalFormat, PbrMaps};
@@ -528,6 +529,10 @@ pub struct ExportOptions {
     pub obj: bool,
     pub mesh_res: u32,
     pub disp_scale: f32,
+    pub stl: bool,
+    pub size_mm: f32,
+    pub disp_mm: f32,
+    pub base_mm: f32,
 }
 
 impl Default for ExportOptions {
@@ -550,6 +555,10 @@ impl Default for ExportOptions {
             obj: false,
             mesh_res: 64,
             disp_scale: 0.08,
+            stl: false,
+            size_mm: 50.0,
+            disp_mm: 3.0,
+            base_mm: 2.0,
         }
     }
 }
@@ -790,6 +799,20 @@ pub fn export_pbr_maps(
         let obj_str = obj::export_displaced_obj(maps, opts.mesh_res, opts.disp_scale);
         let p = out_dir.join(format!("{prefix}_relief.obj"));
         fs::write(&p, obj_str.as_bytes())
+            .map_err(|e| format!("write {} failed: {e}", p.display()))?;
+        files.push(p);
+    }
+
+    if opts.stl {
+        let stl_bytes = stl::export_displaced_stl(
+            maps,
+            opts.mesh_res,
+            opts.size_mm,
+            opts.disp_mm,
+            opts.base_mm,
+        );
+        let p = out_dir.join(format!("{prefix}_relief.stl"));
+        fs::write(&p, &stl_bytes)
             .map_err(|e| format!("write {} failed: {e}", p.display()))?;
         files.push(p);
     }
