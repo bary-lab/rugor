@@ -3,6 +3,7 @@
 
 use rugor::audit::{
     analyze_pbr_histograms, analyze_tiling_repetition, audit_pbr_maps, autofix_graph, diff_pbr_maps,
+    validate_all_presets, validate_path, ValidatePolicy,
 };
 use rugor::cpu::profile_cpu_dims;
 use rugor::dsl::{
@@ -42,6 +43,7 @@ COMMANDS:
   atlas       Pack 2-16 PBR materials into trim-sheet/atlas (--items a,b,c,d) + atlas_manifest.json
   batch       Studio CI batch build of *.rgm in <input_dir> -> <out_dir>/<stem>/ + catalog.json
   sweep       Look-Dev param sweep (--param node.key=v1,v2,...) -> sweep_albedo.png + metrics
+  validate    Studio CI quality gate on .rgm file/dir or --all-presets (non-zero exit on fail)
   eval        Deterministic PBR physics & seamless-MSE audit (--autofix)
   inspect     DAG stats + channel dynamic-range quantiles + tiling repetition audit
   graph       Export DAG flowchart as Mermaid or Graphviz DOT (--format mermaid|dot [--optimize])
@@ -1175,6 +1177,94 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "mcp" => rugor::mcp::run_mcp_stdio(),
+        "validate" => {
+            let res = parse_u32_flag(rest, "-r", "--res")?.unwrap_or(256);
+            let min_score = parse_u32_flag(rest, "", "--min-score")?.unwrap_or(85);
+            let max_dead_nodes = parse_u32_flag(rest, "", "--max-dead-nodes")?.unwrap_or(0) as usize;
+            let max_periodicity = flag_val(rest, "", "--max-periodicity")
+                .map(|s| {
+                    s.parse::<f64>()
+                        .map_err(|_| format!("invalid --max-periodicity '{s}'"))
+                })
+                .transpose()?
+                .unwrap_or(0.85);
+            let strict = has_flag(rest, "--strict");
+            let backend = parse_backend(rest)?;
+            let policy = ValidatePolicy {
+                res,
+                min_score,
+                max_dead_nodes,
+                max_periodicity,
+                strict,
+            };
+            let summary = if has_flag(rest, "--all-presets") {
+                validate_all_presets(&policy, backend)
+            } else {
+                let mut target = flag_val(rest, "-i", "--input");
+                if target.is_none() {
+                    let mut idx = 0usize;
+                    while idx < rest.len() {
+                        let a = rest[idx].as_str();
+                        if matches!(
+                            a,
+                            "-r" | "--res"
+                                | "--min-score"
+                                | "--max-dead-nodes"
+                                | "--max-periodicity"
+                                | "--backend"
+                                | "-i"
+                                | "--input"
+                        ) {
+                            idx += 2;
+                            continue;
+                        }
+                        if !a.starts_with('-') {
+                            target = Some(a.to_string());
+                            break;
+                        }
+                        idx += 1;
+                    }
+                }
+                let path_str = target.ok_or_else(|| {
+                    "usage: rugor validate <file_or_dir> [--res 256] [--min-score 85] [--max-dead-nodes 0] [--max-periodicity 0.85] [--strict] [--json] | --all-presets".to_string()
+                })?;
+                validate_path(&PathBuf::from(path_str), &policy, backend)?
+            };
+
+            if has_flag(rest, "--json") {
+                println!("{}", summary.to_json().to_json_pretty());
+            } else {
+                println!(
+                    "Rugor Validate: {}/{} PASSED ({} FAILED) [res={} min_score={} max_dead={} max_periodicity={:.2}{}]",
+                    summary.passed,
+                    summary.total,
+                    summary.failed,
+                    policy.res,
+                    policy.min_score,
+                    policy.max_dead_nodes,
+                    policy.max_periodicity,
+                    if policy.strict { " strict" } else { "" }
+                );
+                for it in &summary.items {
+                    println!(
+                        "  [{}] {} | score={}/100 dead={} seam={:.4} per={:.3}",
+                        if it.passed { "PASS" } else { "FAIL" },
+                        it.source,
+                        it.score,
+                        it.dead_nodes,
+                        it.seam_edge_delta_max,
+                        it.periodicity_index
+                    );
+                    for v in &it.violations {
+                        println!("      - {v}");
+                    }
+                }
+            }
+            if !summary.all_passed {
+                process::exit(1);
+            }
+            Ok(())
+        }
         other => Err(format!("unknown command '{other}'. Run `rugor --help`.")),
     }
 }

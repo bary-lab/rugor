@@ -160,6 +160,8 @@ h1{{font-size:15px;font-weight:600;word-break:break-word}}
 .grp{{display:flex;flex-direction:column;gap:6px}}
 .lbl{{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}}
 .btns{{display:grid;grid-template-columns:1fr 1fr;gap:6px}}
+.btns3{{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px}}
+select{{background:#21262d;color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:5px 8px;font-size:12px;width:100%}}
 button{{background:#21262d;color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:12px;cursor:pointer;transition:.12s}}
 button:hover{{border-color:var(--accent)}}
 button.on{{background:#103047;border-color:var(--accent);color:#7dd3fc}}
@@ -167,6 +169,8 @@ label.sl{{display:flex;flex-direction:column;gap:3px;font-size:12px}}
 label.sl span{{display:flex;justify-content:space-between;color:var(--muted)}}
 input[type=range]{{width:100%;accent-color:var(--accent)}}
 .hud{{position:absolute;bottom:12px;left:16px;font-size:11px;color:var(--muted);background:rgba(14,17,22,.72);padding:5px 10px;border-radius:6px;border:1px solid var(--border);pointer-events:none}}
+#wipe-line{{position:absolute;top:0;bottom:0;width:2px;background:var(--accent);box-shadow:0 0 8px rgba(56,189,248,.65);pointer-events:none;display:none}}
+#wipe-tag{{position:absolute;top:12px;right:16px;font-size:11px;color:#7dd3fc;background:rgba(16,48,71,.85);padding:4px 9px;border-radius:6px;border:1px solid var(--accent);pointer-events:none;display:none}}
 </style>
 </head>
 <body>
@@ -183,6 +187,40 @@ input[type=range]{{width:100%;accent-color:var(--accent)}}
 </div>
 </div>
 <div class="grp">
+<div class="lbl">Environment Lighting</div>
+<div class="btns3">
+<button id="e-0" class="on" onclick="setEnv(0)">Studio</button>
+<button id="e-1" onclick="setEnv(1)">Outdoor</button>
+<button id="e-2" onclick="setEnv(2)">Warm</button>
+</div>
+</div>
+<div class="grp">
+<div class="lbl">Tiling Repeat</div>
+<div class="btns3">
+<button id="t-1" class="on" onclick="setTile(1)">1×1</button>
+<button id="t-2" onclick="setTile(2)">2×2</button>
+<button id="t-3" onclick="setTile(3)">3×3</button>
+</div>
+</div>
+<div class="grp">
+<div class="lbl">Split-Wipe Compare</div>
+<div class="btns">
+<button id="sw-0" class="on" onclick="setSplit(0)">Single View</button>
+<button id="sw-1" onclick="setSplit(1)">Split-Wipe</button>
+</div>
+<label class="sl"><span>Wipe Divider<b id="v-sw">50%</b></span><input id="sw" type="range" min="5" max="95" value="50"/></label>
+<select id="sw-ch" onchange="setSplitCh(parseInt(this.value,10))">
+<option value="1">Right: Albedo</option>
+<option value="2" selected>Right: Normal</option>
+<option value="3">Right: Roughness</option>
+<option value="4">Right: Metallic</option>
+<option value="5">Right: Height</option>
+<option value="6">Right: AO</option>
+<option value="7">Right: Emissive</option>
+<option value="8">Right: Clearcoat</option>
+</select>
+</div>
+<div class="grp">
 <div class="lbl">Channel View</div>
 <div class="btns">
 <button id="c-0" class="on" onclick="setCh(0)">PBR Lit</button>
@@ -197,13 +235,6 @@ input[type=range]{{width:100%;accent-color:var(--accent)}}
 </div>
 </div>
 <div class="grp">
-<div class="lbl">Tiling</div>
-<div class="btns">
-<button id="t-1" class="on" onclick="setTile(1)">1×1</button>
-<button id="t-2" onclick="setTile(2)">2×2 Seamless</button>
-</div>
-</div>
-<div class="grp">
 <div class="lbl">Lighting &amp; Material</div>
 <label class="sl"><span>Light Azimuth<b id="v-az">38°</b></span><input id="az" type="range" min="-180" max="180" value="38"/></label>
 <label class="sl"><span>Light Elevation<b id="v-el">42°</b></span><input id="el" type="range" min="5" max="88" value="42"/></label>
@@ -213,7 +244,9 @@ input[type=range]{{width:100%;accent-color:var(--accent)}}
 </aside>
 <main>
 <canvas id="cv"></canvas>
-<div class="hud">Drag canvas to orbit light/view · Zero-CDN offline WebGL2 GGX PBR Inspector</div>
+<div id="wipe-line"></div>
+<div id="wipe-tag">Lit PBR | Normal</div>
+<div class="hud">Drag canvas to orbit · Split-Wipe &amp; 3 Environments · Zero-CDN WebGL2 GGX PBR Inspector</div>
 </main>
 <script>
 const MAPS={{
@@ -221,10 +254,25 @@ albedo:"{alb_uri}",normal:"{nrm_uri}",roughness:"{rgh_uri}",metallic:"{met_uri}"
 height:"{hgt_uri}",ao:"{ao_uri}",orm:"{orm_uri}",emissive:"{emi_uri}",clearcoat:"{cc_uri}"
 }};
 const HAS_EM={has_em},HAS_CC={has_cc};
-const S={{geom:0,ch:0,tile:1,az:38,el:42,ex:1.15,ns:1.0,rotX:0.0,rotY:0.0}};
+const CH_NAMES=['PBR Lit','Albedo','Normal','Roughness','Metallic','Height','AO','Emissive','Clearcoat'];
+const S={{geom:0,ch:0,tile:1,env:0,sw:0,swPos:0.5,swCh:2,az:38,el:42,ex:1.15,ns:1.0,rotX:0.0,rotY:0.0}};
+function updateWipeUI(){{
+const wl=document.getElementById('wipe-line'),wt=document.getElementById('wipe-tag');
+wl.style.display=S.sw?'block':'none';
+wt.style.display=S.sw?'block':'none';
+wl.style.left=(S.swPos*100).toFixed(1)+'%';
+wt.textContent='Lit PBR | '+CH_NAMES[S.swCh];
+}}
 function setGeom(g){{S.geom=g;['g-sphere','g-plane'].forEach((id,i)=>document.getElementById(id).classList.toggle('on',i===g));draw();}}
-function setCh(c){{S.ch=c;for(let i=0;i<=8;i++)document.getElementById('c-'+i).classList.toggle('on',i===c);draw();}}
-function setTile(t){{S.tile=t;document.getElementById('t-1').classList.toggle('on',t===1);document.getElementById('t-2').classList.toggle('on',t===2);draw();}}
+function setEnv(e){{S.env=e;[0,1,2].forEach(i=>document.getElementById('e-'+i).classList.toggle('on',i===e));draw();}}
+function setCh(c){{S.ch=c;for(let i=0;i<=8;i++)document.getElementById('c-'+i).classList.toggle('on',i===c);if(S.sw)setSplit(0);else draw();}}
+function setTile(t){{S.tile=t;[1,2,3].forEach(k=>document.getElementById('t-'+k).classList.toggle('on',t===k));draw();}}
+function setSplit(on){{S.sw=on;document.getElementById('sw-0').classList.toggle('on',!on);document.getElementById('sw-1').classList.toggle('on',!!on);updateWipeUI();draw();}}
+function setSplitCh(c){{S.swCh=c;if(!S.sw)setSplit(1);else{{updateWipeUI();draw();}}}}
+document.getElementById('sw').addEventListener('input',e=>{{
+const pct=parseFloat(e.target.value);S.swPos=pct/100.0;document.getElementById('v-sw').textContent=pct.toFixed(0)+'%';
+if(!S.sw)setSplit(1);else{{updateWipeUI();draw();}}
+}});
 ['az','el','ex','ns'].forEach(k=>{{
 const el=document.getElementById(k);
 el.addEventListener('input',()=>{{
@@ -250,17 +298,29 @@ const FS=`precision highp float;
 varying vec2 v_uv;
 uniform sampler2D u_alb,u_nrm,u_orm,u_hgt,u_emi,u_cc;
 uniform vec2 u_res;
-uniform int u_geom,u_ch;
-uniform float u_tile,u_az,u_el,u_ex,u_ns,u_rx,u_ry;
+uniform int u_geom,u_ch,u_env,u_sw,u_sw_ch;
+uniform float u_tile,u_sw_pos,u_az,u_el,u_ex,u_ns,u_rx,u_ry;
 const float PI=3.14159265359;
 vec3 srgb2lin(vec3 c){{return pow(max(c,vec3(0.0)),vec3(2.2));}}
 vec3 lin2srgb(vec3 c){{return pow(clamp(c,0.0,1.0),vec3(1.0/2.2));}}
 vec3 aces(vec3 x){{return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}}
 vec3 envLight(vec3 d,float r){{
 float st=clamp(d.y*0.5+0.5,0.0,1.0);
-vec3 e=mix(vec3(0.06,0.065,0.075),vec3(0.28,0.31,0.36),st);
 float sh=clamp(1.0-r,0.05,1.0);
 float pw=4.0+sh*sh*48.0;
+if(u_env==1){{
+vec3 e=mix(vec3(0.11,0.10,0.08),vec3(0.24,0.44,0.72),st);
+e+=vec3(3.8,3.45,2.85)*pow(max(dot(d,normalize(vec3(0.55,0.72,0.42))),0.0),pw*1.1)*(0.4+0.6*sh);
+e+=vec3(0.75,1.15,1.75)*pow(max(dot(d,normalize(vec3(-0.6,0.75,0.3))),0.0),pw*0.4)*(0.35+0.65*sh);
+return e;
+}}
+if(u_env==2){{
+vec3 e=mix(vec3(0.08,0.05,0.03),vec3(0.32,0.22,0.14),st);
+e+=vec3(3.4,2.25,1.25)*pow(max(dot(d,normalize(vec3(0.6,0.58,0.52))),0.0),pw)*(0.35+0.65*sh);
+e+=vec3(1.4,0.95,0.6)*pow(max(dot(d,normalize(vec3(-0.7,0.35,0.6))),0.0),pw*0.6)*(0.3+0.7*sh);
+return e;
+}}
+vec3 e=mix(vec3(0.06,0.065,0.075),vec3(0.28,0.31,0.36),st);
 e+=vec3(3.0,2.85,2.6)*pow(max(dot(d,normalize(vec3(0.6,0.65,0.45))),0.0),pw)*(0.35+0.65*sh);
 e+=vec3(1.1,1.3,1.6)*pow(max(dot(d,normalize(vec3(-0.75,0.4,0.5))),0.0),pw*0.6)*(0.3+0.7*sh);
 e+=vec3(2.0,2.05,2.2)*pow(max(dot(d,normalize(vec3(0.0,0.95,0.3))),0.0),pw*0.8)*(0.25+0.75*sh);
@@ -279,6 +339,11 @@ vec3 F=F0+(1.0-F0)*pow(1.0-hdv,5.0);
 vec3 spec=F*(D*G/max(4.0*ndv*ndl,1e-5));
 vec3 diff=(1.0-F)*(1.0-m)*alb/PI;
 return (diff+spec)*lc*ndl;
+}}
+vec3 sampleCh(int c,vec3 albS,vec3 nrmS,vec3 orm,float hgt,vec3 emiS,float cc){{
+if(c==1)return albS;if(c==2)return nrmS;if(c==3)return vec3(orm.g);
+if(c==4)return vec3(orm.b);if(c==5)return vec3(hgt);if(c==6)return vec3(orm.r);
+if(c==7)return emiS;return vec3(cc);
 }}
 void main(){{
 vec2 p=(v_uv*2.0-1.0);p.x*=u_res.x/max(u_res.y,1.0);
@@ -302,14 +367,8 @@ vec3 orm=texture2D(u_orm,uv).rgb;
 float hgt=texture2D(u_hgt,uv).r;
 vec3 emiS=texture2D(u_emi,uv).rgb;
 float cc=texture2D(u_cc,uv).r;
-if(u_ch==1){{gl_FragColor=vec4(albS,1.0);return;}}
-if(u_ch==2){{gl_FragColor=vec4(nrmS,1.0);return;}}
-if(u_ch==3){{gl_FragColor=vec4(vec3(orm.g),1.0);return;}}
-if(u_ch==4){{gl_FragColor=vec4(vec3(orm.b),1.0);return;}}
-if(u_ch==5){{gl_FragColor=vec4(vec3(hgt),1.0);return;}}
-if(u_ch==6){{gl_FragColor=vec4(vec3(orm.r),1.0);return;}}
-if(u_ch==7){{gl_FragColor=vec4(emiS,1.0);return;}}
-if(u_ch==8){{gl_FragColor=vec4(vec3(cc),1.0);return;}}
+int activeCh=(u_sw==1)?((v_uv.x>=u_sw_pos)?u_sw_ch:0):u_ch;
+if(activeCh>0){{gl_FragColor=vec4(sampleCh(activeCh,albS,nrmS,orm,hgt,emiS,cc),1.0);return;}}
 vec3 alb=srgb2lin(albS);vec3 emi=srgb2lin(emiS);
 float ao=max(orm.r,0.08),rgh=clamp(orm.g,0.045,1.0),met=clamp(orm.b,0.0,1.0);
 vec3 tn=nrmS*2.0-1.0;tn.xy*=u_ns;
@@ -317,7 +376,9 @@ vec3 N=normalize(T*tn.x+B*tn.y+Ngeo*max(tn.z,0.1));
 float az=radians(u_az),el=radians(u_el);
 vec3 L1=normalize(vec3(cos(el)*sin(az),sin(el),cos(el)*cos(az)));
 vec3 L2=normalize(vec3(-0.7,0.35,0.55));
-vec3 col=ggx(N,V,L1,vec3(2.9,2.75,2.55),alb,rgh,met)+ggx(N,V,L2,vec3(0.85,0.95,1.15),alb,rgh,met);
+vec3 lc1=(u_env==1)?vec3(3.4,3.15,2.7):((u_env==2)?vec3(3.2,2.15,1.2):vec3(2.9,2.75,2.55));
+vec3 lc2=(u_env==1)?vec3(0.75,1.05,1.45):((u_env==2)?vec3(1.1,0.75,0.45):vec3(0.85,0.95,1.15));
+vec3 col=ggx(N,V,L1,lc1,alb,rgh,met)+ggx(N,V,L2,lc2,alb,rgh,met);
 float ndv=max(dot(N,V),1e-4);vec3 R=reflect(-V,N);
 vec3 F0=mix(vec3(0.04),alb,met);
 vec3 Fibl=F0+(max(vec3(1.0-rgh),F0)-F0)*pow(1.0-ndv,5.0);
@@ -325,7 +386,7 @@ col+=((1.0-Fibl)*(1.0-met)*alb*envLight(N,0.92)*ao+Fibl*envLight(R,rgh)*(ao*0.65
 if(cc>0.01){{
 vec3 Ncc=normalize(mix(Ngeo,N,0.22));float ndvc=max(dot(Ncc,V),1e-4);
 float fcc=0.04+0.96*pow(1.0-ndvc,5.0);
-col=col*(1.0-cc*fcc*0.85)+envLight(reflect(-V,Ncc),0.06)*(fcc*cc*1.15)+ggx(Ncc,V,L1,vec3(2.9,2.75,2.55),vec3(0.04),0.06,0.0)*cc;
+col=col*(1.0-cc*fcc*0.85)+envLight(reflect(-V,Ncc),0.06)*(fcc*cc*1.15)+ggx(Ncc,V,L1,lc1,vec3(0.04),0.06,0.0)*cc;
 }}
 col+=emi*2.4;
 gl_FragColor=vec4(lin2srgb(aces(col*u_ex)),1.0);
@@ -368,7 +429,11 @@ gl.uniform1i(gl.getUniformLocation(prog,'u_cc'),5);
 gl.uniform2f(gl.getUniformLocation(prog,'u_res'),w,h);
 gl.uniform1i(gl.getUniformLocation(prog,'u_geom'),S.geom);
 gl.uniform1i(gl.getUniformLocation(prog,'u_ch'),S.ch);
+gl.uniform1i(gl.getUniformLocation(prog,'u_env'),S.env);
+gl.uniform1i(gl.getUniformLocation(prog,'u_sw'),S.sw);
+gl.uniform1i(gl.getUniformLocation(prog,'u_sw_ch'),S.swCh);
 gl.uniform1f(gl.getUniformLocation(prog,'u_tile'),S.tile);
+gl.uniform1f(gl.getUniformLocation(prog,'u_sw_pos'),S.swPos);
 gl.uniform1f(gl.getUniformLocation(prog,'u_az'),S.az);
 gl.uniform1f(gl.getUniformLocation(prog,'u_el'),S.el);
 gl.uniform1f(gl.getUniformLocation(prog,'u_ex'),S.ex);
@@ -421,5 +486,44 @@ mod tests {
         assert!(html.contains("HAS_EM=true,HAS_CC=true"));
         assert!(!html.contains("https://"), "HTML inspector must be zero-CDN offline");
         assert!(!html.contains("http://"), "HTML inspector must be zero-CDN offline");
+    }
+
+    #[test]
+    fn test_html_viewer_split_wipe_three_envs_and_1x2x3x_tiling() {
+        let maps = PbrMaps {
+            name: "inspector_v1439".to_string(),
+            width: 16,
+            height_px: 16,
+            normal_format: NormalFormat::OpenGl,
+            albedo: ColorBuf::new(16, 16, [0.5, 0.4, 0.3, 1.0]),
+            normal: ColorBuf::new(16, 16, [0.5, 0.5, 1.0, 1.0]),
+            roughness: ScalarBuf::new(16, 16, 0.45),
+            metallic: ScalarBuf::new(16, 16, 0.0),
+            height: ScalarBuf::new(16, 16, 0.5),
+            ao: ScalarBuf::new(16, 16, 0.9),
+            emissive: None,
+            clearcoat: None,
+            bent_normal: None,
+            anisotropy: None,
+            subsurface: None,
+            backend: "cpu-simd".to_string(),
+            compute_ms: 1.0,
+            kernel_ms: 1.0,
+        };
+        let html = encode_html_viewer(&maps, 32);
+        // Zero external CDN URLs
+        assert!(!html.contains("http://") && !html.contains("https://"));
+        // Split-Wipe interactive compare controls + shader uniforms
+        assert!(html.contains("Split-Wipe"));
+        assert!(html.contains("id=\"sw\""));
+        assert!(html.contains("id=\"sw-ch\""));
+        assert!(html.contains("id=\"wipe-line\""));
+        assert!(html.contains("u_sw_pos"));
+        // Three lighting environment presets
+        assert!(html.contains("Studio") && html.contains("Outdoor") && html.contains("Warm"));
+        assert!(html.contains("setEnv(0)") && html.contains("setEnv(1)") && html.contains("setEnv(2)"));
+        assert!(html.contains("u_env"));
+        // 1x / 2x / 3x seamless tiling repeat buttons
+        assert!(html.contains("setTile(1)") && html.contains("setTile(2)") && html.contains("setTile(3)"));
     }
 }

@@ -1,9 +1,9 @@
 [package]
 name = "rugor"
-version = "1.4.38"
+version = "1.4.39"
 edition = "2024"
 rust-version = "1.87"
-description = "AI-native 100% safe pure-Rust GPU/WASM procedural 4K/8K PBR & Photo-to-PBR engine — 100 periodic procedural ops, 40 AAA presets, full extended PBR across glTF 2.0 .glb / OpenUSD #usda 1.0 / MaterialX v1.38 .mtlx (coat/subsurface/anisotropy/emission), Trim-Sheet Atlas (`rugor atlas`), physical `rugor mix`, tiling repetition audit (`rugor inspect`), studio CI `rugor batch`, Look-Dev `rugor sweep`, QA --tile-check/--contact-sheet, CSE+DNE optimizer, per-node `rugor bench`, Mermaid/DOT `rugor graph`, Toksvig --mipmaps, --normal-format gl|dx, --pack orm|rma|unity, from-image --tileable, in-memory wasm_api, 11-ch PBR, HTML5 inspector, eval --autofix, diff CLI & 5-tool MCP."
+description = "AI-native 100% safe pure-Rust GPU/WASM procedural 4K/8K PBR & Photo-to-PBR engine — 100 periodic procedural ops, 40 AAA presets, studio CI material quality gate (`rugor validate`), upgraded zero-CDN WebGL2 HTML5 PBR inspector (Split-Wipe compare, Studio/Outdoor/Warm environments, 1x/2x/3x tiling), full extended PBR across glTF 2.0 .glb / OpenUSD #usda 1.0 / MaterialX v1.38 .mtlx, Trim-Sheet Atlas (`rugor atlas`), physical `rugor mix`, tiling repetition audit (`rugor inspect`), studio CI `rugor batch`, Look-Dev `rugor sweep`, CSE+DNE optimizer, per-node `rugor bench`, Toksvig --mipmaps, --normal-format gl|dx, --pack orm|rma|unity, from-image --tileable, in-memory wasm_api, 11-ch PBR & 5-tool MCP."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/bary-lab/rugor"

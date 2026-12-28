@@ -1122,6 +1122,305 @@ pub fn analyze_tiling_repetition(maps: &PbrMaps) -> TilingRepetitionReport {
     }
 }
 
+/// Quality gate policy for studio CI material validation (`rugor validate`).
+#[derive(Debug, Clone)]
+pub struct ValidatePolicy {
+    pub res: u32,
+    pub min_score: u32,
+    pub max_dead_nodes: usize,
+    pub max_periodicity: f64,
+    pub strict: bool,
+}
+
+impl Default for ValidatePolicy {
+    fn default() -> Self {
+        Self {
+            res: 256,
+            min_score: 85,
+            max_dead_nodes: 0,
+            max_periodicity: 0.85,
+            strict: false,
+        }
+    }
+}
+
+/// Per-material validation record returned by `validate_dsl_source` / `validate_path`.
+#[derive(Debug, Clone)]
+pub struct MaterialValidationItem {
+    pub source: String,
+    pub material: String,
+    pub passed: bool,
+    pub score: u32,
+    pub dead_nodes: usize,
+    pub seam_edge_delta_max: f64,
+    pub periodicity_index: f64,
+    pub clip_warnings: Vec<String>,
+    pub violations: Vec<String>,
+}
+
+impl MaterialValidationItem {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("source", JsonValue::s(&self.source)),
+            ("material", JsonValue::s(&self.material)),
+            ("passed", JsonValue::b(self.passed)),
+            ("score", JsonValue::u(self.score as usize)),
+            ("dead_nodes", JsonValue::u(self.dead_nodes)),
+            ("seam_edge_delta_max", JsonValue::n(self.seam_edge_delta_max)),
+            ("periodicity_index", JsonValue::n(self.periodicity_index)),
+            (
+                "clip_warnings",
+                JsonValue::arr(self.clip_warnings.iter().map(JsonValue::s).collect()),
+            ),
+            (
+                "violations",
+                JsonValue::arr(self.violations.iter().map(JsonValue::s).collect()),
+            ),
+        ])
+    }
+}
+
+/// Aggregated studio CI validation summary across 1..N `.rgm` materials.
+#[derive(Debug, Clone)]
+pub struct ValidationSummary {
+    pub total: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub all_passed: bool,
+    pub items: Vec<MaterialValidationItem>,
+}
+
+impl ValidationSummary {
+    pub fn from_items(items: Vec<MaterialValidationItem>) -> Self {
+        let total = items.len();
+        let passed = items.iter().filter(|i| i.passed).count();
+        let failed = total.saturating_sub(passed);
+        Self {
+            total,
+            passed,
+            failed,
+            all_passed: total > 0 && failed == 0,
+            items,
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("total", JsonValue::u(self.total)),
+            ("passed", JsonValue::u(self.passed)),
+            ("failed", JsonValue::u(self.failed)),
+            ("all_passed", JsonValue::b(self.all_passed)),
+            (
+                "items",
+                JsonValue::arr(self.items.iter().map(MaterialValidationItem::to_json).collect()),
+            ),
+        ])
+    }
+}
+
+/// Validate a single `.rgm` DSL source string against studio CI gates (syntax, DAG dead nodes,
+/// PBR physics score, histogram clipping, seam continuity, and tiling periodicity). Never panics.
+pub fn validate_dsl_source(
+    source: &str,
+    dsl: &str,
+    policy: &ValidatePolicy,
+    backend: crate::EvalBackend,
+) -> MaterialValidationItem {
+    let mut violations = Vec::new();
+    let res = policy.res.clamp(64, 1024);
+
+    let graph = match crate::dsl::parse_rgm(dsl) {
+        Ok(g) => g,
+        Err(e) => {
+            violations.push(format!("syntax/parse error: {e}"));
+            return MaterialValidationItem {
+                source: source.to_string(),
+                material: String::new(),
+                passed: false,
+                score: 0,
+                dead_nodes: 0,
+                seam_edge_delta_max: 0.0,
+                periodicity_index: 0.0,
+                clip_warnings: Vec::new(),
+                violations,
+            };
+        }
+    };
+
+    let stats = match graph.inspect_stats(Some((res, res))) {
+        Ok(s) => s,
+        Err(e) => {
+            violations.push(format!("DAG validation error: {e}"));
+            return MaterialValidationItem {
+                source: source.to_string(),
+                material: graph.name,
+                passed: false,
+                score: 0,
+                dead_nodes: 0,
+                seam_edge_delta_max: 0.0,
+                periodicity_index: 0.0,
+                clip_warnings: Vec::new(),
+                violations,
+            };
+        }
+    };
+
+    if stats.dead_nodes > policy.max_dead_nodes {
+        violations.push(format!(
+            "dead_nodes={} exceeds max_dead_nodes={}",
+            stats.dead_nodes, policy.max_dead_nodes
+        ));
+    }
+
+    let maps = match crate::evaluate(&graph, Some(res), backend) {
+        Ok(m) => m,
+        Err(e) => {
+            violations.push(format!("evaluation error: {e}"));
+            return MaterialValidationItem {
+                source: source.to_string(),
+                material: graph.name,
+                passed: false,
+                score: 0,
+                dead_nodes: stats.dead_nodes,
+                seam_edge_delta_max: 0.0,
+                periodicity_index: 0.0,
+                clip_warnings: Vec::new(),
+                violations,
+            };
+        }
+    };
+
+    let audit = audit_pbr_maps(&maps);
+    if audit.score < policy.min_score {
+        let codes: Vec<&str> = audit.issues.iter().map(|i| i.code.as_str()).collect();
+        violations.push(format!(
+            "score={}/100 below min_score={} (issues: {})",
+            audit.score,
+            policy.min_score,
+            if codes.is_empty() {
+                "none".to_string()
+            } else {
+                codes.join(", ")
+            }
+        ));
+    }
+
+    let hist = analyze_pbr_histograms(&maps);
+    if policy.strict && !hist.warnings.is_empty() {
+        for w in &hist.warnings {
+            violations.push(format!("strict histogram clipping: {w}"));
+        }
+    }
+
+    let tiling = analyze_tiling_repetition(&maps);
+    if tiling.seam_edge_delta_max > 0.22 && tiling.seam_gradient_ratio > 4.5 {
+        violations.push(format!(
+            "seam discontinuity: max_delta={:.4} ({:.2}x interior)",
+            tiling.seam_edge_delta_max, tiling.seam_gradient_ratio
+        ));
+    }
+    if tiling.periodicity_index > policy.max_periodicity {
+        violations.push(format!(
+            "periodicity_index={:.3} exceeds max_periodicity={:.3}",
+            tiling.periodicity_index, policy.max_periodicity
+        ));
+    }
+
+    MaterialValidationItem {
+        source: source.to_string(),
+        material: graph.name,
+        passed: violations.is_empty(),
+        score: audit.score,
+        dead_nodes: stats.dead_nodes,
+        seam_edge_delta_max: tiling.seam_edge_delta_max,
+        periodicity_index: tiling.periodicity_index,
+        clip_warnings: hist.warnings,
+        violations,
+    }
+}
+
+/// Validate all 40 built-in flagship presets against a `ValidatePolicy`.
+pub fn validate_all_presets(
+    policy: &ValidatePolicy,
+    backend: crate::EvalBackend,
+) -> ValidationSummary {
+    let items: Vec<MaterialValidationItem> = crate::presets::PRESETS
+        .iter()
+        .map(|p| validate_dsl_source(p.id, p.dsl, policy, backend))
+        .collect();
+    ValidationSummary::from_items(items)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn collect_rgm_recursive_inner(
+    dir: &std::path::Path,
+    out: &mut Vec<std::path::PathBuf>,
+) -> Result<(), String> {
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("read_dir '{}' failed: {e}", dir.display()))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| format!("read_dir entry error: {e}"))?;
+        let p = entry.path();
+        if p.is_dir() {
+            collect_rgm_recursive_inner(&p, out)?;
+        } else if p
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rgm"))
+        {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+/// Collect a single `.rgm` file or recursively scan a directory for all `*.rgm` files (sorted).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn collect_rgm_files_recursive(path: &std::path::Path) -> Result<Vec<std::path::PathBuf>, String> {
+    if !path.exists() {
+        return Err(format!("validation path '{}' does not exist", path.display()));
+    }
+    if path.is_file() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    let mut files = Vec::new();
+    collect_rgm_recursive_inner(path, &mut files)?;
+    crate::compact_sort_by(&mut files, |a, b| a.cmp(b));
+    if files.is_empty() {
+        return Err(format!("no .rgm files found under '{}'", path.display()));
+    }
+    Ok(files)
+}
+
+/// Validate a single `.rgm` file or recursively validate all `*.rgm` files under a directory.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn validate_path(
+    path: &std::path::Path,
+    policy: &ValidatePolicy,
+    backend: crate::EvalBackend,
+) -> Result<ValidationSummary, String> {
+    let files = collect_rgm_files_recursive(path)?;
+    let mut items = Vec::with_capacity(files.len());
+    for f in files {
+        let label = f.to_string_lossy().to_string();
+        match std::fs::read_to_string(&f) {
+            Ok(dsl) => items.push(validate_dsl_source(&label, &dsl, policy, backend)),
+            Err(e) => items.push(MaterialValidationItem {
+                source: label,
+                material: String::new(),
+                passed: false,
+                score: 0,
+                dead_nodes: 0,
+                seam_edge_delta_max: 0.0,
+                periodicity_index: 0.0,
+                clip_warnings: Vec::new(),
+                violations: vec![format!("read error: {e}")],
+            }),
+        }
+    }
+    Ok(ValidationSummary::from_items(items))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1316,5 +1615,49 @@ mod tests {
         let r_ramp = analyze_tiling_repetition(&mk_from_alb(ramp));
         assert!(r_ramp.seam_edge_delta_max > 0.95);
         assert!(r_ramp.warnings.iter().any(|s| s.contains("seam edge discontinuity")));
+    }
+
+    #[test]
+    fn test_validate_dsl_source_pass_fail_dead_nodes_and_strict_clip() {
+        let pol = ValidatePolicy {
+            res: 64,
+            min_score: 90,
+            max_dead_nodes: 0,
+            max_periodicity: 0.90,
+            strict: false,
+        };
+        let good = crate::presets::find_preset("weathered_brick").unwrap();
+        let ok_item = validate_dsl_source(good.id, good.dsl, &pol, crate::EvalBackend::Cpu);
+        assert!(ok_item.passed && ok_item.score == 100 && ok_item.violations.is_empty());
+
+        // 1. Malformed syntax -> clean failure, zero panic
+        let bad_syn = validate_dsl_source("broken.rgm", "material {{{", &pol, crate::EvalBackend::Cpu);
+        assert!(!bad_syn.passed);
+        assert!(bad_syn.violations.iter().any(|v| v.contains("syntax/parse error")));
+
+        // 2. Dead node + blown-out dielectric albedo -> fails BOTH dead_nodes and min_score
+        let bad_dsl = r#"material "ci_bad_mat" {
+  res: 64
+  h = fbm(mode=simplex, scale=4, octaves=3)
+  unused_dead = perlin(scale=8)
+  alb = color(#ffffff)
+  n = height_to_normal(src=h, strength=2.0)
+  ao = constant(0.01)
+  r = constant(0.01)
+  m = constant(0.0)
+  output { albedo: alb  normal: n  roughness: r  metallic: m  height: h  ao: ao }
+}"#;
+        let bad_item = validate_dsl_source("bad.rgm", bad_dsl, &pol, crate::EvalBackend::Cpu);
+        assert!(!bad_item.passed);
+        assert_eq!(bad_item.dead_nodes, 1);
+        assert!(bad_item.violations.iter().any(|v| v.contains("dead_nodes=1")));
+        assert!(bad_item.violations.iter().any(|v| v.contains("below min_score")));
+
+        // 3. Strict mode escalates roughness low-clipping warning to hard violation
+        let strict_pol = ValidatePolicy { strict: true, ..pol };
+        let strict_item = validate_dsl_source("bad.rgm", bad_dsl, &strict_pol, crate::EvalBackend::Cpu);
+        assert!(strict_item.violations.iter().any(|v| v.contains("strict histogram clipping")));
+        let summary = ValidationSummary::from_items(vec![ok_item, strict_item]);
+        assert_eq!((summary.total, summary.passed, summary.failed, summary.all_passed), (2, 1, 1, false));
     }
 }

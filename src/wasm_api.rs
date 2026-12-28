@@ -2,7 +2,10 @@
 //! Provides direct string/byte entry points for browser UIs (e.g. `bary-web`) and embedded hosts
 //! without requiring filesystem access or threads.
 
-use crate::audit::{analyze_pbr_histograms, analyze_tiling_repetition, audit_pbr_maps, diff_pbr_maps};
+use crate::audit::{
+    analyze_pbr_histograms, analyze_tiling_repetition, audit_pbr_maps, diff_pbr_maps,
+    validate_dsl_source, ValidatePolicy,
+};
 use crate::cpu::profile_cpu_dims;
 use crate::dsl::{
     diff_graphs, export_graph_dot as dsl_export_graph_dot,
@@ -290,6 +293,28 @@ pub fn export_mtlx_string(dsl: &str, res: u32) -> Result<String, String> {
     let graph = parse_rgm(dsl)?;
     let maps = evaluate(&graph, Some(res.clamp(64, 2048)), EvalBackend::Auto)?;
     Ok(mtlx::encode_mtlx(&maps, "png"))
+}
+
+/// Run studio CI quality validation (`rugor validate`) on a `.rgm` DSL string in memory and return JSON.
+pub fn validate_dsl_json(
+    source: &str,
+    dsl: &str,
+    res: u32,
+    min_score: u32,
+    max_dead_nodes: usize,
+    max_periodicity: f64,
+    strict: bool,
+) -> String {
+    let policy = ValidatePolicy {
+        res: res.clamp(64, 1024),
+        min_score,
+        max_dead_nodes,
+        max_periodicity,
+        strict,
+    };
+    validate_dsl_source(source, dsl, &policy, EvalBackend::Auto)
+        .to_json()
+        .to_json_pretty()
 }
 
 /// Synthesize a `.rgm` DSL and encode an OpenUSD `#usda 1.0` scene + `UsdPreviewSurface` in memory.
@@ -668,5 +693,24 @@ mod tests {
             assert_eq!(&bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         }
         assert!(pack_atlas_channel_png_bytes(&[a, b], 64, Some(2), "bogus").is_err());
+    }
+
+    #[test]
+    fn test_wasm_api_validate_dsl_json_pass_and_violations() {
+        let good = find_preset("calacatta_gold_marble").unwrap().dsl;
+        let ok_j = parse_json(&validate_dsl_json("marble.rgm", good, 64, 90, 0, 0.85, false)).unwrap();
+        assert_eq!(ok_j.get("passed").unwrap().as_bool(), Some(true));
+        assert_eq!(ok_j.get("score").unwrap().as_u64(), Some(100));
+        assert_eq!(ok_j.get("dead_nodes").unwrap().as_u64(), Some(0));
+
+        // Regular 4x4 geometric mosaic cleanly triggers periodicity gate under tight threshold
+        let geom = find_preset("moroccan_zellige_mosaic").unwrap().dsl;
+        let per_j = parse_json(&validate_dsl_json("zellige.rgm", geom, 64, 90, 0, 0.50, false)).unwrap();
+        assert_eq!(per_j.get("passed").unwrap().as_bool(), Some(false));
+        assert_eq!(per_j.get("score").unwrap().as_u64(), Some(100));
+
+        let bad_j = parse_json(&validate_dsl_json("bad.rgm", "invalid {{{", 64, 85, 0, 0.85, true)).unwrap();
+        assert_eq!(bad_j.get("passed").unwrap().as_bool(), Some(false));
+        assert!(!bad_j.get("violations").unwrap().as_array().unwrap().is_empty());
     }
 }

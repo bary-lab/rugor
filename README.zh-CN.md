@@ -8,13 +8,14 @@
 
 ---
 
-## 核心亮点与实测指标（`v1.4.38` — Apple M1，8 核 GPU / 8 核 CPU）
+## 核心亮点与实测指标（`v1.4.39` — Apple M1，8 核 GPU / 8 核 CPU）
 
-| 能力维度 | 目标预算 | **实测结果（`rugor v1.4.38`）** |
+| 能力维度 | 目标预算 | **实测结果（`rugor v1.4.39`）** |
 |---|---|---|
-| **`lite` 二进制（`release-lite`，零 GPU，多核 CPU SIMD）** | `<= 845 KB` | **`816 KB`**（`835,968 bytes`，无损深度瘦身 **`-64.6 KB`**，满载 **百算子 + 40 预设**！） |
-| **完整 GPU 二进制（`release-lite`，`wgpu 31` Metal/Vulkan/DX12）** | `<= 2.48 MiB` | **`2.44 MiB`**（`2,553,504 bytes`，同步无损瘦身 **`-64.5 KB`**！） |
-| **MaterialX `.mtlx` 全高级 PBR 对齐与零 `HashMap` 瘦身** | 246+ 测试 / 零 HashMap | 完整贯通 `open_pbr_surface` + `standard_surface`（`coat`/`coat_roughness`/`coat_IOR`、`subsurface`/`subsurface_scale`/`subsurface_color`、`specular_anisotropy`、`emission`/`emission_color` 与 `MAT_STD_*`），`rugor-lite` 彻底清零 `HashMap`/`HashSet`（**247/247 全绿**！） |
+| **`lite` 二进制（`release-lite`，零 GPU，多核 CPU SIMD）** | `<= 850 KB` | **`816 KB`**（`836,032 bytes`，新增 `rugor validate` 与 HTML5 检视器升级仅增 **`+64 B`**！） |
+| **完整 GPU 二进制（`release-lite`，`wgpu 31` Metal/Vulkan/DX12）** | `<= 2.50 MiB` | **`2.44 MiB`**（`2,553,552 bytes`，仅增 **`+48 B`**！） |
+| **工作室 CI 质检卡点（`rugor validate`）与零 CDN HTML5 检视器升级** | 250+ 测试里程碑 | 支持单文件/递归目录/`--all-presets` CI 门禁（`--min-score`/`--max-dead-nodes`/`--max-periodicity`/`--strict` 非零退出）+ HTML5 分屏滑块对比、Studio/Outdoor/Warm 三套环境光与 1×/2×/3× 平铺（**253/253 全绿**！） |
+| **MaterialX `.mtlx` 全高级 PBR 对齐与零 `HashMap` 瘦身** | Lite 零 HashMap | 完整贯通 `open_pbr_surface` + `standard_surface`（`coat`/`coat_roughness`/`coat_IOR`、`subsurface`/`subsurface_scale`/`subsurface_color`、`specular_anisotropy`、`emission`/`emission_color` 与 `MAT_STD_*`），`rugor-lite` 彻底清零 `HashMap`/`HashSet` |
 | **100 算子与 40 套预设历史双里程碑（`tufted_leather`、`rattan_weave`、`zellige`、`auto_levels` 与第 38–40 套预设）** | 100 算子 / 40 预设 / 240+ 测试 | 菱形拉扣真皮 `tufted_leather` + 藤编 `rattan_weave` + 摩洛哥八芒星 `zellige(height\|id\|mask)` + 自动动态范围 `auto_levels`（标量\|彩色）+ 锁子甲（`340 tok`）、扇形石板路（`352 tok`）与摩洛哥釉面马赛克（`367 tok`）全 `100/100` |
 | **96 算子与 37 套预设（`chainmail`、`fan_cobble`、`lathe_spin` 与第 36–37 套预设）** | 96 算子 / 37 预设 / 230+ 测试 | 3D 深度排序 4-in-1 锁子甲 `chainmail(height\|mask)` + 欧洲扇形石板 `fan_cobble(height\|id)` + 同心 CNC 旋纹 `lathe_spin`（`< 0.015` MAE）+ 亮光碳纤维（`297 tok`）与翡翠沉金主板（`378 tok`）双 `100/100` |
 | **93 算子套件（`carbon_fiber`、`circuit_board`、`tonemap` ACES/Reinhard）** | 93 算子 / 223+ 测试 | 2×2 斜纹 `carbon_fiber(height\|orient\|sheen)` + 无缝 45° PCB `circuit_board(height\|traces\|pads)` + 电影级 `tonemap(aces\|reinhard\|exposure)`（`< 0.015` MAE） |
@@ -65,7 +66,7 @@
 | **ASWF MaterialX v1.38 `.mtlx` 导出（`--mtlx`）** | 影视 / USD 标准 | `<open_pbr_surface>` + `<standard_surface>` + `<displacement>` + `<tiledimage>`（含 `subsurface_weight` 与 `specular_roughness_anisotropy`） |
 | **过程化节点算子库（CPU↔GPU 数值一致性 `< 0.015` MAE）** | 100 算子里程碑 | **100 个 100% 四方连续节点**（含 `tufted_leather`、`rattan_weave`、`zellige`、`auto_levels`、`chainmail`、`fan_cobble`、`lathe_spin`、`carbon_fiber`、`circuit_board`、`tonemap`、`rivets`、`bilateral_blur`、`stained_glass`、`crosshatch`、`diamond_plate`、`posterize_smooth`、`chevron`、`unsharp_mask`、`non_uniform_blur`、`non_uniform_dir_blur`、标量/彩色 `slope_blur`、`swirl`、`emboss`、`tri_tile`、`chromatic_shift`、`crater`、`hex_tile`、`ripple`、`channel_mix`、`herringbone`、`dust_accumulate`、`crystal_facets`、`edge_mask`、`knurling`、`caustics`、`flow_warp`、`scales`、`shape_splatter`、`color_balance`、`tile_heal`、`marble_veins`、`gabor_noise`、`distance`、`halftone`、`height_blend`、`scratches`、`wood_grain`、`fabric_weave`、`weave`、`kuwahara`、`cracks`、`curvature_ms`、`gradient_dynamic`、`quantize`、`reaction_diffusion`、`dir_blur`、`morphology`、`hsl_adjust`、`normal_blend`、`height_to_thickness`、`spline_stroke`、`stochastic_tile`、`delight`、`height_to_bent_normal`、`multi_dir_warp`、`flood_fill_*` 等） |
 | **声明式 `.rgm` DSL Token 占用** | `< 1,000` tokens | **40 套旗舰 AAA 预设均在 `202 – 627` tokens** |
-| **跨平台 CI 与自动化测试（零警告）** | 246+ 测试 | **247/247 测试全绿**（150 项单元 + 97 项集成；Linux + macOS + Windows + `wasm32` CI + 自动化 Release 二进制） |
+| **跨平台 CI 与自动化测试（零警告）** | 250+ 测试 | **253/253 测试全绿**（153 项单元 + 100 项集成；Linux + macOS + Windows + `wasm32` CI + 自动化 Release 二进制） |
 | **MCP 协议集成** | 精简 5 工具 stdio | `rugor_describe`, `rugor_generate`（支持 DSL/预设/`image_path` 与 `usd`/`mtlx`/`html`/`normal_16bit`）, `rugor_eval`, `rugor_preview`, `rugor_patch` |
 
 ---

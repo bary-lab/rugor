@@ -8,13 +8,14 @@
 
 ---
 
-## Key Highlights & Verified Metrics (`v1.4.38` — Apple M1, 8-Core GPU / 8-Core CPU)
+## Key Highlights & Verified Metrics (`v1.4.39` — Apple M1, 8-Core GPU / 8-Core CPU)
 
-| Capability | Target | **Measured (`rugor v1.4.38`)** |
+| Capability | Target | **Measured (`rugor v1.4.39`)** |
 |---|---|---|
-| **`lite` Binary (`release-lite`, zero GPU, multi-core CPU SIMD)** | `<= 845 KB` | **`816 KB`** (`835,968 bytes`, **`-64.6 KB`** lossless slimming while housing **100 ops + 40 presets**!) |
-| **Full GPU Binary (`release-lite`, `wgpu 31` Metal/Vulkan/DX12)** | `<= 2.48 MiB` | **`2.44 MiB`** (`2,553,504 bytes`, **`-64.5 KB`** lossless slimming!) |
-| **MaterialX `.mtlx` Full Extended PBR & 3-Standard Parity (`glb`/`usda`/`mtlx`)** | 246+ Tests / 0 HashMap | Complete `open_pbr_surface` + `standard_surface` (`coat`/`coat_roughness`/`coat_IOR`, `subsurface`/`subsurface_scale`/`subsurface_color`, `specular_anisotropy`, `emission`/`emission_color`, `MAT_STD_*`) + **0 `HashMap`/`HashSet`** in `rugor-lite` (**247/247 PASS**!) |
+| **`lite` Binary (`release-lite`, zero GPU, multi-core CPU SIMD)** | `<= 850 KB` | **`816 KB`** (`836,032 bytes`, **`+64 B`** vs `v1.4.38` after adding `rugor validate` + upgraded HTML5 inspector!) |
+| **Full GPU Binary (`release-lite`, `wgpu 31` Metal/Vulkan/DX12)** | `<= 2.50 MiB` | **`2.44 MiB`** (`2,553,552 bytes`, **`+48 B`** vs `v1.4.38`!) |
+| **Studio CI Quality Gate (`rugor validate`) & Upgraded HTML5 WebGL2 Inspector** | 250+ Tests Milestone | Recursive `.rgm`/`--all-presets` CI gate (`--min-score`, `--max-dead-nodes`, `--max-periodicity`, `--strict`, non-zero exit) + zero-CDN HTML5 Split-Wipe compare, Studio/Outdoor/Warm environments & 1×/2×/3× tiling (**253/253 PASS**!) |
+| **MaterialX `.mtlx` Full Extended PBR & 3-Standard Parity (`glb`/`usda`/`mtlx`)** | 0 HashMap in Lite | Complete `open_pbr_surface` + `standard_surface` (`coat`/`coat_roughness`/`coat_IOR`, `subsurface`/`subsurface_scale`/`subsurface_color`, `specular_anisotropy`, `emission`/`emission_color`, `MAT_STD_*`) + **0 `HashMap`/`HashSet`** in `rugor-lite` |
 | **100 Ops & 40 Presets Historic Milestone (`tufted_leather`, `rattan_weave`, `zellige`, `auto_levels` & Presets #38–#40)** | 100 Ops / 40 Presets / 240+ Tests | Diamond `tufted_leather` + woven `rattan_weave` + Moroccan 8-star `zellige(height\|id\|mask)` + `auto_levels` (Scalar\|Color) + `medieval_chainmail_armor` (`340 tok`), `european_fan_cobble` (`352 tok`) & `moroccan_zellige_mosaic` (`367 tok`), all `100/100` |
 | **96 Ops & 37 Presets (`chainmail`, `fan_cobble`, `lathe_spin` & Presets #36–#37)** | 96 Ops / 37 Presets / 230+ Tests | 3D Z-sorted 4-in-1 `chainmail(height\|mask)` + European `fan_cobble(height\|id)` + concentric CNC `lathe_spin` (`< 0.015` MAE) + `glossy_carbon_fiber` (`297 tok`) & `cyber_pcb_motherboard` (`378 tok`) dual `100/100` |
 | **93 Ops Suite (`carbon_fiber`, `circuit_board`, `tonemap` ACES/Reinhard)** | 93 Ops / 223+ Tests | 2×2 twill `carbon_fiber(height\|orient\|sheen)` + seamless 45° PCB `circuit_board(height\|traces\|pads)` + filmic `tonemap(aces\|reinhard\|exposure)` (`< 0.015` MAE) |
@@ -65,7 +66,7 @@
 | **ASWF MaterialX v1.38 `.mtlx` Export (`--mtlx`)** | VFX / USD standard | `<open_pbr_surface>` + `<standard_surface>` + `<displacement>` + `<tiledimage>` (incl. `subsurface_weight`, `specular_roughness_anisotropy`) |
 | **Substance-Grade Procedural Ops (CPU↔GPU `< 0.015` MAE)** | 100 Ops Milestone | **100 ops** (incl. `tufted_leather`, `rattan_weave`, `zellige`, `auto_levels`, `chainmail`, `fan_cobble`, `lathe_spin`, `carbon_fiber`, `circuit_board`, `tonemap`, `rivets`, `bilateral_blur`, `stained_glass`, `crosshatch`, `diamond_plate`, `posterize_smooth`, `chevron`, `unsharp_mask`, `non_uniform_blur`, `non_uniform_dir_blur`, Scalar/Color `slope_blur`, `swirl`, `emboss`, `tri_tile`, `chromatic_shift`, `crater`, `hex_tile`, `ripple`, `channel_mix`, `herringbone`, `dust_accumulate`, `crystal_facets`, `edge_mask`, `knurling`, `caustics`, `flow_warp`, `scales`, `shape_splatter`, `color_balance`, `tile_heal`, `marble_veins`, `gabor_noise`, `distance`, `halftone`, `height_blend`, `scratches`, `wood_grain`, `fabric_weave`, `weave`, `kuwahara`, `cracks`, `curvature_ms`, `gradient_dynamic`, `quantize`, `reaction_diffusion`, `dir_blur`, `morphology`, `hsl_adjust`, `normal_blend`, `height_to_thickness`, `spline_stroke`, `stochastic_tile`, `delight`, `height_to_bent_normal`, `multi_dir_warp`, `flood_fill_*`, `image_input`, `edge_detect`, `splatter`) |
 | **Declarative `.rgm` DSL Token Footprint** | `< 1,000` tokens | **`202 – 627` tokens** across all 40 AAA presets |
-| **Automated Test Coverage (`RUSTFLAGS="-D warnings"`)** | 246+ Tests | **247/247 PASS** (150 unit + 97 integration tests; Linux + macOS + Windows + `wasm32` CI + automated release binaries) |
+| **Automated Test Coverage (`RUSTFLAGS="-D warnings"`)** | 250+ Tests | **253/253 PASS** (153 unit + 100 integration tests; Linux + macOS + Windows + `wasm32` CI + automated release binaries) |
 | **MCP Integration** | Slim 5-tool stdio | `rugor_describe`, `rugor_generate` (DSL/preset/`image_path` + `usd`/`mtlx`/`html`/`normal_16bit`), `rugor_eval`, `rugor_preview`, `rugor_patch` |
 
 ---

@@ -5289,3 +5289,180 @@ fn test_cli_build_mtlx_full_extended_pbr_end_to_end() {
     }
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_cli_validate_recursive_dir_pass_and_nonzero_exit_on_violations() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp = std::env::temp_dir().join(format!("rugor_validate_v1439_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let sub_a = tmp.join("clean").join("stone");
+    let sub_b = tmp.join("clean").join("metal");
+    fs::create_dir_all(&sub_a).unwrap();
+    fs::create_dir_all(&sub_b).unwrap();
+
+    fs::write(
+        sub_a.join("brick.rgm"),
+        find_preset("weathered_brick").unwrap().dsl,
+    )
+    .unwrap();
+    fs::write(
+        sub_b.join("titanium.rgm"),
+        find_preset("brushed_titanium").unwrap().dsl,
+    )
+    .unwrap();
+
+    // 1. Clean recursive directory -> exits 0 with valid JSON report
+    let ok = std::process::Command::new(bin)
+        .args([
+            "validate",
+            tmp.join("clean").to_str().unwrap(),
+            "--res",
+            "64",
+            "--min-score",
+            "90",
+            "--max-dead-nodes",
+            "0",
+            "--max-periodicity",
+            "0.95",
+            "--backend",
+            "cpu",
+            "--json",
+        ])
+        .output()
+        .expect("run rugor validate clean dir");
+    assert!(
+        ok.status.success(),
+        "clean dir should pass: {}",
+        String::from_utf8_lossy(&ok.stdout)
+    );
+    let j_ok = parse_json(&String::from_utf8_lossy(&ok.stdout)).unwrap();
+    assert_eq!(j_ok.get("total").unwrap().as_u64(), Some(2));
+    assert_eq!(j_ok.get("passed").unwrap().as_u64(), Some(2));
+    assert_eq!(j_ok.get("all_passed").unwrap().as_bool(), Some(true));
+
+    // 2. Inject a broken/dead-node material -> MUST exit non-zero (CI fail) and list concrete violations!
+    let bad_dsl = r#"material "ci_offender" {
+  res: 64
+  h = fbm(mode=simplex, scale=4, octaves=3)
+  dead_junk = perlin(scale=6)
+  alb = color(#ffffff)
+  n = height_to_normal(src=h, strength=2.0)
+  ao = constant(0.01)
+  r = constant(0.01)
+  m = constant(0.0)
+  output { albedo: alb  normal: n  roughness: r  metallic: m  height: h  ao: ao }
+}"#;
+    let bad_path = sub_b.join("offender.rgm");
+    fs::write(&bad_path, bad_dsl).unwrap();
+
+    let fail = std::process::Command::new(bin)
+        .args([
+            "validate",
+            tmp.join("clean").to_str().unwrap(),
+            "--res",
+            "64",
+            "--min-score",
+            "90",
+            "--max-dead-nodes",
+            "0",
+            "--strict",
+            "--backend",
+            "cpu",
+            "--json",
+        ])
+        .output()
+        .expect("run rugor validate failing dir");
+    assert!(!fail.status.success(), "dir with offending material MUST exit non-zero");
+    let j_fail = parse_json(&String::from_utf8_lossy(&fail.stdout)).unwrap();
+    assert_eq!(j_fail.get("total").unwrap().as_u64(), Some(3));
+    assert_eq!(j_fail.get("failed").unwrap().as_u64(), Some(1));
+    assert_eq!(j_fail.get("all_passed").unwrap().as_bool(), Some(false));
+
+    // 3. Single file validation works directly
+    let single = std::process::Command::new(bin)
+        .args([
+            "validate",
+            sub_a.join("brick.rgm").to_str().unwrap(),
+            "--res",
+            "64",
+            "--backend",
+            "cpu",
+        ])
+        .output()
+        .expect("run rugor validate single file");
+    assert!(single.status.success());
+    let txt = String::from_utf8_lossy(&single.stdout);
+    assert!(txt.contains("1/1 PASSED") && txt.contains("[PASS]"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_cli_validate_all_presets_40_pass_and_json_report() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let out = std::process::Command::new(bin)
+        .args([
+            "validate",
+            "--all-presets",
+            "--res",
+            "64",
+            "--min-score",
+            "95",
+            "--max-dead-nodes",
+            "0",
+            "--max-periodicity",
+            "1.0",
+            "--backend",
+            "cpu",
+            "--json",
+        ])
+        .output()
+        .expect("run rugor validate --all-presets");
+    assert!(
+        out.status.success(),
+        "validate --all-presets failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let j = parse_json(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert_eq!(j.get("total").unwrap().as_u64(), Some(40));
+    assert_eq!(j.get("passed").unwrap().as_u64(), Some(40));
+    assert_eq!(j.get("failed").unwrap().as_u64(), Some(0));
+    assert_eq!(j.get("all_passed").unwrap().as_bool(), Some(true));
+}
+
+#[test]
+fn test_cli_html_viewer_upgraded_split_wipe_env_and_tiling_zero_cdn() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp = std::env::temp_dir().join(format!("rugor_html_v1439_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let st = std::process::Command::new(bin)
+        .args([
+            "build",
+            "--preset",
+            "moroccan_zellige_mosaic",
+            "-r",
+            "64",
+            "--html",
+            "--no-glb",
+            "--backend",
+            "cpu",
+            "-o",
+            tmp.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run rugor build --html");
+    assert!(st.status.success(), "CLI --html failed: {}", String::from_utf8_lossy(&st.stderr));
+
+    let html = fs::read_to_string(tmp.join("moroccan_zellige_mosaic_viewer.html"))
+        .expect("read viewer html");
+    assert!(html.starts_with("<!DOCTYPE html>"));
+    assert!(!html.contains("http://") && !html.contains("https://"), "must be zero-CDN offline HTML5");
+    assert!(html.contains("Split-Wipe") && html.contains("id=\"wipe-line\"") && html.contains("u_sw_pos"));
+    assert!(html.contains("Studio") && html.contains("Outdoor") && html.contains("Warm") && html.contains("u_env"));
+    assert!(html.contains("setTile(1)") && html.contains("setTile(2)") && html.contains("setTile(3)"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
