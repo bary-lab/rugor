@@ -2342,6 +2342,31 @@ mod inner {
                 ];
                 Ok(push_s("op_scales", params, None, None, None, None, pool, dispatches))
             }
+            "knurling" => {
+                params.u_extra[0] = node.get_u32("cells_x", 16).clamp(2, 128);
+                params.u_extra[1] = node.get_u32("cells_y", 16).clamp(2, 128);
+                params.u_extra[2] = u32::from(
+                    node.get_str("mode", "diamond").eq_ignore_ascii_case("straight")
+                        || node.get_str("mode", "diamond").eq_ignore_ascii_case("linear"),
+                );
+                params.p0 = [
+                    node.get_f32("flat_top", 0.15),
+                    node.get_f32("bevel", 0.35),
+                    0.0,
+                    0.0,
+                ];
+                Ok(push_s("op_knurling", params, None, None, None, None, pool, dispatches))
+            }
+            "caustics" => {
+                params.u_extra[0] = node.get_u32("octaves", 2).clamp(1, 4);
+                params.p0 = [
+                    node.get_f32("scale", 6.0),
+                    node.get_f32("sharpness", 4.0),
+                    node.get_f32("distortion", 0.35),
+                    0.0,
+                ];
+                Ok(push_s("op_caustics", params, None, None, None, None, pool, dispatches))
+            }
             "kuwahara" => {
                 let src_id = node.get_ref("src").ok_or("kuwahara requires src")?;
                 let src = *slots.get(src_id).ok_or("kuwahara missing src")?;

@@ -9,7 +9,10 @@ use crate::dsl::{
     export_graph_mermaid as dsl_export_graph_mermaid, optimize_graph, optimize_graph_dne,
     parse_rgm,
 };
-use crate::export::{encode_normal_buf_png, encode_normal_png, encode_packed_png, glb, mtlx, png, usd, PackFormat};
+use crate::export::{
+    encode_contact_sheet_png, encode_normal_buf_png, encode_normal_png, encode_packed_png,
+    encode_tile_check_2x2_png, glb, mtlx, png, usd, PackFormat,
+};
 use crate::image::{f32_to_u16, f32_to_u8, linear_to_srgb, NormalFormat};
 use crate::json::JsonValue;
 use crate::mipmap::generate_pbr_mipmaps;
@@ -350,6 +353,20 @@ pub fn profile_dsl_json(dsl: &str, res: u32) -> Result<String, String> {
     Ok(prof.to_json().to_json_pretty())
 }
 
+/// Synthesize a `.rgm` DSL and encode an exact 2x2 albedo seamlessness QA PNG in memory.
+pub fn export_tile_check_png_bytes(dsl: &str, res: u32) -> Result<Vec<u8>, String> {
+    let graph = parse_rgm(dsl)?;
+    let maps = evaluate(&graph, Some(res.clamp(64, 1024)), EvalBackend::Auto)?;
+    Ok(encode_tile_check_2x2_png(&maps))
+}
+
+/// Synthesize a `.rgm` DSL and encode a 2x3 6-channel PBR contact sheet PNG in memory.
+pub fn export_contact_sheet_png_bytes(dsl: &str, res: u32, cell: u32) -> Result<Vec<u8>, String> {
+    let graph = parse_rgm(dsl)?;
+    let maps = evaluate(&graph, Some(res.clamp(64, 1024)), EvalBackend::Auto)?;
+    Ok(encode_contact_sheet_png(&maps, cell))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,5 +475,10 @@ mod tests {
 
         let prof = parse_json(&profile_dsl_json(dsl, 64).unwrap()).unwrap();
         assert_eq!(prof.get("nodes").unwrap().as_array().unwrap().len(), 8);
+
+        let t2 = export_tile_check_png_bytes(dsl, 64).unwrap();
+        assert_eq!(&t2[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        let cs = export_contact_sheet_png_bytes(dsl, 64, 64).unwrap();
+        assert_eq!(&cs[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
     }
 }

@@ -607,6 +607,8 @@ pub fn is_known_op(op: &str) -> bool {
             | "voronoi"
             | "tile_gen"
             | "scales"
+            | "knurling"
+            | "caustics"
             | "weave"
             | "fabric_weave"
             | "wood_grain"
@@ -678,6 +680,8 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("voronoi", "generator", "scale, scale_x, scale_y, jitter, mode(f1|f2|f2_f1|cracks|cell_id|smooth_f1), metric(euclidean|manhattan|chebyshev), seed"),
         ("tile_gen", "generator", "pattern(brick|herringbone|hex|scales|grid), tiles_x, tiles_y, mortar, bevel, offset, rand_height, rand_rot, rand_scale, damage, out(height|id|mask), seed"),
         ("scales", "generator", "cols(2..64), rows(2..64), overlap(0..0.8), bevel(0.02..0.8), jitter(0..0.45), out(height|id), seed (overlapping periodic shingles/scales)"),
+        ("knurling", "generator", "cells_x(2..128), cells_y(2..128), mode(diamond|straight), flat_top(0..0.85), bevel(0.02..0.95) (CNC machined knurling)"),
+        ("caustics", "generator", "scale(2..32), sharpness(0.8..16), distortion(0..1), octaves(1..4), seed (periodic refractive caustics network)"),
         ("weave", "generator", "pattern(plain|twill|twill_3_1|satin|basket), threads_x/warp_count, threads_y/weft_count, width/thread_width, arch/crimp, twist, gap"),
         ("fabric_weave", "generator", "pattern(plain|twill|twill_3_1|satin|basket), warp_count, weft_count, thread_width, crimp, twist, gap, out(height|warp_mask|weft_mask|crevice)"),
         ("wood_grain", "generator", "rings(2..64), distortion(0..1), knots(0..8), fiber_scale(4..96), seed (periodic annual-ring wood grain)"),
@@ -1983,7 +1987,9 @@ mod tests {
         assert!(is_known_op("color_balance"));
         assert!(is_known_op("flow_warp"));
         assert!(is_known_op("scales"));
-        assert_eq!(all_op_specs().len(), 66);
+        assert!(is_known_op("knurling"));
+        assert!(is_known_op("caustics"));
+        assert_eq!(all_op_specs().len(), 68);
 
         let g1 = parse_rgm(MINIMAL_VALID).unwrap();
         let mut g2 = g1.clone();
@@ -2015,7 +2021,7 @@ mod tests {
         let g = parse_rgm(dsl).unwrap();
         let g2 = parse_rgm(&g.to_dsl()).unwrap();
         assert_eq!(g2.nodes.len(), g.nodes.len());
-        assert_eq!(all_op_specs().len(), 66);
+        assert_eq!(all_op_specs().len(), 68);
     }
 
     #[test]

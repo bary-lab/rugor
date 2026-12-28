@@ -9,10 +9,10 @@ use crate::cpu::noise::{
     FbmMode, VoronoiMode,
 };
 use crate::cpu::patterns::{
-    eval_aniso_scratch, eval_cracks, eval_fabric_weave, eval_gabor_noise, eval_gradient,
-    eval_marble_veins, eval_reaction_diffusion, eval_scales_shingles, eval_scratches, eval_shape,
-    eval_shape_splatter, eval_splatter, eval_spline_stroke, eval_tile_gen, eval_weave,
-    eval_wood_grain, ScratchMode, SplatterBlend,
+    eval_aniso_scratch, eval_caustics, eval_cracks, eval_fabric_weave, eval_gabor_noise,
+    eval_gradient, eval_knurling, eval_marble_veins, eval_reaction_diffusion, eval_scales_shingles,
+    eval_scratches, eval_shape, eval_shape_splatter, eval_splatter, eval_spline_stroke,
+    eval_tile_gen, eval_weave, eval_wood_grain, ScratchMode, SplatterBlend,
     SplatterParams, SplatterPattern, TileOutput, TileParams, TilePattern, WeavePattern,
 };
 use crate::dsl::{ArgVal, MaterialGraph, NodeDef};
@@ -513,6 +513,25 @@ fn eval_node(
             let out_id = node.get_str("out", "height").eq_ignore_ascii_case("id");
             Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
                 eval_scales_shingles(u, v, cols, rows, overlap, bevel, jitter, out_id, seed)
+            })))
+        }
+        "knurling" => {
+            let cx = node.get_u32("cells_x", 16);
+            let cy = node.get_u32("cells_y", 16);
+            let mode = node.get_str("mode", "diamond");
+            let flat_top = node.get_f32("flat_top", 0.15);
+            let bevel = node.get_f32("bevel", 0.35);
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_knurling(u, v, cx, cy, mode, flat_top, bevel)
+            })))
+        }
+        "caustics" => {
+            let scale = node.get_f32("scale", 6.0);
+            let sharpness = node.get_f32("sharpness", 4.0);
+            let distortion = node.get_f32("distortion", 0.35);
+            let octaves = node.get_u32("octaves", 2);
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_caustics(u, v, scale, sharpness, distortion, octaves, seed)
             })))
         }
         "edge_detect" => {

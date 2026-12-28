@@ -2922,3 +2922,102 @@ fn op_scales(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     out_s[gid.y * P.dims.x + gid.x] = select(best_h, best_id, out_id);
 }
+
+// ---------- CNC Precision Machined Knurling (knurling) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_knurling(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let uu = fract1((f32(gid.x) + 0.5) / f32(P.dims.x));
+    let vv = fract1((f32(gid.y) + 0.5) / f32(P.dims.y));
+    let nx = f32(clamp(P.u_extra.x, 2u, 128u));
+    let ny = f32(clamp(P.u_extra.y, 2u, 128u));
+    let is_straight = P.u_extra.z == 1u;
+    let ft = clamp(P.p0.x, 0.0, 0.85);
+    let bev = clamp(P.p0.y, 0.05, 0.95);
+
+    var d = 0.0;
+    if (is_straight) {
+        let fx = fract1(uu * nx);
+        d = abs(fx - 0.5) * 2.0;
+    } else {
+        let gx = fract1(uu * nx + vv * ny);
+        let gy = fract1(uu * nx - vv * ny);
+        d = max(abs(gx - 0.5) * 2.0, abs(gy - 0.5) * 2.0);
+    }
+
+    let p = ft;
+    let slope = max((1.0 - p) * bev, 1e-4);
+    let raw = 1.0 - clamp((d - p) / slope, 0.0, 1.0);
+    let sm_val = raw * raw * (3.0 - 2.0 * raw);
+    out_s[gid.y * P.dims.x + gid.x] = clamp(0.7 * raw + 0.3 * sm_val, 0.0, 1.0);
+}
+
+// ---------- Periodic Refractive Caustics Network (caustics) ----------
+
+fn caustics_vor_edge(pu: f32, pv: f32, n: i32, s: u32) -> f32 {
+    let gx = fract1(pu) * f32(n);
+    let gy = fract1(pv) * f32(n);
+    let cx = i32(floor(gx));
+    let cy = i32(floor(gy));
+    let fx = gx - f32(cx);
+    let fy = gy - f32(cy);
+    var f1 = 1e9;
+    var f2 = 1e9;
+    for (var oy = -1; oy <= 1; oy = oy + 1) {
+        for (var ox = -1; ox <= 1; ox = ox + 1) {
+            let nx = rem_i32(cx + ox, n);
+            let ny = rem_i32(cy + oy, n);
+            let h0 = hash2(nx, ny, s);
+            let h1 = hash_u32(h0 + 0x9e3779b9u);
+            let px = f32(ox) + 0.1 + 0.8 * hash_f32(h0);
+            let py = f32(oy) + 0.1 + 0.8 * hash_f32(h1);
+            let d = sqrt((px - fx) * (px - fx) + (py - fy) * (py - fy));
+            if (d < f1) {
+                f2 = f1;
+                f1 = d;
+            } else if (d < f2) {
+                f2 = d;
+            }
+        }
+    }
+    return clamp(f2 - f1, 0.0, 1.0);
+}
+
+@compute @workgroup_size(16, 16)
+fn op_caustics(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let uu0 = fract1((f32(gid.x) + 0.5) / f32(P.dims.x));
+    let vv0 = fract1((f32(gid.y) + 0.5) / f32(P.dims.y));
+    let base_sc = round(clamp(P.p0.x, 2.0, 32.0));
+    let sharp = clamp(P.p0.y, 0.8, 16.0);
+    let dist = clamp(P.p0.z, 0.0, 1.0);
+    let octs = clamp(P.u_extra.x, 1u, 4u);
+    let seed = P.dims.z;
+
+    var uu = uu0;
+    var vv = vv0;
+    if (dist > 1e-4) {
+        let wx = torus_simplex(uu0, vv0, 3.0, seed + 17u) - 0.5;
+        let wy = torus_simplex(fract1(uu0 + 0.41), fract1(vv0 + 0.67), 3.0, seed + 53u) - 0.5;
+        uu = fract1(uu0 + wx * dist * 0.08);
+        vv = fract1(vv0 + wy * dist * 0.08);
+    }
+
+    var sum = 0.0;
+    var wsum = 0.0;
+    var amp = 1.0;
+    for (var o = 0u; o < octs; o = o + 1u) {
+        let n = i32(clamp(base_sc * f32(1u << o), 2.0, 64.0));
+        let os = seed + o * 1009u;
+        let e1 = caustics_vor_edge(uu, vv, n, os);
+        let e2 = caustics_vor_edge(fract1(uu + 0.31), fract1(vv + 0.57), n, os + 131u);
+        let r1 = pow(1.0 - e1, sharp);
+        let r2 = pow(1.0 - e2, sharp);
+        let layer = min(r1 + 0.55 * r2, 1.0);
+        sum += layer * amp;
+        wsum += amp;
+        amp *= 0.52;
+    }
+    out_s[gid.y * P.dims.x + gid.x] = clamp(sum / max(wsum, 1e-5), 0.0, 1.0);
+}

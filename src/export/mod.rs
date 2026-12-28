@@ -9,9 +9,7 @@ pub mod mtlx;
 pub mod png;
 pub mod usd;
 
-use crate::image::{f32_to_u16, f32_to_u8, ColorBuf, NormalFormat, PbrMaps};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::image::linear_to_srgb;
+use crate::image::{f32_to_u16, f32_to_u8, linear_to_srgb, ColorBuf, NormalFormat, PbrMaps};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::json::JsonValue;
 #[cfg(not(target_arch = "wasm32"))]
@@ -88,6 +86,112 @@ pub fn encode_packed_unity_maskmap_png(maps: &PbrMaps) -> Vec<u8> {
         rgba.push(f32_to_u8(1.0 - maps.roughness.data[i]));
     }
     png::encode_rgba8(maps.width, maps.height_px, &rgba)
+}
+
+/// Encode an exact 2x2 periodic albedo seamlessness QA image (`tile_2x2.png`) in memory.
+/// Each quadrant `(0,0)`, `(1,0)`, `(0,1)`, `(1,1)` is pixel-for-pixel identical (downsampled
+/// cleanly to `<= 512` per tile if the source exceeds 512px so 4K/8K QA exports stay snappy).
+pub fn encode_tile_check_2x2_png(maps: &PbrMaps) -> Vec<u8> {
+    let tw = maps.width.clamp(1, 512) as usize;
+    let th = maps.height_px.clamp(1, 512) as usize;
+    let mut tile_rgb = vec![0u8; tw * th * 3];
+    let exact = tw == maps.width as usize && th == maps.height_px as usize;
+    for y in 0..th {
+        let v = y as f32 / th as f32;
+        for x in 0..tw {
+            let p = if exact {
+                maps.albedo.data[y * tw + x]
+            } else {
+                maps.albedo.sample_bilinear(x as f32 / tw as f32, v)
+            };
+            let off = (y * tw + x) * 3;
+            tile_rgb[off] = f32_to_u8(linear_to_srgb(p[0]));
+            tile_rgb[off + 1] = f32_to_u8(linear_to_srgb(p[1]));
+            tile_rgb[off + 2] = f32_to_u8(linear_to_srgb(p[2]));
+        }
+    }
+    let out_w = tw * 2;
+    let out_h = th * 2;
+    let mut out = vec![0u8; out_w * out_h * 3];
+    for qy in 0..2 {
+        for qx in 0..2 {
+            for y in 0..th {
+                let src_row = &tile_rgb[(y * tw * 3)..((y + 1) * tw * 3)];
+                let dy = qy * th + y;
+                let dst_start = (dy * out_w + qx * tw) * 3;
+                out[dst_start..dst_start + tw * 3].copy_from_slice(src_row);
+            }
+        }
+    }
+    png::encode_rgb8(out_w as u32, out_h as u32, &out)
+}
+
+/// Encode a clean 2x3 PBR contact sheet (`contact_sheet.png`) with 2px dark divider lines:
+/// Row 0: `[Albedo (sRGB) | Normal (RGB) | Roughness (Gray)]`
+/// Row 1: `[Metallic (Gray) | AO (Gray) | Height (Gray)]`
+pub fn encode_contact_sheet_png(maps: &PbrMaps, cell: u32) -> Vec<u8> {
+    let cs = cell.clamp(32, 512) as usize;
+    let gap = 2usize;
+    let out_w = cs * 3 + gap * 2;
+    let out_h = cs * 2 + gap;
+    // Crisp dark charcoal divider background (#1c1f24)
+    let mut rgb = vec![0u8; out_w * out_h * 3];
+    for px in rgb.chunks_exact_mut(3) {
+        px[0] = 0x1c;
+        px[1] = 0x1f;
+        px[2] = 0x24;
+    }
+
+    let exact = cs == maps.width as usize && cs == maps.height_px as usize;
+    for row in 0..2 {
+        for col in 0..3 {
+            let panel = row * 3 + col;
+            let ox = col * (cs + gap);
+            let oy = row * (cs + gap);
+            for y in 0..cs {
+                let v = y as f32 / cs as f32;
+                for x in 0..cs {
+                    let u = x as f32 / cs as f32;
+                    let idx = y * cs + x;
+                    let pix: [u8; 3] = match panel {
+                        0 => {
+                            let c = if exact { maps.albedo.data[idx] } else { maps.albedo.sample_bilinear(u, v) };
+                            [
+                                f32_to_u8(linear_to_srgb(c[0])),
+                                f32_to_u8(linear_to_srgb(c[1])),
+                                f32_to_u8(linear_to_srgb(c[2])),
+                            ]
+                        }
+                        1 => {
+                            let c = if exact { maps.normal.data[idx] } else { maps.normal.sample_bilinear(u, v) };
+                            [f32_to_u8(c[0]), f32_to_u8(c[1]), f32_to_u8(c[2])]
+                        }
+                        2 => {
+                            let val = f32_to_u8(if exact { maps.roughness.data[idx] } else { maps.roughness.sample_bilinear(u, v) });
+                            [val, val, val]
+                        }
+                        3 => {
+                            let val = f32_to_u8(if exact { maps.metallic.data[idx] } else { maps.metallic.sample_bilinear(u, v) });
+                            [val, val, val]
+                        }
+                        4 => {
+                            let val = f32_to_u8(if exact { maps.ao.data[idx] } else { maps.ao.sample_bilinear(u, v) });
+                            [val, val, val]
+                        }
+                        _ => {
+                            let val = f32_to_u8(if exact { maps.height.data[idx] } else { maps.height.sample_bilinear(u, v) });
+                            [val, val, val]
+                        }
+                    };
+                    let off = ((oy + y) * out_w + (ox + x)) * 3;
+                    rgb[off] = pix[0];
+                    rgb[off + 1] = pix[1];
+                    rgb[off + 2] = pix[2];
+                }
+            }
+        }
+    }
+    png::encode_rgb8(out_w as u32, out_h as u32, &rgb)
 }
 
 /// Encode a tangent-space normal buffer as 8-bit or 16-bit RGB PNG with exact discrete Green-channel
@@ -255,6 +359,8 @@ pub struct ExportOptions {
     pub normal_16bit: bool,
     pub normal_format: Option<NormalFormat>,
     pub mipmaps: bool,
+    pub tile_check: bool,
+    pub contact_sheet: bool,
 }
 
 impl Default for ExportOptions {
@@ -272,6 +378,8 @@ impl Default for ExportOptions {
             normal_16bit: false,
             normal_format: None,
             mipmaps: false,
+            tile_check: false,
+            contact_sheet: false,
         }
     }
 }
@@ -659,6 +767,21 @@ pub fn export_pbr_maps(
         }
     }
 
+    if opts.tile_check {
+        let p = out_dir.join("tile_2x2.png");
+        fs::write(&p, encode_tile_check_2x2_png(maps))
+            .map_err(|e| format!("write tile_2x2.png failed: {e}"))?;
+        files.push(p);
+    }
+
+    if opts.contact_sheet {
+        let cell = maps.width.min(maps.height_px).clamp(64, 256);
+        let p = out_dir.join("contact_sheet.png");
+        fs::write(&p, encode_contact_sheet_png(maps, cell))
+            .map_err(|e| format!("write contact_sheet.png failed: {e}"))?;
+        files.push(p);
+    }
+
     // Write manifest.json
     let manifest = JsonValue::obj(vec![
         ("material", JsonValue::s(maps.name.clone())),
@@ -871,5 +994,73 @@ mod tests {
             assert_eq!(bd, bg, "16-bit B changed at {i}");
             assert_eq!(gd, 65535 - gg, "16-bit G_dx != 65535 - G_gl at {i}: {gd} vs {}", 65535 - gg);
         }
+    }
+
+    #[test]
+    fn test_tile_check_2x2_exact_quadrants_and_contact_sheet_panels() {
+        let (w, h) = (32u32, 32u32);
+        let mut alb = ColorBuf::new(w, h, [0.0, 0.0, 0.0, 1.0]);
+        for y in 0..h {
+            for x in 0..w {
+                alb.data[(y * w + x) as usize] = [
+                    x as f32 / 31.0,
+                    y as f32 / 31.0,
+                    0.25,
+                    1.0,
+                ];
+            }
+        }
+        let maps = PbrMaps {
+            name: "qa_sheet_test".to_string(),
+            width: w,
+            height_px: h,
+            normal_format: NormalFormat::OpenGl,
+            albedo: alb,
+            normal: ColorBuf::new(w, h, [0.5, 0.5, 1.0, 1.0]),
+            roughness: ScalarBuf::new(w, h, 0.30),
+            metallic: ScalarBuf::new(w, h, 0.80),
+            height: ScalarBuf::new(w, h, 0.65),
+            ao: ScalarBuf::new(w, h, 0.90),
+            emissive: None,
+            clearcoat: None,
+            bent_normal: None,
+            anisotropy: None,
+            subsurface: None,
+            backend: "cpu-simd".to_string(),
+            compute_ms: 0.1,
+            kernel_ms: 0.1,
+        };
+
+        // 1. tile_2x2.png: exact 64x64 with all 4 quadrants bit-identical pixel-for-pixel!
+        let t_dec = png::decode_png(&encode_tile_check_2x2_png(&maps)).unwrap();
+        assert_eq!((t_dec.width, t_dec.height), (64, 64));
+        for y in 0..32usize {
+            for x in 0..32usize {
+                let p00 = t_dec.rgba[y * 64 + x];
+                let p10 = t_dec.rgba[y * 64 + (x + 32)];
+                let p01 = t_dec.rgba[(y + 32) * 64 + x];
+                let p11 = t_dec.rgba[(y + 32) * 64 + (x + 32)];
+                assert_eq!(p00, p10, "tile_2x2 Q00 != Q10 at ({x},{y})");
+                assert_eq!(p00, p01, "tile_2x2 Q00 != Q01 at ({x},{y})");
+                assert_eq!(p00, p11, "tile_2x2 Q00 != Q11 at ({x},{y})");
+            }
+        }
+
+        // 2. contact_sheet.png (cell=32, gap=2 -> 100x66): verify all 6 panels + dark divider
+        let cs_dec = png::decode_png(&encode_contact_sheet_png(&maps, 32)).unwrap();
+        assert_eq!((cs_dec.width, cs_dec.height), (100, 66));
+        let px_at = |x: usize, y: usize| cs_dec.rgba[y * 100 + x];
+        // Divider pixel at x=32, y=10 is dark charcoal (#1c1f24)
+        assert!(px_at(32, 10)[0] < 0.15 && px_at(32, 10)[2] < 0.18);
+        // Panel 1 (Normal @ col=1, row=0 -> x=34+16, y=16): blue Z=1.0
+        assert!(px_at(50, 16)[2] > 0.98);
+        // Panel 2 (Roughness @ col=2, row=0 -> x=68+16, y=16): ~0.30
+        assert!((px_at(84, 16)[0] - 0.30).abs() < 0.02);
+        // Panel 3 (Metallic @ col=0, row=1 -> x=16, y=34+16): ~0.80
+        assert!((px_at(16, 50)[0] - 0.80).abs() < 0.02);
+        // Panel 4 (AO @ col=1, row=1 -> x=50, y=50): ~0.90
+        assert!((px_at(50, 50)[0] - 0.90).abs() < 0.02);
+        // Panel 5 (Height @ col=2, row=1 -> x=84, y=50): ~0.65
+        assert!((px_at(84, 50)[0] - 0.65).abs() < 0.02);
     }
 }

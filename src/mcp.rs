@@ -228,6 +228,8 @@ fn tool_schemas() -> JsonValue {
                 ("normal_16bit", "boolean", "Export 16-bit RGB PNG tangent-space normals to eliminate specular banding"),
                 ("normal_format", "string", "Optional normal map green-channel convention: gl (+Y OpenGL/glTF) or dx (-Y DirectX/Unreal)"),
                 ("mipmaps", "boolean", "Also export physically-based PBR mipmap pyramid (linear sRGB + unit normals + Toksvig roughness) into mipmaps/"),
+                ("tile_check", "boolean", "Also export exact 2x2 seamless tiling QA image (tile_2x2.png)"),
+                ("contact_sheet", "boolean", "Also export 2x3 6-channel PBR QA overview (contact_sheet.png)"),
             ], vec![])),
         ]),
         JsonValue::obj(vec![
@@ -420,6 +422,8 @@ fn dispatch_tool(name: &str, args: &JsonValue) -> Result<JsonValue, String> {
                     normal_16bit: args.get("normal_16bit").and_then(|v| v.as_bool()).unwrap_or(false),
                     normal_format,
                     mipmaps: args.get("mipmaps").and_then(|v| v.as_bool()).unwrap_or(false),
+                    tile_check: args.get("tile_check").and_then(|v| v.as_bool()).unwrap_or(false),
+                    contact_sheet: args.get("contact_sheet").and_then(|v| v.as_bool()).unwrap_or(false),
                 };
                 let summary = export_pbr_maps(&maps, &PathBuf::from(dir), &opts)?;
                 export_ms = summary.export_ms;

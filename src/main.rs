@@ -59,6 +59,8 @@ COMMON OPTIONS:
   --normal-16bit           Export 16-bit RGB PNG tangent-space normals (zero specular banding)
   --normal-format <gl|dx>  Convert exported normal Green channel: gl (+Y OpenGL/glTF) or dx (-Y DirectX/Unreal)
   --mipmaps                Export physically-based PBR mipmap pyramid (linear sRGB + unit normals + Toksvig roughness) into mipmaps/
+  --tile-check             Export exact 2x2 seamless tiling QA image (`tile_2x2.png`)
+  --contact-sheet          Export 2x3 6-channel PBR QA overview (`contact_sheet.png`: Albedo/Normal/Rough/Metal/AO/Height)
   --variants <N>           (generate) Synthesize N seed variations in one warm GPU session + batch_manifest.json
   --exr                    Export lossless 32-bit float OpenEXR channels
   --no-glb                 Skip Khronos glTF 2.0 .glb material sphere export
@@ -534,6 +536,8 @@ fn run() -> Result<(), String> {
                 normal_16bit: has_flag(rest, "--normal-16bit"),
                 normal_format,
                 mipmaps: has_flag(rest, "--mipmaps"),
+                tile_check: has_flag(rest, "--tile-check"),
+                contact_sheet: has_flag(rest, "--contact-sheet"),
             };
 
             let variants: u32 = flag_val(rest, "", "--variants")
@@ -781,6 +785,8 @@ fn run() -> Result<(), String> {
                 normal_16bit: has_flag(rest, "--normal-16bit"),
                 normal_format,
                 mipmaps: has_flag(rest, "--mipmaps"),
+                tile_check: has_flag(rest, "--tile-check"),
+                contact_sheet: has_flag(rest, "--contact-sheet"),
             };
 
             let (graph, maps, audit) = photo_to_pbr(&input_path, &photo_opts, backend)?;

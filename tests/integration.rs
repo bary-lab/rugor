@@ -276,6 +276,8 @@ fn test_export_png_exr_glb_and_preview() {
         normal_16bit: false,
         normal_format: None,
         mipmaps: false,
+        tile_check: false,
+        contact_sheet: false,
     };
     let summary = export_pbr_maps(&maps, &tmp_dir, &opts).unwrap();
     assert!(summary.files.len() >= 15);
@@ -507,6 +509,8 @@ fn test_non_square_trim_sheet_and_extended_pbr_pipeline() {
         normal_16bit: false,
         normal_format: None,
         mipmaps: false,
+        tile_check: false,
+        contact_sheet: false,
     };
     let summary = export_pbr_maps(&maps, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("lacquered_carbon_emissive_emissive.png").exists());
@@ -608,6 +612,8 @@ fn test_image_input_multi_engine_pack_and_html_inspector() {
         normal_16bit: false,
         normal_format: None,
         mipmaps: false,
+        tile_check: false,
+        contact_sheet: false,
     };
     export_pbr_maps(&maps_cpu, &out_all, &opts_all).unwrap();
     assert!(out_all.join("img_pack_test_orm.png").exists());
@@ -639,6 +645,8 @@ fn test_image_input_multi_engine_pack_and_html_inspector() {
         normal_16bit: false,
         normal_format: None,
         mipmaps: false,
+        tile_check: false,
+        contact_sheet: false,
     };
     export_pbr_maps(&maps_cpu, &out_godot, &opts_godot).unwrap();
     assert!(out_godot.join("img_pack_test_orm.png").exists());
@@ -729,6 +737,8 @@ fn test_bent_normal_multi_dir_warp_parity_and_mtlx_export() {
         normal_16bit: false,
         normal_format: None,
         mipmaps: false,
+        tile_check: false,
+        contact_sheet: false,
     };
     export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("vfx_bent_mtlx_bent_normal.png").exists());
@@ -843,6 +853,8 @@ fn test_stochastic_tile_delight_gpu_parity_and_photo_to_pbr() {
         normal_16bit: false,
         normal_format: None,
         mipmaps: false,
+        tile_check: false,
+        contact_sheet: false,
     };
     export_pbr_maps(&maps_cpu, &out_dir, &exp_opts).unwrap();
     assert!(out_dir.join("brick_photo_pbr_sphere.glb").exists());
@@ -984,6 +996,8 @@ fn test_spline_stroke_anisotropy_parity_and_usd_export() {
         normal_16bit: false,
         normal_format: None,
         mipmaps: false,
+        tile_check: false,
+        contact_sheet: false,
     };
     export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("welded_brushed_panel_anisotropy.png").exists());
@@ -1123,6 +1137,8 @@ fn test_height_to_thickness_subsurface_and_cli_inspect() {
         normal_16bit: false,
         normal_format: None,
         mipmaps: false,
+        tile_check: false,
+        contact_sheet: false,
     };
     export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("carved_jade_sss_subsurface.png").exists());
@@ -1237,6 +1253,8 @@ fn test_normal_blend_rnm_16bit_normal_and_variants_cli() {
         normal_16bit: true,
         normal_format: None,
         mipmaps: false,
+        tile_check: false,
+        contact_sheet: false,
     };
     export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
     let n16_bytes = fs::read(tmp_dir.join("rnm_detail_panel_normal.png")).unwrap();
@@ -2798,7 +2816,7 @@ fn test_dne_bit_exact_and_cli_graph_mermaid_dot() {
 
 #[test]
 fn test_66ops_flow_warp_and_scales_cpu_gpu_parity() {
-    assert_eq!(rugor::dsl::all_op_specs().len(), 66);
+    assert!(rugor::dsl::all_op_specs().len() >= 66);
 
     let dsl = r#"material "rain_streaked_slate_shingles_66" {
   res: 128
@@ -2971,4 +2989,99 @@ fn test_22_presets_slate_shingles_and_rain_concrete_cpu_gpu_parity() {
             assert!(r_mae < 0.015, "{id} roughness CPU/GPU drift: {r_mae:.5}");
         }
     }
+}
+
+#[test]
+fn test_68ops_knurling_caustics_parity_and_cli_tile_check_contact_sheet() {
+    assert_eq!(rugor::dsl::all_op_specs().len(), 68);
+
+    // 1. knurling (diamond + straight) + caustics CPU↔GPU parity
+    let dsl = r#"material "cnc_knurled_caustic_lens_68" {
+  res: 128
+  normal_format: opengl
+  seed: 68
+
+  k_dia = knurling(cells_x=12, cells_y=12, mode=diamond, flat_top=0.18, bevel=0.35)
+  k_str = knurling(cells_x=16, cells_y=16, mode=straight, flat_top=0.22, bevel=0.4)
+  caus = caustics(scale=6, sharpness=4.0, distortion=0.35, octaves=2, seed=42)
+
+  height = blend(a=k_dia, b=k_str, mode=mix, opacity=0.25)
+  albedo = color_ramp(src=height, stops=[0.0:#aeb4bc, 0.5:#c6ccd4, 1.0:#dfe4ec])
+  emissive = color_ramp(src=caus, stops=[0.0:#000000, 0.6:#0e6e8c, 1.0:#6be8ff])
+  normal = height_to_normal(src=height, strength=3.4, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.025, directions=8, steps=6, strength=1.1)
+  roughness = levels(src=height, in_low=0.0, in_high=1.0, out_low=0.42, out_high=0.18)
+  metallic = constant(0.95)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+    emissive: emissive
+  }
+}
+"#;
+    let g = parse_rgm(dsl).unwrap();
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).unwrap();
+    let rep = audit_pbr_maps(&cpu);
+    assert_eq!(rep.score, 100, "68ops CPU audit failed: {:?}", rep.issues);
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).unwrap();
+        let n = cpu.height.data.len() as f32;
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        let em_mae = cpu.emissive.as_ref().unwrap().data.iter()
+            .zip(gpu.emissive.as_ref().unwrap().data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / n;
+        assert!(h_mae < 0.015, "knurling CPU/GPU height drift: {h_mae:.5}");
+        assert!(em_mae < 0.015, "caustics CPU/GPU emissive drift: {em_mae:.5}");
+    }
+
+    // 2. CLI `--tile-check` & `--contact-sheet` end-to-end verification
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp_dir = std::env::temp_dir().join(format!("rugor_qa_v1420_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    let st = std::process::Command::new(bin)
+        .args([
+            "build",
+            "--preset",
+            "weathered_brick",
+            "-r",
+            "64",
+            "--tile-check",
+            "--contact-sheet",
+            "--no-glb",
+            "--backend",
+            "cpu",
+            "-o",
+            tmp_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run rugor build --tile-check --contact-sheet");
+    assert!(st.status.success(), "CLI failed: {}", String::from_utf8_lossy(&st.stderr));
+
+    let tile_bytes = fs::read(tmp_dir.join("tile_2x2.png")).expect("tile_2x2.png missing");
+    let t_dec = rugor::export::png::decode_png(&tile_bytes).unwrap();
+    assert_eq!((t_dec.width, t_dec.height), (128, 128));
+    // Verify quadrant exact pixel equality on sample coordinates
+    for (x, y) in [(0usize, 0usize), (17, 29), (63, 63)] {
+        let p00 = t_dec.rgba[y * 128 + x];
+        assert_eq!(p00, t_dec.rgba[y * 128 + (x + 64)]);
+        assert_eq!(p00, t_dec.rgba[(y + 64) * 128 + x]);
+        assert_eq!(p00, t_dec.rgba[(y + 64) * 128 + (x + 64)]);
+    }
+
+    let cs_bytes = fs::read(tmp_dir.join("contact_sheet.png")).expect("contact_sheet.png missing");
+    let cs_dec = rugor::export::png::decode_png(&cs_bytes).unwrap();
+    // cell = 64, gap = 2 -> 64*3+4 = 196, 64*2+2 = 130
+    assert_eq!((cs_dec.width, cs_dec.height), (196, 130));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
 }

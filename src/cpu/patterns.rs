@@ -1751,6 +1751,133 @@ pub fn eval_scales_shingles(
     if out_id { best_id } else { best_h }
 }
 
+/// Precision CNC Machined Knurling Heightfield (`knurling` — `diamond` & `straight`).
+/// Uses exact integer diagonal/axial periodic lattices so truncated pyramid peaks and crisp
+/// machined V-grooves tile seamlessly across all 4 boundaries.
+#[inline]
+pub fn eval_knurling(
+    u: f32,
+    v: f32,
+    cells_x: u32,
+    cells_y: u32,
+    mode: &str,
+    flat_top: f32,
+    bevel: f32,
+) -> f32 {
+    let uu = u.rem_euclid(1.0);
+    let vv = v.rem_euclid(1.0);
+    let nx = cells_x.clamp(2, 128) as f32;
+    let ny = cells_y.clamp(2, 128) as f32;
+    let is_straight = mode.eq_ignore_ascii_case("straight") || mode.eq_ignore_ascii_case("linear");
+    let ft = flat_top.clamp(0.0, 0.85);
+    let bev = bevel.clamp(0.05, 0.95);
+
+    let d = if is_straight {
+        let fx = (uu * nx).rem_euclid(1.0);
+        (fx - 0.5).abs() * 2.0
+    } else {
+        let gx = (uu * nx + vv * ny).rem_euclid(1.0);
+        let gy = (uu * nx - vv * ny).rem_euclid(1.0);
+        let dx = (gx - 0.5).abs() * 2.0;
+        let dy = (gy - 0.5).abs() * 2.0;
+        dx.max(dy)
+    };
+
+    let p = ft;
+    let slope = ((1.0 - p) * bev).max(1e-4);
+    let raw = 1.0 - ((d - p) / slope).clamp(0.0, 1.0);
+    let smooth = raw * raw * (3.0 - 2.0 * raw);
+    (0.7 * raw + 0.3 * smooth).clamp(0.0, 1.0)
+}
+
+/// Periodic Multi-Octave Refractive Caustics Network (`caustics`).
+/// Combines dual-phase toroidal Voronoi cell boundary ridges with optional 4D torus simplex
+/// wave distortion to synthesize sharp luminous water/glass caustic filaments seamlessly.
+#[inline]
+pub fn eval_caustics(
+    u: f32,
+    v: f32,
+    scale: f32,
+    sharpness: f32,
+    distortion: f32,
+    octaves: u32,
+    seed: u32,
+) -> f32 {
+    let uu0 = u.rem_euclid(1.0);
+    let vv0 = v.rem_euclid(1.0);
+    let base_sc = scale.clamp(2.0, 32.0).round();
+    let sharp = sharpness.clamp(0.8, 16.0);
+    let dist = distortion.clamp(0.0, 1.0);
+    let octs = octaves.clamp(1, 4);
+
+    let (uu, vv) = if dist > 1e-4 {
+        let wx = crate::cpu::noise::torus_simplex_2d(uu0, vv0, 3.0, seed.wrapping_add(17)) - 0.5;
+        let wy = crate::cpu::noise::torus_simplex_2d(
+            (uu0 + 0.41).rem_euclid(1.0),
+            (vv0 + 0.67).rem_euclid(1.0),
+            3.0,
+            seed.wrapping_add(53),
+        ) - 0.5;
+        (
+            (uu0 + wx * dist * 0.08).rem_euclid(1.0),
+            (vv0 + wy * dist * 0.08).rem_euclid(1.0),
+        )
+    } else {
+        (uu0, vv0)
+    };
+
+    let vor_edge = |pu: f32, pv: f32, n: i32, s: u32| -> f32 {
+        let gx = pu.rem_euclid(1.0) * n as f32;
+        let gy = pv.rem_euclid(1.0) * n as f32;
+        let cx = gx.floor() as i32;
+        let cy = gy.floor() as i32;
+        let fx = gx - cx as f32;
+        let fy = gy - cy as f32;
+        let mut f1 = 1e9f32;
+        let mut f2 = 1e9f32;
+        for oy in -1..=1 {
+            for ox in -1..=1 {
+                let nx = (cx + ox).rem_euclid(n);
+                let ny = (cy + oy).rem_euclid(n);
+                let h0 = hash2(nx, ny, s);
+                let h1 = hash_u32(h0.wrapping_add(0x9e37_79b9));
+                let px = ox as f32 + 0.1 + 0.8 * hash_f32(h0);
+                let py = oy as f32 + 0.1 + 0.8 * hash_f32(h1);
+                let d = ((px - fx) * (px - fx) + (py - fy) * (py - fy)).sqrt();
+                if d < f1 {
+                    f2 = f1;
+                    f1 = d;
+                } else if d < f2 {
+                    f2 = d;
+                }
+            }
+        }
+        (f2 - f1).clamp(0.0, 1.0)
+    };
+
+    let mut sum = 0.0f32;
+    let mut wsum = 0.0f32;
+    let mut amp = 1.0f32;
+    for o in 0..octs {
+        let n = (base_sc * (1u32 << o) as f32).clamp(2.0, 64.0) as i32;
+        let os = seed.wrapping_add(o.wrapping_mul(1009));
+        let e1 = vor_edge(uu, vv, n, os);
+        let e2 = vor_edge(
+            (uu + 0.31).rem_euclid(1.0),
+            (vv + 0.57).rem_euclid(1.0),
+            n,
+            os.wrapping_add(131),
+        );
+        let r1 = (1.0 - e1).powf(sharp);
+        let r2 = (1.0 - e2).powf(sharp);
+        let layer = (r1 + 0.55 * r2).min(1.0);
+        sum += layer * amp;
+        wsum += amp;
+        amp *= 0.52;
+    }
+    (sum / wsum.max(1e-5)).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2252,5 +2379,71 @@ mod tests {
             proud_lip > tucked_below + 0.15,
             "upper scale bottom lip must sit proudly above tucked lower scale: lip={proud_lip:.4} vs below={tucked_below:.4}"
         );
+    }
+
+    #[test]
+    fn test_knurling_diamond_straight_flat_top_and_periodic() {
+        for mode in ["diamond", "straight"] {
+            for i in 0..32 {
+                let t = (i as f32 + 0.5) / 32.0;
+                let u0 = eval_knurling(0.0, t, 12, 12, mode, 0.2, 0.35);
+                let u1 = eval_knurling(1.0, t, 12, 12, mode, 0.2, 0.35);
+                let v0 = eval_knurling(t, 0.0, 12, 12, mode, 0.2, 0.35);
+                let v1 = eval_knurling(t, 1.0, 12, 12, mode, 0.2, 0.35);
+                assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+                assert!((u0 - u1).abs() < 1e-5, "knurling({mode}) u seam: {u0} vs {u1}");
+                assert!((v0 - v1).abs() < 1e-5, "knurling({mode}) v seam: {v0} vs {v1}");
+            }
+        }
+        // Straight mode is invariant along V; wider flat_top increases flat apex area
+        let s_top = eval_knurling(0.25, 0.1, 8, 8, "straight", 0.2, 0.4);
+        let s_bot = eval_knurling(0.25, 0.8, 8, 8, "straight", 0.2, 0.4);
+        assert!((s_top - s_bot).abs() < 1e-5, "straight knurling must be Y-invariant");
+
+        let mut peak_narrow = 0usize;
+        let mut peak_wide = 0usize;
+        for y in 0..48 {
+            for x in 0..48 {
+                let u = (x as f32 + 0.5) / 48.0;
+                let v = (y as f32 + 0.5) / 48.0;
+                if eval_knurling(u, v, 8, 8, "diamond", 0.05, 0.35) > 0.99 {
+                    peak_narrow += 1;
+                }
+                if eval_knurling(u, v, 8, 8, "diamond", 0.55, 0.35) > 0.99 {
+                    peak_wide += 1;
+                }
+            }
+        }
+        assert!(peak_wide > peak_narrow * 3, "higher flat_top must widen flat diamond plateau: wide={peak_wide} vs narrow={peak_narrow}");
+    }
+
+    #[test]
+    fn test_caustics_periodic_sharpness_and_distortion() {
+        for i in 0..32 {
+            let t = (i as f32 + 0.5) / 32.0;
+            let u0 = eval_caustics(0.0, t, 6.0, 4.0, 0.35, 2, 42);
+            let u1 = eval_caustics(1.0, t, 6.0, 4.0, 0.35, 2, 42);
+            let v0 = eval_caustics(t, 0.0, 6.0, 4.0, 0.35, 2, 42);
+            let v1 = eval_caustics(t, 1.0, 6.0, 4.0, 0.35, 2, 42);
+            assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+            assert!((u0 - u1).abs() < 1e-5, "caustics u seam: {u0} vs {u1}");
+            assert!((v0 - v1).abs() < 1e-5, "caustics v seam: {v0} vs {v1}");
+        }
+        let mut sum_soft = 0.0f32;
+        let mut sum_sharp = 0.0f32;
+        let mut max_sharp = 0.0f32;
+        for y in 0..48 {
+            for x in 0..48 {
+                let u = (x as f32 + 0.5) / 48.0;
+                let v = (y as f32 + 0.5) / 48.0;
+                let a = eval_caustics(u, v, 6.0, 1.5, 0.3, 2, 42);
+                let b = eval_caustics(u, v, 6.0, 8.0, 0.3, 2, 42);
+                sum_soft += a;
+                sum_sharp += b;
+                max_sharp = max_sharp.max(b);
+            }
+        }
+        assert!(sum_sharp < sum_soft * 0.55, "higher sharpness must focus filaments narrower: {sum_sharp} vs {sum_soft}");
+        assert!(max_sharp > 0.70, "caustic ridges must preserve luminous peaks: {max_sharp}");
     }
 }
