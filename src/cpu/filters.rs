@@ -2436,6 +2436,89 @@ pub fn quantize(src: &NodeBuf, steps: u32, dither: f32, softness: f32) -> NodeBu
     }
 }
 
+/// Periodic 4-Quadrant Edge-Preserving Kuwahara Stylization Filter (`kuwahara`).
+/// Evaluates mean and variance over 4 overlapping `(r+1)x(r+1)` torus-wrapping quadrants
+/// and outputs the lowest-variance quadrant's mean — smoothing interior noise into painterly
+/// brush plateaus while preserving crisp silhouette edges on both Scalar and Color maps.
+pub fn kuwahara(src: &NodeBuf, radius: u32) -> NodeBuf {
+    let r = radius.clamp(1, 8) as i32;
+    let inv_n = 1.0 / ((r + 1) * (r + 1)) as f32;
+    let bounds: [(i32, i32, i32, i32); 4] = [
+        (-r, 0, -r, 0),
+        (0, r, -r, 0),
+        (-r, 0, 0, r),
+        (0, r, 0, r),
+    ];
+
+    match src {
+        NodeBuf::Scalar(s) => NodeBuf::Scalar(parallel_rows_scalar(s.width, s.height, |x, y| {
+            let xi = x as i32;
+            let yi = y as i32;
+            let mut best_var = f32::INFINITY;
+            let mut best_mean = 0.0f32;
+            for &(x0, x1, y0, y1) in &bounds {
+                let mut sum = 0.0f32;
+                let mut sum2 = 0.0f32;
+                for oy in y0..=y1 {
+                    for ox in x0..=x1 {
+                        let v = s.get_wrap(xi + ox, yi + oy);
+                        sum += v;
+                        sum2 += v * v;
+                    }
+                }
+                let mean = sum * inv_n;
+                let var = (sum2 * inv_n - mean * mean).max(0.0);
+                if var < best_var - 1e-5 {
+                    best_var = var;
+                    best_mean = mean;
+                }
+            }
+            best_mean.clamp(0.0, 1.0)
+        })),
+        NodeBuf::Color(c) => NodeBuf::Color(parallel_rows_color(c.width, c.height, |x, y| {
+            let xi = x as i32;
+            let yi = y as i32;
+            let mut best_var = f32::INFINITY;
+            let mut best_m = [0.0f32; 3];
+            for &(x0, x1, y0, y1) in &bounds {
+                let mut sr = 0.0f32;
+                let mut sg = 0.0f32;
+                let mut sb = 0.0f32;
+                let mut sr2 = 0.0f32;
+                let mut sg2 = 0.0f32;
+                let mut sb2 = 0.0f32;
+                for oy in y0..=y1 {
+                    for ox in x0..=x1 {
+                        let p = c.get_wrap(xi + ox, yi + oy);
+                        sr += p[0];
+                        sg += p[1];
+                        sb += p[2];
+                        sr2 += p[0] * p[0];
+                        sg2 += p[1] * p[1];
+                        sb2 += p[2] * p[2];
+                    }
+                }
+                let mr = sr * inv_n;
+                let mg = sg * inv_n;
+                let mb = sb * inv_n;
+                let var = (sr2 * inv_n - mr * mr).max(0.0)
+                    + (sg2 * inv_n - mg * mg).max(0.0)
+                    + (sb2 * inv_n - mb * mb).max(0.0);
+                if var < best_var - 1e-5 {
+                    best_var = var;
+                    best_m = [mr, mg, mb];
+                }
+            }
+            [
+                best_m[0].clamp(0.0, 1.0),
+                best_m[1].clamp(0.0, 1.0),
+                best_m[2].clamp(0.0, 1.0),
+                1.0,
+            ]
+        })),
+    }
+}
+
 /// Multi-Scale 4-Octave Isotropic Curvature Baker (`curvature_ms`):
 /// Combines fine, medium, broad, and macro 8-tap isotropic ring Laplacians so `convex` edge-wear
 /// and `concave` grime-cavity masks stay clean and alias-free from 512px to 4K/8K.
@@ -3125,5 +3208,44 @@ mod tests {
         assert!(both.get_wrap(48, 48) < 0.30, "both must be < 0.5 in valley");
         assert!(conv.get_wrap(16, 16) > 0.45 && conv.get_wrap(48, 48) < 0.01, "convex must isolate peak");
         assert!(conc.get_wrap(48, 48) > 0.45 && conc.get_wrap(16, 16) < 0.01, "concave must isolate valley");
+    }
+
+    #[test]
+    fn test_kuwahara_preserves_sharp_edge_smooths_noise_and_wraps() {
+        // Construct a half-bright / half-dark step edge at x=32 with interior high-frequency noise
+        let (w, h) = (64u32, 64u32);
+        let mut s = ScalarBuf::new(w, h, 0.0);
+        for y in 0..h {
+            for x in 0..w {
+                let base = if x < 32 { 0.2f32 } else { 0.8f32 };
+                let jitter = if (x ^ y) & 1 == 0 { 0.08f32 } else { -0.08f32 };
+                s.data[(y * w + x) as usize] = (base + jitter).clamp(0.0, 1.0);
+            }
+        }
+        let k = kuwahara(&NodeBuf::Scalar(s.clone()), 3).as_scalar();
+        assert!(k.data.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+
+        // Sharp step edge across x=31 -> x=32 stays crisp (> 0.5 jump, unlike blur!)
+        let edge_jump = (k.get_wrap(32, 16) - k.get_wrap(31, 16)).abs();
+        assert!(edge_jump > 0.50, "kuwahara must preserve sharp edge jump, got {edge_jump}");
+
+        // Interior noise variance drops dramatically vs input
+        let mut in_var = 0.0f32;
+        let mut out_var = 0.0f32;
+        for y in 8..24 {
+            for x in 8..24 {
+                in_var += (s.get_wrap(x, y) - 0.2).powi(2);
+                out_var += (k.get_wrap(x, y) - 0.2).powi(2);
+            }
+        }
+        assert!(out_var < in_var * 0.12, "kuwahara must smooth interior noise: out={out_var} vs in={in_var}");
+
+        // Periodic seam wrap: edge at x=0/63 also stays crisp!
+        let wrap_jump = (k.get_wrap(63, 16) - k.get_wrap(0, 16)).abs();
+        assert!(wrap_jump > 0.50, "kuwahara must preserve periodic wrap edge, got {wrap_jump}");
+
+        // Color Kuwahara finite & bounded
+        let kc = kuwahara(&NodeBuf::Color(s.to_color()), 3).as_color();
+        assert!(kc.data.iter().all(|p| p[0].is_finite() && (0.0..=1.0).contains(&p[0])));
     }
 }

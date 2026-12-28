@@ -2098,6 +2098,21 @@ mod inner {
                 ];
                 Ok(push_s("op_cracks", params, None, None, None, None, pool, dispatches))
             }
+            "kuwahara" => {
+                let src_id = node.get_ref("src").ok_or("kuwahara requires src")?;
+                let src = *slots.get(src_id).ok_or("kuwahara missing src")?;
+                params.u_extra[0] = node.get_u32("radius", 3).clamp(1, 8);
+                match src.kind {
+                    SlotKind::Color => {
+                        params.dims[3] = 1;
+                        Ok(push_c("op_kuwahara", params, None, None, None, Some(src.pool_idx), None, pool, dispatches))
+                    }
+                    SlotKind::Scalar => {
+                        params.dims[3] = 0;
+                        Ok(push_s("op_kuwahara", params, Some(src.pool_idx), None, None, None, pool, dispatches))
+                    }
+                }
+            }
             "weathering" => {
                 let (sh, th) = get_scalar_input(node, "height", slots, pool, dispatches, w, h)?;
                 let (sa, ta) = get_scalar_input(node, "ao", slots, pool, dispatches, w, h)?;

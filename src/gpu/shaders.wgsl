@@ -2132,3 +2132,65 @@ fn op_curvature_ms(@builtin(global_invocation_id) gid: vec3<u32>) {
     else if (P.dims.w == 2u) { res = clamp(-lap * 2.0, 0.0, 1.0); }
     out_s[gid.y * P.dims.x + gid.x] = res;
 }
+
+// ---------- Periodic 4-Quadrant Edge-Preserving Kuwahara Stylization (kuwahara) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_kuwahara(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let xi = i32(gid.x);
+    let yi = i32(gid.y);
+    let r = clamp(i32(P.u_extra.x), 1, 8);
+    let inv_n = 1.0 / f32((r + 1) * (r + 1));
+
+    var x0s = array<i32, 4>(-r, 0, -r, 0);
+    var x1s = array<i32, 4>(0, r, 0, r);
+    var y0s = array<i32, 4>(-r, -r, 0, 0);
+    var y1s = array<i32, 4>(0, 0, r, r);
+
+    if (P.dims.w == 1u) {
+        var best_var = 1e9;
+        var best_m = vec3<f32>(0.0);
+        for (var q = 0; q < 4; q = q + 1) {
+            var s = vec3<f32>(0.0);
+            var s2 = vec3<f32>(0.0);
+            for (var oy = y0s[q]; oy <= y1s[q]; oy = oy + 1) {
+                for (var ox = x0s[q]; ox <= x1s[q]; ox = ox + 1) {
+                    let p = unpack_rgba(in_c0[idx_wrap(xi + ox, yi + oy)]).xyz;
+                    s += p;
+                    s2 += p * p;
+                }
+            }
+            let m = s * inv_n;
+            let v3 = max(s2 * inv_n - m * m, vec3<f32>(0.0));
+            let v = v3.x + v3.y + v3.z;
+            if (v < best_var - 1e-5) {
+                best_var = v;
+                best_m = m;
+            }
+        }
+        out_c[idx] = pack_rgba(vec4<f32>(clamp(best_m, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+    } else {
+        var best_var = 1e9;
+        var best_m = 0.0;
+        for (var q = 0; q < 4; q = q + 1) {
+            var s = 0.0;
+            var s2 = 0.0;
+            for (var oy = y0s[q]; oy <= y1s[q]; oy = oy + 1) {
+                for (var ox = x0s[q]; ox <= x1s[q]; ox = ox + 1) {
+                    let v = s0_wrap(xi + ox, yi + oy);
+                    s += v;
+                    s2 += v * v;
+                }
+            }
+            let m = s * inv_n;
+            let v = max(s2 * inv_n - m * m, 0.0);
+            if (v < best_var - 1e-5) {
+                best_var = v;
+                best_m = m;
+            }
+        }
+        out_s[idx] = clamp(best_m, 0.0, 1.0);
+    }
+}

@@ -490,6 +490,56 @@ pub const PRESETS: &[PresetInfo] = &[
 }
 "#,
     },
+    PresetInfo {
+        id: "kintsugi_cracked_porcelain",
+        category: "ceramic",
+        summary: "Hand-glazed celadon kintsugi porcelain combining Voronoi fracture cracks, 4-scale curvature_ms chip edges, Kuwahara brush glaze patina, translucent subsurface thickness, kiln clearcoat, and 24K gold lacquer veins.",
+        dsl: r#"material "kintsugi_cracked_porcelain" {
+  res: 1024
+  normal_format: opengl
+  seed: 909
+
+  clay_var = fbm(mode=simplex, scale=4, octaves=4, gain=0.52, seed=11)
+  patina = fbm(mode=perlin, scale=8, octaves=3, gain=0.55, seed=29)
+  gold_veins = cracks(scale=5, width=0.055, warp=0.18, octaves=2, taper=0.45, seed=41)
+  fine_craze = cracks(scale=12, width=0.024, warp=0.12, octaves=1, taper=0.65, seed=73)
+  gold_mask = histogram_scan(src=gold_veins, position=0.48, contrast=0.72)
+
+  base_h = blend(a=clay_var, b=fine_craze, mode=sub, opacity=0.14)
+  recess = blend(a=base_h, b=gold_veins, mode=sub, opacity=0.32)
+  height = blend(a=recess, b=gold_mask, mode=add, opacity=0.18)
+
+  chip_edge = curvature_ms(src=height, radius=0.012, strength=1.6, mode=convex)
+  glaze_raw = color_ramp(src=patina, stops=[0.0:#9eb3b8, 0.5:#c2d2d5, 1.0:#dbe4e5])
+  glaze_art = kuwahara(src=glaze_raw, radius=3)
+  chip_tint = color(#e2e8e6)
+  porcelain = blend(a=glaze_art, b=chip_tint, mask=chip_edge, mode=mix, opacity=0.35)
+  gold_col = color_ramp(src=clay_var, stops=[0.0:#d9ae4e, 0.5:#ecc462, 1.0:#f5d57e])
+  albedo = blend(a=porcelain, b=gold_col, mask=gold_mask, mode=mix, opacity=1.0)
+
+  normal = height_to_normal(src=height, strength=3.4, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.025, directions=10, steps=6, strength=1.1)
+  r_glaze = levels(src=patina, in_low=0.0, in_high=1.0, out_low=0.28, out_high=0.12)
+  r_gold = levels(src=clay_var, in_low=0.0, in_high=1.0, out_low=0.30, out_high=0.16)
+  roughness = blend(a=r_glaze, b=r_gold, mask=gold_mask, mode=mix, opacity=1.0)
+  metallic = levels(src=gold_mask, in_low=0.0, in_high=1.0, out_low=0.0, out_high=0.96)
+  clearcoat = levels(src=gold_mask, in_low=0.0, in_high=1.0, out_low=0.92, out_high=0.35)
+  sss_raw = height_to_thickness(src=height, radius=0.04, directions=8, steps=6, strength=1.15)
+  subsurface = blend(a=sss_raw, b=gold_mask, mode=sub, opacity=0.9)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+    clearcoat: clearcoat
+    subsurface: subsurface
+  }
+}
+"#,
+    },
 ];
 
 pub fn find_preset(name: &str) -> Option<&'static PresetInfo> {

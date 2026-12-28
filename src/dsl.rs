@@ -626,6 +626,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "quantize"
             | "bevel"
             | "blur"
+            | "kuwahara"
             | "morphology"
             | "height_to_normal"
             | "height_to_ao"
@@ -683,6 +684,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("quantize", "filter", "src, steps(2..256), dither(0..1 Bayer 4x4), softness(0..1)"),
         ("bevel", "filter", "src, distance, smoothness, profile(linear|round|step)"),
         ("blur", "filter", "src, radius"),
+        ("kuwahara", "filter", "src, radius(1..8 px) (periodic 4-quadrant edge-preserving stylization)"),
         ("morphology", "filter", "src, mode(dilate|erode|open|close), radius(1..8 px), kernel(disk|box)"),
         ("height_to_normal", "pbr", "src, strength, kernel(sobel|scharr), format(opengl|directx)"),
         ("height_to_ao", "pbr", "src, radius, directions, steps, strength, bias"),
@@ -1547,7 +1549,8 @@ mod tests {
         assert!(is_known_op("quantize"));
         assert!(is_known_op("cracks"));
         assert!(is_known_op("curvature_ms"));
-        assert_eq!(all_op_specs().len(), 52);
+        assert!(is_known_op("kuwahara"));
+        assert_eq!(all_op_specs().len(), 53);
 
         let g1 = parse_rgm(MINIMAL_VALID).unwrap();
         let mut g2 = g1.clone();

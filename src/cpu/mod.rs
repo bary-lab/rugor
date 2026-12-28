@@ -461,6 +461,11 @@ fn eval_node(
             let radius = node.get_f32("radius", 0.006);
             Ok(NodeBuf::Scalar(filters::gaussian_blur(&src, radius)))
         }
+        "kuwahara" => {
+            let src = req_node(node, "src", bufs)?;
+            let radius = node.get_u32("radius", 3);
+            Ok(filters::kuwahara(src, radius))
+        }
         "morphology" => {
             let src = req_node(node, "src", bufs)?;
             let mode = node.get_str("mode", "dilate");

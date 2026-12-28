@@ -1694,3 +1694,96 @@ fn test_cracks_and_curvature_ms_cpu_gpu_parity() {
         assert!(rgh_mae < 0.015, "curvature_ms CPU/GPU roughness drift: {rgh_mae:.5}");
     }
 }
+
+#[test]
+fn test_kuwahara_and_kintsugi_preset_cpu_gpu_parity() {
+    let preset = find_preset("kintsugi_cracked_porcelain").expect("kintsugi_cracked_porcelain preset");
+    let g = parse_rgm(preset.dsl).expect("parse kintsugi_cracked_porcelain");
+    assert!(
+        g.estimated_tokens() < 650,
+        "kintsugi_cracked_porcelain exceeded 650 token budget: {}",
+        g.estimated_tokens()
+    );
+
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).expect("cpu kintsugi eval");
+    assert!(cpu.clearcoat.is_some());
+    assert!(cpu.subsurface.is_some());
+    let audit_cpu = audit_pbr_maps(&cpu);
+    assert!(
+        audit_cpu.passed && audit_cpu.score == 100,
+        "kintsugi_cracked_porcelain CPU audit failed: {}/100 {:?}",
+        audit_cpu.score,
+        audit_cpu.issues
+    );
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).expect("gpu kintsugi eval");
+        let audit_gpu = audit_pbr_maps(&gpu);
+        assert!(
+            audit_gpu.passed && audit_gpu.score == 100,
+            "kintsugi_cracked_porcelain GPU audit failed: {}/100 {:?}",
+            audit_gpu.score,
+            audit_gpu.issues
+        );
+        let alb_mae = cpu
+            .albedo
+            .data
+            .iter()
+            .zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>()
+            / cpu.albedo.data.len() as f32;
+        let h_mae = cpu
+            .height
+            .data
+            .iter()
+            .zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let sss_mae = cpu
+            .subsurface
+            .as_ref()
+            .unwrap()
+            .data
+            .iter()
+            .zip(gpu.subsurface.as_ref().unwrap().data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / cpu.height.data.len() as f32;
+        assert!(alb_mae < 0.015, "kintsugi kuwahara CPU/GPU albedo drift: {alb_mae:.5}");
+        assert!(h_mae < 0.015, "kintsugi cracks CPU/GPU height drift: {h_mae:.5}");
+        assert!(sss_mae < 0.015, "kintsugi subsurface CPU/GPU drift: {sss_mae:.5}");
+    }
+
+    // Also verify scalar kuwahara parity directly
+    let scalar_dsl = r#"material "kuwahara_scalar_test" {
+  res: 128
+  normal_format: opengl
+  seed: 33
+  n = fbm(mode=simplex, scale=5, octaves=4, gain=0.55)
+  k = kuwahara(src=n, radius=3)
+  nrm = height_to_normal(src=k, strength=3.0, kernel=scharr)
+  ao = height_to_ao(src=k, radius=0.03, directions=8, steps=6, strength=1.0)
+  alb = color_ramp(src=k, stops=[0.0:#4a5a64, 1.0:#a2b6c2])
+  rgh = levels(src=k, in_low=0.0, in_high=1.0, out_low=0.75, out_high=0.35)
+  met = constant(0.0)
+  output { albedo: alb  normal: nrm  roughness: rgh  metallic: met  height: k  ao: ao }
+}
+"#;
+    let gs = parse_rgm(scalar_dsl).unwrap();
+    let cs = evaluate(&gs, Some(128), EvalBackend::Cpu).unwrap();
+    assert_eq!(audit_pbr_maps(&cs).score, 100);
+    if rugor::gpu::is_available() {
+        let gpus = evaluate(&gs, Some(128), EvalBackend::Gpu).unwrap();
+        let k_mae = cs
+            .height
+            .data
+            .iter()
+            .zip(gpus.height.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / cs.height.data.len() as f32;
+        assert!(k_mae < 0.015, "scalar kuwahara CPU/GPU drift: {k_mae:.5}");
+    }
+}
