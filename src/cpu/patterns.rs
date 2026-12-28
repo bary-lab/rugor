@@ -1058,6 +1058,129 @@ pub fn eval_reaction_diffusion(
     }
 }
 
+/// Multi-scale torus-wrapping Voronoi-warped fracture network (`cracks`).
+/// Uses Inigo Quilez exact perpendicular-bisector Voronoi edge distance, 4D torus simplex
+/// domain warping for organic meandering branches, and tapered depth modulation.
+/// Output in `[0, 1]`: `1.0` at crack crevice center, `0.0` on intact surface.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_cracks(
+    u: f32,
+    v: f32,
+    scale: f32,
+    width: f32,
+    warp: f32,
+    octaves: u32,
+    taper: f32,
+    seed: u32,
+) -> f32 {
+    let uu = u.rem_euclid(1.0);
+    let vv = v.rem_euclid(1.0);
+    let base_sc = (scale.round() as i32).clamp(2, 64);
+    let w_base = width.clamp(0.005, 0.25);
+    let warp_k = warp.clamp(0.0, 0.5);
+    let octs = octaves.clamp(1, 4);
+    let tap = taper.clamp(0.0, 1.0);
+
+    let mut acc = 0.0f32;
+    let mut amp = 1.0f32;
+    let mut w_scale = 1.0f32;
+
+    for o in 0..octs {
+        let p = (base_sc << o).min(64);
+        let pf = p as f32;
+        let o_seed = seed.wrapping_add(o.wrapping_mul(1607));
+
+        let (su, sv) = if warp_k > 1e-5 {
+            let w_amp = warp_k * 0.22 / (1.0 + o as f32 * 0.45);
+            let wx = torus_simplex_2d(uu, vv, pf * 1.5, o_seed.wrapping_add(911)) - 0.5;
+            let wy = torus_simplex_2d(uu + 0.37, vv + 0.61, pf * 1.5, o_seed.wrapping_add(1733)) - 0.5;
+            ((uu + wx * w_amp).rem_euclid(1.0), (vv + wy * w_amp).rem_euclid(1.0))
+        } else {
+            (uu, vv)
+        };
+
+        let gx = su * pf;
+        let gy = sv * pf;
+        let cx = gx.floor() as i32;
+        let cy = gy.floor() as i32;
+        let fx = gx - cx as f32;
+        let fy = gy - cy as f32;
+
+        // Pass 1: find closest cell feature point vector `mb`
+        let mut best_d2 = f32::INFINITY;
+        let mut mb_x = 0.0f32;
+        let mut mb_y = 0.0f32;
+        let mut best_ox = 0i32;
+        let mut best_oy = 0i32;
+        let mut pts = [(0.0f32, 0.0f32); 9];
+
+        for oy in -1..=1 {
+            for ox in -1..=1 {
+                let nx = (cx + ox).rem_euclid(p);
+                let ny = (cy + oy).rem_euclid(p);
+                let h = hash2(nx, ny, o_seed);
+                let h2 = hash_u32(h.wrapping_add(0x9e37_79b9));
+                let rx = 0.5 + (hash_f32(h) - 0.5) * 0.88;
+                let ry = 0.5 + (hash_f32(h2) - 0.5) * 0.88;
+                let dx = ox as f32 + rx - fx;
+                let dy = oy as f32 + ry - fy;
+                let slot = ((oy + 1) * 3 + (ox + 1)) as usize;
+                pts[slot] = (dx, dy);
+                let d2 = dx * dx + dy * dy;
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    mb_x = dx;
+                    mb_y = dy;
+                    best_ox = ox;
+                    best_oy = oy;
+                }
+            }
+        }
+
+        // Pass 2: exact perpendicular distance to closest Voronoi cell bisector edge
+        let mut edge_d = f32::INFINITY;
+        for oy in -1..=1 {
+            for ox in -1..=1 {
+                if ox == best_ox && oy == best_oy {
+                    continue;
+                }
+                let slot = ((oy + 1) * 3 + (ox + 1)) as usize;
+                let (rx, ry) = pts[slot];
+                let bx = rx - mb_x;
+                let by = ry - mb_y;
+                let blen = (bx * bx + by * by).sqrt();
+                if blen > 1e-5 {
+                    let mid_x = 0.5 * (mb_x + rx);
+                    let mid_y = 0.5 * (mb_y + ry);
+                    let dist = (mid_x * bx + mid_y * by) / blen;
+                    if dist < edge_d {
+                        edge_d = dist;
+                    }
+                }
+            }
+        }
+
+        let taper_n = torus_simplex_2d(
+            uu + 0.19,
+            vv + 0.73,
+            (pf * 0.75).max(1.0),
+            o_seed.wrapping_add(2819),
+        );
+        let w_eff = (w_base * w_scale * (1.0 - tap * 0.72 * (1.0 - taper_n))).max(0.002);
+        let raw_crack = 1.0 - smoothstep(0.0, w_eff, edge_d.max(0.0));
+        let shaped = raw_crack.powf(1.0 + tap * 0.6);
+        let contrib = shaped * amp;
+        if contrib > acc {
+            acc = contrib;
+        }
+        amp *= 0.65;
+        w_scale *= 0.72;
+    }
+
+    acc.clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1273,5 +1396,36 @@ mod tests {
             .sum::<f32>()
             / 64.0;
         assert!(seam_x < 0.04 && seam_y < 0.04, "RD wrap seam too high: x={seam_x}, y={seam_y}");
+    }
+
+    #[test]
+    fn test_cracks_fracture_network_taper_warp_and_periodic() {
+        let mut hits = 0usize;
+        let mut intact = 0usize;
+        for i in 0..32 {
+            let t = (i as f32 + 0.5) / 32.0;
+            let u0 = eval_cracks(0.0, t, 6.0, 0.05, 0.18, 2, 0.5, 42);
+            let u1 = eval_cracks(1.0, t, 6.0, 0.05, 0.18, 2, 0.5, 42);
+            let v0 = eval_cracks(t, 0.0, 6.0, 0.05, 0.18, 2, 0.5, 42);
+            let v1 = eval_cracks(t, 1.0, 6.0, 0.05, 0.18, 2, 0.5, 42);
+            assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+            assert!((u0 - u1).abs() < 1e-5, "cracks u seam mismatch: {u0} vs {u1}");
+            assert!((v0 - v1).abs() < 1e-5, "cracks v seam mismatch: {v0} vs {v1}");
+        }
+        for y in 0..64 {
+            for x in 0..64 {
+                let u = (x as f32 + 0.5) / 64.0;
+                let v = (y as f32 + 0.5) / 64.0;
+                let c = eval_cracks(u, v, 6.0, 0.06, 0.15, 2, 0.4, 77);
+                assert!(c.is_finite() && (0.0..=1.0).contains(&c));
+                if c > 0.35 {
+                    hits += 1;
+                } else if c < 0.01 {
+                    intact += 1;
+                }
+            }
+        }
+        assert!(hits > 150, "cracks should form visible fracture network: hits={hits}");
+        assert!(intact > 1500, "cracks should leave intact regions between crevices: intact={intact}");
     }
 }

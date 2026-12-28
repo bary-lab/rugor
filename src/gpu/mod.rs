@@ -2075,6 +2075,29 @@ mod inner {
                 if let Some(t) = t0 { pool.free_s(t); }
                 Ok(out)
             }
+            "curvature_ms" => {
+                let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
+                params.p0[0] = node.get_f32("radius", 0.01);
+                params.p0[1] = node.get_f32("strength", node.get_f32("intensity", 1.5));
+                params.dims[3] = match node.get_str("mode", "both").to_ascii_lowercase().as_str() {
+                    "convex" | "edge_wear" | "ridge" => 1,
+                    "concave" | "cavity" | "valley" => 2,
+                    _ => 0,
+                };
+                let out = push_s("op_curvature_ms", params, Some(s0), None, None, None, pool, dispatches);
+                if let Some(t) = t0 { pool.free_s(t); }
+                Ok(out)
+            }
+            "cracks" => {
+                params.u_extra[0] = node.get_u32("octaves", 2).clamp(1, 4);
+                params.p0 = [
+                    node.get_f32("scale", 6.0),
+                    node.get_f32("width", 0.04),
+                    node.get_f32("warp", 0.15),
+                    node.get_f32("taper", 0.5),
+                ];
+                Ok(push_s("op_cracks", params, None, None, None, None, pool, dispatches))
+            }
             "weathering" => {
                 let (sh, th) = get_scalar_input(node, "height", slots, pool, dispatches, w, h)?;
                 let (sa, ta) = get_scalar_input(node, "ao", slots, pool, dispatches, w, h)?;

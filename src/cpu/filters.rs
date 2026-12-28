@@ -2436,6 +2436,70 @@ pub fn quantize(src: &NodeBuf, steps: u32, dither: f32, softness: f32) -> NodeBu
     }
 }
 
+/// Multi-Scale 4-Octave Isotropic Curvature Baker (`curvature_ms`):
+/// Combines fine, medium, broad, and macro 8-tap isotropic ring Laplacians so `convex` edge-wear
+/// and `concave` grime-cavity masks stay clean and alias-free from 512px to 4K/8K.
+pub fn curvature_ms(src: &ScalarBuf, radius: f32, strength: f32, mode: &str) -> ScalarBuf {
+    let w = src.width;
+    let h = src.height;
+    let base_px = (radius.clamp(0.002, 0.08) * w.max(h) as f32).max(1.0);
+    let gain = strength.clamp(0.1, 10.0) * 3.2;
+    let mode_id: u8 = match mode.to_ascii_lowercase().as_str() {
+        "convex" | "edge_wear" | "ridge" => 1,
+        "concave" | "cavity" | "valley" => 2,
+        _ => 0, // both
+    };
+
+    let inv_s2 = std::f32::consts::FRAC_1_SQRT_2;
+    let scales: [(i32, i32, f32); 4] = [
+        (
+            (base_px * 0.5).round().max(1.0) as i32,
+            (base_px * 0.5 * inv_s2).round().max(1.0) as i32,
+            0.35,
+        ),
+        (
+            base_px.round().max(1.0) as i32,
+            (base_px * inv_s2).round().max(1.0) as i32,
+            0.30,
+        ),
+        (
+            (base_px * 2.2).round().max(2.0) as i32,
+            (base_px * 2.2 * inv_s2).round().max(1.0) as i32,
+            0.22,
+        ),
+        (
+            (base_px * 4.5).round().max(4.0) as i32,
+            (base_px * 4.5 * inv_s2).round().max(2.0) as i32,
+            0.13,
+        ),
+    ];
+
+    parallel_rows_scalar(w, h, |x, y| {
+        let xi = x as i32;
+        let yi = y as i32;
+        let c = src.get_wrap(xi, yi);
+        let mut lap = 0.0f32;
+        for &(r, d, wt) in &scales {
+            let avg = 0.125
+                * (src.get_wrap(xi - r, yi)
+                    + src.get_wrap(xi + r, yi)
+                    + src.get_wrap(xi, yi - r)
+                    + src.get_wrap(xi, yi + r)
+                    + src.get_wrap(xi - d, yi - d)
+                    + src.get_wrap(xi + d, yi - d)
+                    + src.get_wrap(xi - d, yi + d)
+                    + src.get_wrap(xi + d, yi + d));
+            lap += (c - avg) * wt;
+        }
+        let v = lap * gain;
+        match mode_id {
+            1 => (v * 2.0).clamp(0.0, 1.0),
+            2 => (-v * 2.0).clamp(0.0, 1.0),
+            _ => (0.5 + v).clamp(0.0, 1.0),
+        }
+    })
+}
+
 /// Photo Delighting filter: removes uneven low-frequency cast shadows and specular hotspots
 /// via two-scale high-pass illumination ratio while preserving global albedo brightness.
 pub fn delight(src: &NodeBuf, radius: f32, strength: f32) -> NodeBuf {
@@ -3032,5 +3096,34 @@ mod tests {
         for x in 0..63 {
             assert!(qs.get_wrap(x + 1, 0) + 1e-6 >= qs.get_wrap(x, 0));
         }
+    }
+
+    #[test]
+    fn test_curvature_ms_both_convex_concave_peaks_and_valleys() {
+        // Flat surface -> both=0.5, convex=0.0, concave=0.0
+        let flat = ScalarBuf::new(32, 32, 0.5);
+        assert!((curvature_ms(&flat, 0.02, 1.5, "both").data[0] - 0.5).abs() < 1e-5);
+        assert!(curvature_ms(&flat, 0.02, 1.5, "convex").data[0] < 1e-5);
+        assert!(curvature_ms(&flat, 0.02, 1.5, "concave").data[0] < 1e-5);
+
+        // Surface with a bright protruding peak at (16, 16) and a recessed valley at (48, 48)
+        let mut terrain = ScalarBuf::new(64, 64, 0.5);
+        for y in 0..64i32 {
+            for x in 0..64i32 {
+                let dp = (((x - 16) * (x - 16) + (y - 16) * (y - 16)) as f32).sqrt();
+                let dv = (((x - 48) * (x - 48) + (y - 48) * (y - 48)) as f32).sqrt();
+                let peak = 0.45 * (-dp * dp / 14.0).exp();
+                let pit = 0.45 * (-dv * dv / 14.0).exp();
+                terrain.data[(y as usize) * 64 + x as usize] = (0.5 + peak - pit).clamp(0.0, 1.0);
+            }
+        }
+        let both = curvature_ms(&terrain, 0.025, 2.0, "both");
+        let conv = curvature_ms(&terrain, 0.025, 2.0, "convex");
+        let conc = curvature_ms(&terrain, 0.025, 2.0, "concave");
+
+        assert!(both.get_wrap(16, 16) > 0.70, "both must be > 0.5 on peak");
+        assert!(both.get_wrap(48, 48) < 0.30, "both must be < 0.5 in valley");
+        assert!(conv.get_wrap(16, 16) > 0.45 && conv.get_wrap(48, 48) < 0.01, "convex must isolate peak");
+        assert!(conc.get_wrap(48, 48) > 0.45 && conc.get_wrap(16, 16) < 0.01, "concave must isolate valley");
     }
 }

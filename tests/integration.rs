@@ -1611,3 +1611,86 @@ fn test_gradient_dynamic_and_quantize_cpu_gpu_parity() {
         assert!(alb_mae < 0.015, "gradient_dynamic+quantize CPU/GPU albedo drift: {alb_mae:.5}");
     }
 }
+
+#[test]
+fn test_cracks_and_curvature_ms_cpu_gpu_parity() {
+    let dsl = r#"material "cracked_terracotta_52ops" {
+  res: 128
+  normal_format: opengl
+  seed: 808
+
+  clay = fbm(mode=simplex, scale=5, octaves=4, gain=0.55)
+  frac = cracks(scale=6, width=0.055, warp=0.18, octaves=2, taper=0.55)
+  height = blend(a=clay, b=frac, mode=sub, opacity=0.65)
+
+  // Multi-scale curvature: convex edge highlights + concave crevice grime
+  wear = curvature_ms(src=height, radius=0.015, strength=1.8, mode=convex)
+  grime = curvature_ms(src=height, radius=0.015, strength=1.8, mode=concave)
+  curv_both = curvature_ms(src=height, radius=0.015, strength=1.5, mode=both)
+
+  clay_col = color_ramp(src=clay, stops=[0.0:#6b4a3a, 0.5:#94684f, 1.0:#b88a6d])
+  edge_tint = color(#cfb095)
+  crevice_col = color(#3d2b22)
+  col1 = blend(a=clay_col, b=edge_tint, mask=wear, mode=mix, opacity=0.45)
+  albedo = blend(a=col1, b=crevice_col, mask=grime, mode=mix, opacity=0.6)
+
+  normal = height_to_normal(src=height, strength=4.2, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.03, directions=8, steps=6, strength=1.2)
+  roughness = levels(src=curv_both, in_low=0.0, in_high=1.0, out_low=0.88, out_high=0.48)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#;
+
+    let g = parse_rgm(dsl).expect("parse cracked_terracotta_52ops");
+    let g_rt = parse_rgm(&g.to_dsl()).expect("roundtrip 52ops DSL");
+    let cpu = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu eval 52ops");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(
+        audit.passed && audit.score == 100,
+        "cracked_terracotta_52ops audit failed: {}/100 {:?}",
+        audit.score,
+        audit.issues
+    );
+    let (_, _, _, h_std) = cpu.height.min_max_mean_std();
+    assert!(h_std > 0.10, "cracks height contrast too flat: std={h_std}");
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g_rt, Some(128), EvalBackend::Gpu).expect("gpu eval 52ops");
+        let h_mae = cpu
+            .height
+            .data
+            .iter()
+            .zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let alb_mae = cpu
+            .albedo
+            .data
+            .iter()
+            .zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>()
+            / cpu.albedo.data.len() as f32;
+        let rgh_mae = cpu
+            .roughness
+            .data
+            .iter()
+            .zip(gpu.roughness.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / cpu.roughness.data.len() as f32;
+        assert!(h_mae < 0.015, "cracks CPU/GPU height drift: {h_mae:.5}");
+        assert!(alb_mae < 0.015, "cracks+curvature_ms CPU/GPU albedo drift: {alb_mae:.5}");
+        assert!(rgh_mae < 0.015, "curvature_ms CPU/GPU roughness drift: {rgh_mae:.5}");
+    }
+}

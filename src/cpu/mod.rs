@@ -9,9 +9,9 @@ use crate::cpu::noise::{
     FbmMode, VoronoiMode,
 };
 use crate::cpu::patterns::{
-    eval_aniso_scratch, eval_gradient, eval_reaction_diffusion, eval_shape, eval_splatter,
-    eval_spline_stroke, eval_tile_gen, eval_weave, ScratchMode, SplatterBlend, SplatterParams,
-    SplatterPattern, TileOutput, TileParams, TilePattern, WeavePattern,
+    eval_aniso_scratch, eval_cracks, eval_gradient, eval_reaction_diffusion, eval_shape,
+    eval_splatter, eval_spline_stroke, eval_tile_gen, eval_weave, ScratchMode, SplatterBlend,
+    SplatterParams, SplatterPattern, TileOutput, TileParams, TilePattern, WeavePattern,
 };
 use crate::dsl::{ArgVal, MaterialGraph, NodeDef};
 use crate::image::{ColorBuf, NodeBuf, NormalFormat, PbrMaps, ScalarBuf};
@@ -297,6 +297,16 @@ fn eval_node(
                 w, h, feed, kill, iters, scale, seed,
             )))
         }
+        "cracks" => {
+            let scale = node.get_f32("scale", 6.0);
+            let width_f = node.get_f32("width", 0.04);
+            let warp = node.get_f32("warp", 0.15);
+            let octaves = node.get_u32("octaves", 2);
+            let taper = node.get_f32("taper", 0.5);
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_cracks(u, v, scale, width_f, warp, octaves, taper, seed)
+            })))
+        }
         "edge_detect" => {
             let src = req_scalar(node, "src", bufs)?;
             let width_f = node.get_f32("width", 0.008);
@@ -528,6 +538,15 @@ fn eval_node(
             let intensity = node.get_f32("intensity", 1.5);
             let mode = node.get_str("mode", "laplacian");
             Ok(NodeBuf::Scalar(filters::curvature(&src, radius, intensity, mode)))
+        }
+        "curvature_ms" => {
+            let src = req_scalar(node, "src", bufs)?;
+            let radius = node.get_f32("radius", 0.01);
+            let strength = node.get_f32("strength", node.get_f32("intensity", 1.5));
+            let mode = node.get_str("mode", "both");
+            Ok(NodeBuf::Scalar(filters::curvature_ms(
+                &src, radius, strength, mode,
+            )))
         }
         "weathering" => {
             let kind = node.get_str("kind", "moss");

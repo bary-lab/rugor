@@ -607,6 +607,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "splatter"
             | "spline_stroke"
             | "reaction_diffusion"
+            | "cracks"
             | "image_input"
             | "dir_warp"
             | "multi_dir_warp"
@@ -632,6 +633,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "height_to_thickness"
             | "normal_blend"
             | "curvature"
+            | "curvature_ms"
             | "weathering"
             | "blend"
             | "color_ramp"
@@ -662,6 +664,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("splatter", "generator", "pattern(splat|chip|flake|circle|square|diamond), count, layers, scale, scale_var, rot_var, lum_var, jitter, density, softness, blend_mode(max|add|height), seed"),
         ("spline_stroke", "generator", "points([(x:y,...)]), width, softness, repeat, closed(0|1), mode(bezier|polyline)"),
         ("reaction_diffusion", "generator", "feed(0.01..0.09), kill(0.03..0.075), iters(20..600), scale(1..16), seed (Gray-Scott PDE)"),
+        ("cracks", "generator", "scale(2..64), width(0.005..0.25), warp(0..0.5), octaves(1..4), taper(0..1), seed (Voronoi fracture network)"),
         ("image_input", "generator", "path(\"file.png\"), mode(luma|rgb), colorspace(srgb|linear)"),
         ("dir_warp", "filter", "src, warp_map, intensity, angle"),
         ("multi_dir_warp", "filter", "src, warp_map, intensity, directions, angle, mode(avg|min|max|chain)"),
@@ -687,6 +690,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("height_to_thickness", "pbr", "src, radius, directions, steps, strength, bias, invert (subsurface thickness baker)"),
         ("normal_blend", "pbr", "base, detail, strength, mode(rnm|udn|whiteout) (Reoriented Normal Mapping)"),
         ("curvature", "pbr", "src, radius, intensity, mode(laplacian|convex|cavity|edge_wear)"),
+        ("curvature_ms", "pbr", "src, radius(0.002..0.08), strength(0.1..10), mode(both|convex|concave) (4-scale curvature baker)"),
         ("weathering", "pbr", "kind(moss|rust|water|dust), height, ao, curv, amount, seed"),
         ("blend", "composite", "a, b, mask, opacity, mode(mix|add|sub|mul|screen|overlay|min|max|height_blend|soft_light), contrast"),
         ("color_ramp", "color", "src, stops([pos:#RRGGBB,...]), hue_shift, sat, val"),
@@ -1541,7 +1545,9 @@ mod tests {
         assert!(is_known_op("reaction_diffusion"));
         assert!(is_known_op("gradient_dynamic"));
         assert!(is_known_op("quantize"));
-        assert_eq!(all_op_specs().len(), 50);
+        assert!(is_known_op("cracks"));
+        assert!(is_known_op("curvature_ms"));
+        assert_eq!(all_op_specs().len(), 52);
 
         let g1 = parse_rgm(MINIMAL_VALID).unwrap();
         let mut g2 = g1.clone();

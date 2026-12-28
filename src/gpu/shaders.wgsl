@@ -2002,3 +2002,133 @@ fn op_quantize(@builtin(global_invocation_id) gid: vec3<u32>) {
         out_s[idx] = quantize_val(in_s0[idx], s, dith, hw, b);
     }
 }
+
+// ---------- Multi-Scale Voronoi-Warped Fracture Network (cracks) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_cracks(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let u = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let v = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let base_sc = clamp(i32(round(P.p0.x)), 2, 64);
+    let w_base = clamp(P.p0.y, 0.005, 0.25);
+    let warp_k = clamp(P.p0.z, 0.0, 0.5);
+    let tap = clamp(P.p0.w, 0.0, 1.0);
+    let octs = clamp(P.u_extra.x, 1u, 4u);
+
+    var acc = 0.0;
+    var amp = 1.0;
+    var w_scale = 1.0;
+
+    for (var o = 0u; o < octs; o = o + 1u) {
+        let p = min(base_sc << o, 64);
+        let pf = f32(p);
+        let o_seed = P.dims.z + o * 1607u;
+
+        var su = fract1(u);
+        var sv = fract1(v);
+        if (warp_k > 1e-5) {
+            let w_amp = warp_k * 0.22 / (1.0 + f32(o) * 0.45);
+            let wx = torus_simplex(u, v, pf * 1.5, o_seed + 911u) - 0.5;
+            let wy = torus_simplex(u + 0.37, v + 0.61, pf * 1.5, o_seed + 1733u) - 0.5;
+            su = fract1(u + wx * w_amp);
+            sv = fract1(v + wy * w_amp);
+        }
+
+        let gx = su * pf;
+        let gy = sv * pf;
+        let cx = i32(floor(gx));
+        let cy = i32(floor(gy));
+        let fx = gx - f32(cx);
+        let fy = gy - f32(cy);
+
+        var pts: array<vec2<f32>, 9>;
+        var best_d2 = 1e9;
+        var mb = vec2<f32>(0.0, 0.0);
+        var best_slot = 0;
+
+        for (var oy = -1; oy <= 1; oy = oy + 1) {
+            for (var ox = -1; ox <= 1; ox = ox + 1) {
+                let nx = rem_i32(cx + ox, p);
+                let ny = rem_i32(cy + oy, p);
+                let h = hash2(nx, ny, o_seed);
+                let h2 = hash_u32(h + 0x9e3779b9u);
+                let rx = 0.5 + (hash_f32(h) - 0.5) * 0.88;
+                let ry = 0.5 + (hash_f32(h2) - 0.5) * 0.88;
+                let dvec = vec2<f32>(f32(ox) + rx - fx, f32(oy) + ry - fy);
+                let slot = (oy + 1) * 3 + (ox + 1);
+                pts[slot] = dvec;
+                let d2 = dot(dvec, dvec);
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    mb = dvec;
+                    best_slot = slot;
+                }
+            }
+        }
+
+        var edge_d = 1e9;
+        for (var s = 0; s < 9; s = s + 1) {
+            if (s == best_slot) { continue; }
+            let rv = pts[s];
+            let bv = rv - mb;
+            let blen = length(bv);
+            if (blen > 1e-5) {
+                let dist = dot(0.5 * (mb + rv), bv) / blen;
+                edge_d = min(edge_d, dist);
+            }
+        }
+
+        let taper_n = torus_simplex(u + 0.19, v + 0.73, max(pf * 0.75, 1.0), o_seed + 2819u);
+        let w_eff = max(w_base * w_scale * (1.0 - tap * 0.72 * (1.0 - taper_n)), 0.002);
+        let raw_crack = 1.0 - smoothstep(0.0, w_eff, max(edge_d, 0.0));
+        let shaped = pow(max(raw_crack, 0.0), 1.0 + tap * 0.6);
+        acc = max(acc, shaped * amp);
+        amp *= 0.65;
+        w_scale *= 0.72;
+    }
+
+    out_s[gid.y * P.dims.x + gid.x] = clamp(acc, 0.0, 1.0);
+}
+
+// ---------- Multi-Scale 4-Octave Isotropic Curvature Baker (curvature_ms) ----------
+
+fn ring_avg8(xi: i32, yi: i32, r: i32, d: i32) -> f32 {
+    return 0.125 * (
+        s0_wrap(xi - r, yi) + s0_wrap(xi + r, yi) +
+        s0_wrap(xi, yi - r) + s0_wrap(xi, yi + r) +
+        s0_wrap(xi - d, yi - d) + s0_wrap(xi + d, yi - d) +
+        s0_wrap(xi - d, yi + d) + s0_wrap(xi + d, yi + d)
+    );
+}
+
+@compute @workgroup_size(16, 16)
+fn op_curvature_ms(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let xi = i32(gid.x);
+    let yi = i32(gid.y);
+    let base_px = max(clamp(P.p0.x, 0.002, 0.08) * f32(max(P.dims.x, P.dims.y)), 1.0);
+    let gain = clamp(P.p0.y, 0.1, 10.0) * 3.2;
+    let c = s0_wrap(xi, yi);
+
+    let r0 = max(i32(round(base_px * 0.5)), 1);
+    let d0 = max(i32(round(base_px * 0.5 * 0.7071068)), 1);
+    let r1 = max(i32(round(base_px)), 1);
+    let d1 = max(i32(round(base_px * 0.7071068)), 1);
+    let r2 = max(i32(round(base_px * 2.2)), 2);
+    let d2 = max(i32(round(base_px * 2.2 * 0.7071068)), 1);
+    let r3 = max(i32(round(base_px * 4.5)), 4);
+    let d3 = max(i32(round(base_px * 4.5 * 0.7071068)), 2);
+
+    let lap = (
+        (c - ring_avg8(xi, yi, r0, d0)) * 0.35 +
+        (c - ring_avg8(xi, yi, r1, d1)) * 0.30 +
+        (c - ring_avg8(xi, yi, r2, d2)) * 0.22 +
+        (c - ring_avg8(xi, yi, r3, d3)) * 0.13
+    ) * gain;
+
+    var res = clamp(0.5 + lap, 0.0, 1.0);
+    if (P.dims.w == 1u) { res = clamp(lap * 2.0, 0.0, 1.0); }
+    else if (P.dims.w == 2u) { res = clamp(-lap * 2.0, 0.0, 1.0); }
+    out_s[gid.y * P.dims.x + gid.x] = res;
+}

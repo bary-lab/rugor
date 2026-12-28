@@ -1,9 +1,9 @@
 [package]
 name = "rugor"
-version = "1.4.7"
+version = "1.4.8"
 edition = "2024"
 rust-version = "1.87"
-description = "AI-native 100% safe pure-Rust GPU/WASM procedural 4K/8K PBR & Photo-to-PBR engine — 50 periodic procedural ops (incl. gradient_dynamic, quantize w/ Bayer dither, reaction_diffusion, dir_blur, morphology, hsl_adjust, RNM normal_blend, height_to_thickness, spline_stroke, stochastic_tile, flood_fill), in-memory wasm_api, 12 AAA presets, 16-bit normals, --variants, OpenUSD .usda, MaterialX .mtlx, 11-ch PBR, HTML5 inspector, glTF .glb, eval --autofix, diff/inspect CLI & 5-tool MCP."
+description = "AI-native 100% safe pure-Rust GPU/WASM procedural 4K/8K PBR & Photo-to-PBR engine — 52 periodic procedural ops (incl. cracks fracture network, multi-scale curvature_ms, gradient_dynamic, Bayer quantize, reaction_diffusion, dir_blur, morphology, hsl_adjust, RNM normal_blend, height_to_thickness, spline_stroke, stochastic_tile, flood_fill), in-memory wasm_api, 12 AAA presets, 16-bit normals, --variants, OpenUSD .usda, MaterialX .mtlx, 11-ch PBR, HTML5 inspector, glTF .glb, eval --autofix, diff/inspect CLI & 5-tool MCP."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/bary-lab/rugor"
