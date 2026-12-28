@@ -984,6 +984,94 @@ pub const PRESETS: &[PresetInfo] = &[
 }
 "#,
     },
+    PresetInfo {
+        id: "hammered_copper_patina",
+        category: "metal",
+        summary: "Artisan hand-hammered copper sheet uniting Voronoi crystal_facets dimples, edge_mask & curvature_ms burnished copper ridges, and physical height_blend verdigris patina settling into hammered recesses.",
+        dsl: r#"material "hammered_copper_patina" {
+  res: 1024
+  normal_format: opengl
+  seed: 2422
+
+  facets = crystal_facets(scale=9, jitter=0.85, tilt=0.55, seed=24)
+  rims = edge_mask(src=facets, width=1.4, threshold=0.05, softness=0.08, invert=0)
+  micro = fbm(mode=simplex, scale=22, octaves=4, gain=0.52, seed=41)
+  c_h1 = blend(a=facets, b=micro, mode=overlay, opacity=0.1)
+  copper_h = blend(a=c_h1, b=rims, mode=add, opacity=0.08)
+
+  patina_h = fbm(mode=simplex, scale=12, octaves=4, gain=0.56, seed=67)
+  patina_mask = fbm(mode=perlin, scale=4, octaves=3, gain=0.52, seed=83)
+  height = height_blend(a=copper_h, b=patina_h, ha=copper_h, hb=patina_h, mask=patina_mask, contrast=0.92)
+  ridge_wear = curvature_ms(src=facets, radius=0.012, strength=1.6, mode=convex)
+
+  cop_base = color_ramp(src=facets, stops=[0.0:#ebb49a, 0.5:#f4c2a8, 1.0:#fad2bc])
+  burnish = color(#fde0cc)
+  cop_col = blend(a=cop_base, b=burnish, mask=ridge_wear, mode=mix, opacity=0.45)
+  pat_col = color_ramp(src=patina_h, stops=[0.0:#4a7d6d, 0.5:#5e9280, 1.0:#74a895])
+  albedo = height_blend(a=cop_col, b=pat_col, ha=copper_h, hb=patina_h, mask=patina_mask, contrast=0.92)
+
+  normal = height_to_normal(src=height, strength=3.2, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.025, directions=10, steps=6, strength=1.12)
+  r_cop = levels(src=ridge_wear, in_low=0.0, in_high=1.0, out_low=0.34, out_high=0.16)
+  r_pat = constant(0.82)
+  roughness = height_blend(a=r_cop, b=r_pat, ha=copper_h, hb=patina_h, mask=patina_mask, contrast=0.92)
+  m_cop = constant(0.95)
+  m_pat = constant(0.0)
+  metallic = height_blend(a=m_cop, b=m_pat, ha=copper_h, hb=patina_h, mask=patina_mask, contrast=0.92)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#,
+    },
+    PresetInfo {
+        id: "pool_caustics_mosaic",
+        category: "ceramic",
+        summary: "Submerged glazed ceramic swimming-pool mosaic tiles uniting tile_gen mosaic blocks, edge_mask mortar joints, refractive caustics emissive light filaments, and wet-glaze clearcoat for glTF KHR_materials_clearcoat + emissiveTexture.",
+        dsl: r#"material "pool_caustics_mosaic" {
+  res: 1024
+  normal_format: opengl
+  seed: 2522
+
+  tiles = tile_gen(pattern=grid, tiles_x=12, tiles_y=12, mortar=0.055, bevel=0.08, rand_height=0.12, seed=25)
+  tile_id = tile_gen(pattern=grid, tiles_x=12, tiles_y=12, mortar=0.055, bevel=0.08, out=id, seed=25)
+  grout = edge_mask(src=tiles, width=1.5, threshold=0.08, softness=0.08, invert=0)
+  caus = caustics(scale=5, sharpness=4.2, distortion=0.4, octaves=2, seed=55)
+  glaze_n = fbm(mode=simplex, scale=16, octaves=3, gain=0.48, seed=19)
+
+  height = blend(a=tiles, b=glaze_n, mode=overlay, opacity=0.06)
+  tile_col = color_ramp(src=tile_id, stops=[0.0:#2c7ca8, 0.45:#3b96c4, 0.8:#52add6, 1.0:#6cc0e3])
+  grout_col = color(#c6d0d6)
+  albedo = blend(a=tile_col, b=grout_col, mask=grout, mode=mix, opacity=0.85)
+  emissive = color_ramp(src=caus, stops=[0.0:#000000, 0.55:#0c4d66, 0.85:#38b6d9, 1.0:#9ef0ff])
+
+  normal = height_to_normal(src=height, strength=3.0, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.022, directions=10, steps=6, strength=1.1)
+  r_tile = levels(src=glaze_n, in_low=0.0, in_high=1.0, out_low=0.14, out_high=0.24)
+  r_grout = constant(0.72)
+  roughness = blend(a=r_tile, b=r_grout, mask=grout, mode=mix, opacity=0.9)
+  metallic = constant(0.0)
+  clearcoat = levels(src=grout, in_low=0.0, in_high=1.0, out_low=0.92, out_high=0.25)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+    emissive: emissive
+    clearcoat: clearcoat
+  }
+}
+"#,
+    },
 ];
 
 pub fn find_preset(name: &str) -> Option<&'static PresetInfo> {

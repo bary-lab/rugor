@@ -1,0 +1,36 @@
+material "pool_caustics_mosaic" {
+  res: 1024
+  normal_format: opengl
+  seed: 2522
+
+  tiles = tile_gen(pattern=grid, tiles_x=12, tiles_y=12, mortar=0.055, bevel=0.08, rand_height=0.12, seed=25)
+  tile_id = tile_gen(pattern=grid, tiles_x=12, tiles_y=12, mortar=0.055, bevel=0.08, out=id, seed=25)
+  grout = edge_mask(src=tiles, width=1.5, threshold=0.08, softness=0.08, invert=0)
+  caus = caustics(scale=5, sharpness=4.2, distortion=0.4, octaves=2, seed=55)
+  glaze_n = fbm(mode=simplex, scale=16, octaves=3, gain=0.48, seed=19)
+
+  height = blend(a=tiles, b=glaze_n, mode=overlay, opacity=0.06)
+  tile_col = color_ramp(src=tile_id, stops=[0.0:#2c7ca8, 0.45:#3b96c4, 0.8:#52add6, 1.0:#6cc0e3])
+  grout_col = color(#c6d0d6)
+  albedo = blend(a=tile_col, b=grout_col, mask=grout, mode=mix, opacity=0.85)
+  emissive = color_ramp(src=caus, stops=[0.0:#000000, 0.55:#0c4d66, 0.85:#38b6d9, 1.0:#9ef0ff])
+
+  normal = height_to_normal(src=height, strength=3.0, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.022, directions=10, steps=6, strength=1.1)
+  r_tile = levels(src=glaze_n, in_low=0.0, in_high=1.0, out_low=0.14, out_high=0.24)
+  r_grout = constant(0.72)
+  roughness = blend(a=r_tile, b=r_grout, mask=grout, mode=mix, opacity=0.9)
+  metallic = constant(0.0)
+  clearcoat = levels(src=grout, in_low=0.0, in_high=1.0, out_low=0.92, out_high=0.25)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+    emissive: emissive
+    clearcoat: clearcoat
+  }
+}

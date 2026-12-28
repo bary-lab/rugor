@@ -3141,7 +3141,7 @@ fn test_70ops_crystal_facets_and_edge_mask_cpu_gpu_parity() {
 
 #[test]
 fn test_preset_23_knurled_anodized_titanium_cpu_gpu_parity() {
-    assert_eq!(PRESETS.len(), 23);
+    assert!(PRESETS.len() >= 23);
     let p = find_preset("knurled_anodized_titanium").expect("preset 23 must exist");
     let g = parse_rgm(p.dsl).unwrap();
     assert!(g.estimated_tokens() < 550, "preset 23 tokens too high: {}", g.estimated_tokens());
@@ -3189,4 +3189,76 @@ fn test_cli_ops_lists_all_70_ops_and_23_presets() {
     assert!(pre_txt.contains("knurled_anodized_titanium"));
     assert!(pre_txt.contains("slate_roof_shingles"));
     assert!(pre_txt.contains("rain_streaked_concrete"));
+}
+
+#[test]
+fn test_25_presets_milestone_copper_patina_pool_mosaic_and_glb_clearcoat_emissive() {
+    assert_eq!(PRESETS.len(), 25, "expected 25 flagship AAA presets milestone");
+
+    for id in ["hammered_copper_patina", "pool_caustics_mosaic"] {
+        let p = find_preset(id).unwrap_or_else(|| panic!("preset '{id}' must exist"));
+        let g = parse_rgm(p.dsl).unwrap();
+        assert!(g.estimated_tokens() < 550, "preset '{id}' tokens too high: {}", g.estimated_tokens());
+
+        let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).unwrap();
+        let cpu_rep = audit_pbr_maps(&cpu);
+        assert_eq!(cpu_rep.score, 100, "preset '{id}' CPU audit failed: {:?}", cpu_rep.issues);
+
+        if rugor::gpu::is_available() {
+            let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).unwrap();
+            let gpu_rep = audit_pbr_maps(&gpu);
+            assert_eq!(gpu_rep.score, 100, "preset '{id}' GPU audit failed: {:?}", gpu_rep.issues);
+            let n = cpu.height.data.len() as f32;
+            let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+                .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+                .sum::<f32>() / n;
+            let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter())
+                .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+            let r_mae = cpu.roughness.data.iter().zip(gpu.roughness.data.iter())
+                .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+            assert!(alb_mae < 0.015, "{id} albedo drift: {alb_mae:.5}");
+            assert!(h_mae < 0.015, "{id} height drift: {h_mae:.5}");
+            assert!(r_mae < 0.015, "{id} roughness drift: {r_mae:.5}");
+        }
+    }
+
+    // End-to-end CLI GLB export of `pool_caustics_mosaic` verifying KHR_materials_clearcoat + emissiveTexture + valid binary PNGs!
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp_dir = std::env::temp_dir().join(format!("rugor_glb_ext_v1422_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    let st = std::process::Command::new(bin)
+        .args([
+            "build",
+            "--preset",
+            "pool_caustics_mosaic",
+            "-r",
+            "64",
+            "--backend",
+            "cpu",
+            "-o",
+            tmp_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run rugor build pool_caustics_mosaic");
+    assert!(st.status.success(), "CLI failed: {}", String::from_utf8_lossy(&st.stderr));
+
+    let glb = fs::read(tmp_dir.join("pool_caustics_mosaic_sphere.glb")).expect("pool_caustics_mosaic_sphere.glb missing");
+    assert_eq!(&glb[0..4], b"glTF");
+    let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    assert_eq!(json_len % 4, 0);
+    let doc = parse_json(std::str::from_utf8(&glb[20..20 + json_len]).unwrap().trim()).unwrap();
+    let exts = doc.get("extensionsUsed").unwrap().as_array().unwrap();
+    assert!(exts.iter().any(|v| v.as_str() == Some("KHR_materials_clearcoat")));
+    let mat = &doc.get("materials").unwrap().as_array().unwrap()[0];
+    assert!(mat.get("emissiveTexture").is_some());
+    assert!(mat.get("emissiveFactor").is_some());
+    let cc = mat.get("extensions").unwrap().get("KHR_materials_clearcoat").unwrap();
+    assert_eq!(cc.get("clearcoatFactor").unwrap().as_f64(), Some(1.0));
+    assert!(cc.get("clearcoatTexture").is_some());
+    assert!(cc.get("clearcoatRoughnessFactor").is_some());
+    assert_eq!(doc.get("images").unwrap().as_array().unwrap().len(), 5);
+
+    let _ = fs::remove_dir_all(&tmp_dir);
 }

@@ -136,6 +136,14 @@ pub fn encode_glb_material_sphere(maps: &PbrMaps, max_tex_res: u32) -> Vec<u8> {
         encode_rgb8(tw, th, &cc_rgb)
     });
 
+    let aniso_png = maps.anisotropy.as_ref().map(|an| {
+        // KHR_materials_anisotropy: R=cos(0)=1.0(255), G=sin(0)=0.5(128), B=anisotropy strength
+        let (_, _, an_rgb) = downsample_rgb8(maps.width, maps.height_px, max_tex_res, |i| {
+            [255u8, 128u8, f32_to_u8(an.data[i])]
+        });
+        encode_rgb8(tw, th, &an_rgb)
+    });
+
     // 3. Assemble binary buffer (4-byte aligned slices)
     let mut bin: Vec<u8> = Vec::new();
 
@@ -260,6 +268,25 @@ pub fn encode_glb_material_sphere(maps: &PbrMaps, max_tex_res: u32) -> Vec<u8> {
         cc_tex_idx = Some(tex_idx);
     }
 
+    let mut aniso_tex_idx: Option<i64> = None;
+    if let Some(ref bytes) = aniso_png {
+        let (off, len) = push_aligned(&mut bin, bytes);
+        let bv_idx = buffer_views.len() as i64;
+        buffer_views.push(bv(off, len, None));
+        let img_idx = images.len() as i64;
+        images.push(JsonValue::obj(vec![
+            ("name", JsonValue::s("anisotropy")),
+            ("bufferView", JsonValue::i(bv_idx)),
+            ("mimeType", JsonValue::s("image/png")),
+        ]));
+        let tex_idx = textures.len() as i64;
+        textures.push(JsonValue::obj(vec![
+            ("sampler", JsonValue::i(0)),
+            ("source", JsonValue::i(img_idx)),
+        ]));
+        aniso_tex_idx = Some(tex_idx);
+    }
+
     while !bin.len().is_multiple_of(4) {
         bin.push(0);
     }
@@ -309,22 +336,36 @@ pub fn encode_glb_material_sphere(maps: &PbrMaps, max_tex_res: u32) -> Vec<u8> {
     }
 
     let mut extensions_used: Vec<JsonValue> = Vec::new();
+    let mut mat_extensions: Vec<(&str, JsonValue)> = Vec::new();
     if let Some(ti) = cc_tex_idx {
         extensions_used.push(JsonValue::s("KHR_materials_clearcoat"));
-        mat_entries.push((
-            "extensions",
-            JsonValue::obj(vec![(
-                "KHR_materials_clearcoat",
-                JsonValue::obj(vec![
-                    ("clearcoatFactor", JsonValue::n(1.0)),
-                    ("clearcoatRoughnessFactor", JsonValue::n(0.08)),
-                    (
-                        "clearcoatTexture",
-                        JsonValue::obj(vec![("index", JsonValue::i(ti))]),
-                    ),
-                ]),
-            )]),
+        mat_extensions.push((
+            "KHR_materials_clearcoat",
+            JsonValue::obj(vec![
+                ("clearcoatFactor", JsonValue::n(1.0)),
+                ("clearcoatRoughnessFactor", JsonValue::n(0.08)),
+                (
+                    "clearcoatTexture",
+                    JsonValue::obj(vec![("index", JsonValue::i(ti))]),
+                ),
+            ]),
         ));
+    }
+    if let Some(ti) = aniso_tex_idx {
+        extensions_used.push(JsonValue::s("KHR_materials_anisotropy"));
+        mat_extensions.push((
+            "KHR_materials_anisotropy",
+            JsonValue::obj(vec![
+                ("anisotropyStrength", JsonValue::n(1.0)),
+                (
+                    "anisotropyTexture",
+                    JsonValue::obj(vec![("index", JsonValue::i(ti))]),
+                ),
+            ]),
+        ));
+    }
+    if !mat_extensions.is_empty() {
+        mat_entries.push(("extensions", JsonValue::obj(mat_extensions)));
     }
 
     let mut root_entries = vec![
@@ -551,5 +592,45 @@ mod tests {
         let (ow, oh, buf) = downsample_rgb8(256, 128, 64, |_| [10, 20, 30]);
         assert_eq!((ow, oh), (64, 32));
         assert_eq!(buf.len(), 64 * 32 * 3);
+    }
+
+    #[test]
+    fn test_glb_binary_png_payloads_alignment_and_anisotropy_extension() {
+        let mut m = sample_maps(true, NormalFormat::OpenGl, 32, 32);
+        m.anisotropy = Some(ScalarBuf::new(32, 32, 0.72));
+        let glb = encode_glb_material_sphere(&m, 32);
+        let doc = parse_glb_json(&glb);
+
+        // Verify extensionsUsed contains both KHR_materials_clearcoat & KHR_materials_anisotropy
+        let exts = doc.get("extensionsUsed").unwrap().as_array().unwrap();
+        let names: Vec<&str> = exts.iter().filter_map(|v| v.as_str()).collect();
+        assert!(names.contains(&"KHR_materials_clearcoat"));
+        assert!(names.contains(&"KHR_materials_anisotropy"));
+
+        let mat = &doc.get("materials").unwrap().as_array().unwrap()[0];
+        assert!(mat.get("emissiveTexture").is_some());
+        assert_eq!(
+            mat.get("emissiveFactor").unwrap().as_array().unwrap().len(),
+            3
+        );
+        let cc = mat.get("extensions").unwrap().get("KHR_materials_clearcoat").unwrap();
+        assert_eq!(cc.get("clearcoatRoughnessFactor").unwrap().as_f64(), Some(0.08));
+        assert!(mat.get("extensions").unwrap().get("KHR_materials_anisotropy").is_some());
+
+        // Decode EVERY embedded PNG image directly out of the GLB BIN chunk and verify 4-byte alignment!
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let bin_start = 20 + json_len + 8;
+        let bvs = doc.get("bufferViews").unwrap().as_array().unwrap();
+        let imgs = doc.get("images").unwrap().as_array().unwrap();
+        assert_eq!(imgs.len(), 6); // albedo, normal, orm, emissive, clearcoat, anisotropy
+        for img in imgs {
+            let bv_idx = img.get("bufferView").unwrap().as_u64().unwrap() as usize;
+            let off = bvs[bv_idx].get("byteOffset").unwrap().as_u64().unwrap() as usize;
+            let len = bvs[bv_idx].get("byteLength").unwrap().as_u64().unwrap() as usize;
+            assert_eq!(off % 4, 0, "GLB bufferView {bv_idx} not 4-byte aligned");
+            let png_slice = &glb[bin_start + off..bin_start + off + len];
+            let dec = crate::export::png::decode_png(png_slice).expect("valid embedded PNG in GLB");
+            assert_eq!((dec.width, dec.height), (32, 32));
+        }
     }
 }
