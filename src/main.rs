@@ -7,8 +7,9 @@ use rugor::audit::{
 };
 use rugor::cpu::profile_cpu_dims;
 use rugor::dsl::{
-    all_op_specs, diff_graphs, export_graph_dot, export_graph_mermaid, optimize_graph,
-    optimize_graph_cse, optimize_graph_dne, parse_res_spec, parse_rgm, MaterialGraph,
+    all_op_specs, diff_graphs, export_graph_dot, export_graph_mermaid, format_dsl, format_graph,
+    graph_to_ir_json, ir_json_to_graph, optimize_graph, optimize_graph_cse, optimize_graph_dne,
+    parse_res_spec, parse_rgm, MaterialGraph,
 };
 use rugor::export::{
     export_pbr_maps, parse_param_sweep_spec, run_batch_dir, run_param_sweep, sanitize_name,
@@ -53,7 +54,8 @@ COMMANDS:
   bench       Per-node profiler (--res 512 [--json]) or multi-res 1K/2K/4K/8K benchmark
   presets     List 40 built-in AAA PBR presets (--dump <id>)
   ops         List all 100 periodic procedural ops & params
-  fmt         Format and validate a .rgm file
+  fmt         Format & validate .rgm (--optimize, --check, -w/--write)
+  ir          Bidirectional lossless JSON Graph IR (<file.rgm>|--preset <id> | --from-ir <f.json> --to-dsl)
   mcp         Start Slim 5-tool MCP JSON-RPC 2.0 stdio server
 
 OPTIONS:
@@ -259,9 +261,90 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "fmt" => {
-            let graph = load_graph(rest)?;
-            print!("{}", graph.to_dsl());
-            Ok(())
+            let opt = has_flag(rest, "--optimize");
+            let check = has_flag(rest, "--check");
+            let write_in_place = has_flag(rest, "-w") || has_flag(rest, "--write");
+
+            let file_path = flag_val(rest, "-i", "--input").or_else(|| {
+                let mut i = 0usize;
+                while i < rest.len() {
+                    let a = rest[i].as_str();
+                    if matches!(a, "-i" | "--input" | "--preset" | "-o" | "--out") {
+                        i += 2;
+                        continue;
+                    }
+                    if !a.starts_with('-') && (a.ends_with(".rgm") || PathBuf::from(a).exists()) {
+                        return Some(a.to_string());
+                    }
+                    i += 1;
+                }
+                None
+            });
+
+            if let Some(path) = file_path {
+                let raw = fs::read_to_string(&path).map_err(|e| format!("read '{path}' failed: {e}"))?;
+                let formatted = format_dsl(&raw, opt)?;
+                if check {
+                    if raw != formatted {
+                        eprintln!("needs formatting: {path}");
+                        process::exit(1);
+                    }
+                    return Ok(());
+                }
+                if write_in_place {
+                    write_file(&PathBuf::from(&path), &formatted)?;
+                    println!("Formatted -> {path}");
+                } else if let Some(out_path) = flag_val(rest, "-o", "--out") {
+                    write_file(&PathBuf::from(&out_path), &formatted)?;
+                } else {
+                    print!("{formatted}");
+                }
+                Ok(())
+            } else {
+                let graph = load_graph(rest)?;
+                let formatted = if opt {
+                    let (g_opt, _) = optimize_graph(&graph)?;
+                    format_graph(&g_opt)?
+                } else {
+                    format_graph(&graph)?
+                };
+                if check {
+                    return Err("--check requires a .rgm input file path".to_string());
+                }
+                if let Some(out_path) = flag_val(rest, "-o", "--out") {
+                    write_file(&PathBuf::from(&out_path), &formatted)?;
+                } else {
+                    print!("{formatted}");
+                }
+                Ok(())
+            }
+        }
+        "ir" => {
+            if let Some(ir_path) = flag_val(rest, "", "--from-ir") {
+                let ir_raw = fs::read_to_string(&ir_path)
+                    .map_err(|e| format!("read IR '{ir_path}' failed: {e}"))?;
+                let graph = ir_json_to_graph(&ir_raw)?;
+                let out_txt = if has_flag(rest, "--to-dsl") || !has_flag(rest, "--to-ir") {
+                    format_graph(&graph)?
+                } else {
+                    graph_to_ir_json(&graph)?
+                };
+                if let Some(out_path) = flag_val(rest, "-o", "--out") {
+                    write_file(&PathBuf::from(&out_path), &out_txt)?;
+                } else {
+                    print!("{out_txt}");
+                }
+                Ok(())
+            } else {
+                let graph = load_graph(rest)?;
+                let ir = graph_to_ir_json(&graph)?;
+                if let Some(out_path) = flag_val(rest, "-o", "--out") {
+                    write_file(&PathBuf::from(&out_path), &ir)?;
+                } else {
+                    println!("{ir}");
+                }
+                Ok(())
+            }
         }
         "graph" => {
             let mut graph = load_graph(rest)?;

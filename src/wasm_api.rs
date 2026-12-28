@@ -9,8 +9,8 @@ use crate::audit::{
 use crate::cpu::profile_cpu_dims;
 use crate::dsl::{
     diff_graphs, export_graph_dot as dsl_export_graph_dot,
-    export_graph_mermaid as dsl_export_graph_mermaid, optimize_graph, optimize_graph_dne,
-    parse_rgm,
+    export_graph_mermaid as dsl_export_graph_mermaid, format_dsl, format_graph, graph_to_ir_json,
+    ir_json_to_graph, optimize_graph, optimize_graph_dne, parse_rgm,
 };
 use crate::export::{
     encode_contact_sheet_png, encode_normal_buf_png, encode_normal_png, encode_packed_png,
@@ -322,6 +322,23 @@ pub fn export_usda_string(dsl: &str, res: u32) -> Result<String, String> {
     let graph = parse_rgm(dsl)?;
     let maps = evaluate(&graph, Some(res.clamp(64, 2048)), EvalBackend::Auto)?;
     Ok(usd::encode_usda(&maps, "png"))
+}
+
+/// Format a `.rgm` DSL string into canonical form (optionally running CSE+DNE optimization first).
+pub fn format_dsl_str(dsl: &str, optimize: bool) -> Result<String, String> {
+    format_dsl(dsl, optimize)
+}
+
+/// Convert a `.rgm` DSL string into the lossless JSON Graph IR (`version: 1`).
+pub fn dsl_to_ir_json(dsl: &str) -> Result<String, String> {
+    let graph = parse_rgm(dsl)?;
+    graph_to_ir_json(&graph)
+}
+
+/// Convert a JSON Graph IR document back into canonical `.rgm` DSL source.
+pub fn ir_json_to_dsl(ir_json: &str) -> Result<String, String> {
+    let graph = ir_json_to_graph(ir_json)?;
+    format_graph(&graph)
 }
 
 /// Export a `.rgm` material DAG as a Mermaid `flowchart LR` diagram string in memory.
@@ -712,5 +729,23 @@ mod tests {
         let bad_j = parse_json(&validate_dsl_json("bad.rgm", "invalid {{{", 64, 85, 0, 0.85, true)).unwrap();
         assert_eq!(bad_j.get("passed").unwrap().as_bool(), Some(false));
         assert!(!bad_j.get("violations").unwrap().as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_wasm_api_format_dsl_and_bidirectional_ir_json() {
+        let raw = find_preset("moroccan_zellige_mosaic").unwrap().dsl;
+        let fmt1 = format_dsl_str(raw, false).unwrap();
+        let fmt2 = format_dsl_str(&fmt1, false).unwrap();
+        assert_eq!(fmt1, fmt2);
+
+        let ir = dsl_to_ir_json(&fmt1).unwrap();
+        let ir_j = parse_json(&ir).unwrap();
+        assert_eq!(ir_j.get("version").unwrap().as_u64(), Some(1));
+        assert!(ir_j.get("nodes").unwrap().as_array().unwrap().len() >= 10);
+        let back = ir_json_to_dsl(&ir).unwrap();
+        assert_eq!(fmt1, back);
+
+        assert!(ir_json_to_dsl("{bad json").is_err());
+        assert!(ir_json_to_dsl("{\"version\": 99}").is_err());
     }
 }

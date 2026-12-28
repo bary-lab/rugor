@@ -5466,3 +5466,167 @@ fn test_cli_html_viewer_upgraded_split_wipe_env_and_tiling_zero_cdn() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_cli_fmt_check_write_optimize_and_bit_exact_eval() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp = std::env::temp_dir().join(format!("rugor_fmt_v1440_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let rgm_path = tmp.join("unformatted.rgm");
+
+    let unformatted = r#"material "fmt_opt_demo" {
+res: 64
+seed: 40
+normal_format: opengl
+alb = color_ramp(stops=[1.0:#b8b0a0, 0.0:#4a443c], src=h)
+n = height_to_normal(strength=3.0, src=h)
+ao = height_to_ao(steps=4, directions=6, radius=0.025, src=h)
+r = constant(0.55)
+m = constant(0.0)
+dead_branch = voronoi(scale=6, mode=f1)
+h_dup = fbm(octaves=3, mode=simplex, scale=4)
+h = fbm(scale=4, mode=simplex, octaves=3)
+h_final = blend(b=h_dup, a=h, mode=mix, opacity=0.5)
+output { ao: ao  height: h_final  metallic: m  roughness: r  normal: n  albedo: alb }
+}"#;
+    fs::write(&rgm_path, unformatted).unwrap();
+
+    // 1. --check on unformatted file MUST fail with non-zero exit code
+    let chk1 = std::process::Command::new(bin)
+        .args(["fmt", rgm_path.to_str().unwrap(), "--check"])
+        .output()
+        .expect("run rugor fmt --check");
+    assert!(!chk1.status.success(), "unformatted file must fail --check");
+
+    // Evaluate original before rewrite
+    let before = evaluate(&parse_rgm(unformatted).unwrap(), Some(64), EvalBackend::Cpu).unwrap();
+
+    // 2. Rewrite in place with `-w --optimize`
+    let wr = std::process::Command::new(bin)
+        .args(["fmt", rgm_path.to_str().unwrap(), "--optimize", "-w"])
+        .output()
+        .expect("run rugor fmt --optimize -w");
+    assert!(wr.status.success(), "fmt -w failed: {}", String::from_utf8_lossy(&wr.stderr));
+
+    let rewritten = fs::read_to_string(&rgm_path).unwrap();
+    assert!(!rewritten.contains("dead_branch"));
+    assert!(!rewritten.contains("h_dup"));
+
+    // 3. Second `--check` MUST succeed (strict idempotency!)
+    let chk2 = std::process::Command::new(bin)
+        .args(["fmt", rgm_path.to_str().unwrap(), "--check"])
+        .output()
+        .expect("run rugor fmt --check after -w");
+    assert!(chk2.status.success(), "formatted file must pass --check");
+
+    // 4. Bit-exact per-pixel equivalence across ALL PBR channels!
+    let after = evaluate(&parse_rgm(&rewritten).unwrap(), Some(64), EvalBackend::Cpu).unwrap();
+    assert_eq!(before.albedo.data, after.albedo.data);
+    assert_eq!(before.normal.data, after.normal.data);
+    assert_eq!(before.roughness.data, after.roughness.data);
+    assert_eq!(before.metallic.data, after.metallic.data);
+    assert_eq!(before.height.data, after.height.data);
+    assert_eq!(before.ao.data, after.ao.data);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_cli_ir_bidirectional_roundtrip_and_bit_exact_eval() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp = std::env::temp_dir().join(format!("rugor_ir_v1440_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // Sample diverse presets spanning core + all 4 extended PBR channels (clearcoat, subsurface, anisotropy, emissive)
+    for id in [
+        "weathered_brick",
+        "moroccan_zellige_mosaic",
+        "agate_banded_geode",
+        "glossy_carbon_fiber",
+        "cathedral_stained_glass",
+        "medieval_chainmail_armor",
+    ] {
+        let ir_path = tmp.join(format!("{id}.ir.json"));
+        let dsl_path = tmp.join(format!("{id}.roundtrip.rgm"));
+
+        let st_to_ir = std::process::Command::new(bin)
+            .args(["ir", "--preset", id, "-o", ir_path.to_str().unwrap()])
+            .output()
+            .expect("run rugor ir --preset");
+        assert!(st_to_ir.status.success(), "ir export {id} failed: {}", String::from_utf8_lossy(&st_to_ir.stderr));
+
+        let ir_txt = fs::read_to_string(&ir_path).unwrap();
+        let ir_j = parse_json(&ir_txt).unwrap();
+        assert_eq!(ir_j.get("version").unwrap().as_u64(), Some(1));
+        assert!(ir_j.get("nodes").unwrap().as_array().unwrap().len() >= 6);
+        assert!(ir_j.get("outputs").unwrap().get("albedo").is_some());
+
+        let st_to_dsl = std::process::Command::new(bin)
+            .args([
+                "ir",
+                "--from-ir",
+                ir_path.to_str().unwrap(),
+                "--to-dsl",
+                "-o",
+                dsl_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run rugor ir --from-ir --to-dsl");
+        assert!(st_to_dsl.status.success(), "ir->dsl {id} failed: {}", String::from_utf8_lossy(&st_to_dsl.stderr));
+
+        let orig_g = parse_rgm(find_preset(id).unwrap().dsl).unwrap();
+        let rt_g = parse_rgm(&fs::read_to_string(&dsl_path).unwrap()).unwrap();
+        assert_eq!(orig_g.nodes.len(), rt_g.nodes.len());
+
+        let m0 = evaluate(&orig_g, Some(64), EvalBackend::Cpu).unwrap();
+        let m1 = evaluate(&rt_g, Some(64), EvalBackend::Cpu).unwrap();
+        assert_eq!(m0.albedo.data, m1.albedo.data, "{id} IR roundtrip albedo drifted");
+        assert_eq!(m0.normal.data, m1.normal.data, "{id} IR roundtrip normal drifted");
+        assert_eq!(m0.roughness.data, m1.roughness.data, "{id} IR roundtrip roughness drifted");
+        assert_eq!(m0.metallic.data, m1.metallic.data, "{id} IR roundtrip metallic drifted");
+        assert_eq!(m0.height.data, m1.height.data, "{id} IR roundtrip height drifted");
+        assert_eq!(m0.ao.data, m1.ao.data, "{id} IR roundtrip ao drifted");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_ir_json_all_arg_variants_stops_curve_color_and_non_square() {
+    let dsl = r#"material "all_arg_variants_trim" {
+  res: 128x64
+  normal_format: directx
+  seed: 404
+
+  base = fbm(mode=simplex, scale=6, octaves=3, gain=0.55)
+  curved = curve(src=base, points=[0.0:0.1, 0.45:0.7, 1.0:0.95])
+  col_a = color_ramp(src=curved, stops=[0.0:#3a424c, 0.5:#76828e, 1.0:#c4ced8])
+  col_b = color(#a86c44)
+  albedo = blend(a=col_a, b=col_b, mask=base, mode=mix, opacity=0.35)
+  normal = height_to_normal(src=curved, strength=3.0, kernel=scharr)
+  ao = height_to_ao(src=curved, radius=0.025, directions=8, steps=5)
+  roughness = constant(0.45)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: curved
+    ao: ao
+  }
+}"#;
+    let g0 = parse_rgm(dsl).unwrap();
+    let ir = rugor::dsl::graph_to_ir_json(&g0).unwrap();
+    let g1 = rugor::dsl::ir_json_to_graph(&ir).unwrap();
+    assert_eq!((g1.width, g1.height), (128, 64));
+    assert_eq!(g1.normal_format, rugor::image::NormalFormat::DirectX);
+    let m0 = evaluate(&g0, None, EvalBackend::Cpu).unwrap();
+    let m1 = evaluate(&g1, None, EvalBackend::Cpu).unwrap();
+    assert_eq!(m0.albedo.data, m1.albedo.data);
+    assert_eq!(m0.normal.data, m1.normal.data);
+    assert_eq!(m0.height.data, m1.height.data);
+}

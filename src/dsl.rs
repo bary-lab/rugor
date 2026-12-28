@@ -1724,6 +1724,350 @@ pub fn export_graph_dot(graph: &MaterialGraph) -> Result<String, String> {
     Ok(out)
 }
 
+/// Canonical `.rgm` source formatter (`format_graph`):
+/// Emits nodes in deterministic topological order with canonically ordered arguments
+/// (positional `_0`, then input ports alphabetically, then parameters alphabetically) and
+/// standardized 2-space indentation. Strictly idempotent (`format_graph(parse(format_graph(g))) == format_graph(g)`)
+/// and bit-exact per-pixel equivalent across all PBR channels.
+pub fn format_graph(graph: &MaterialGraph) -> Result<String, String> {
+    let order = graph.topo_order()?;
+    let mut norm = graph.clone();
+    let mut ordered_nodes = Vec::with_capacity(order.len());
+    for idx in order {
+        let mut node = graph.nodes[idx].clone();
+        let op = node.op.clone();
+        crate::compact_sort_by(&mut node.args, |(ka, _), (kb, _)| {
+            let rank = |k: &str| -> u8 {
+                if k == "_0" {
+                    0
+                } else if is_input_port_for_op(&op, k) {
+                    1
+                } else {
+                    2
+                }
+            };
+            rank(ka).cmp(&rank(kb)).then_with(|| ka.cmp(kb))
+        });
+        ordered_nodes.push(node);
+    }
+    norm.nodes = ordered_nodes;
+    Ok(norm.to_dsl())
+}
+
+/// Format a `.rgm` DSL source string into canonical form; when `optimize` is true,
+/// runs bit-exact CSE + DNE graph optimization before rewriting canonical `.rgm` source.
+pub fn format_dsl(dsl: &str, optimize: bool) -> Result<String, String> {
+    let graph = parse_rgm(dsl)?;
+    if optimize {
+        let (opt, _rep) = optimize_graph(&graph)?;
+        format_graph(&opt)
+    } else {
+        format_graph(&graph)
+    }
+}
+
+fn is_hex_color_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 7 && b[0] == b'#' && b[1..].iter().all(|c| c.is_ascii_hexdigit())
+}
+
+fn arg_val_to_ir_json(v: &ArgVal) -> crate::json::JsonValue {
+    use crate::json::JsonValue;
+    match v {
+        ArgVal::Float(f) => JsonValue::n(*f as f64),
+        ArgVal::Ident(s) => JsonValue::s(s),
+        ArgVal::Color(rgb) => JsonValue::s(linear_rgb_to_hex(*rgb)),
+        ArgVal::Stops(stops) => JsonValue::arr(
+            stops
+                .iter()
+                .map(|(pos, rgb)| {
+                    JsonValue::arr(vec![
+                        JsonValue::n(*pos as f64),
+                        JsonValue::s(linear_rgb_to_hex(*rgb)),
+                    ])
+                })
+                .collect(),
+        ),
+        ArgVal::Curve(pts) => JsonValue::arr(
+            pts.iter()
+                .map(|(x, y)| {
+                    JsonValue::arr(vec![JsonValue::n(*x as f64), JsonValue::n(*y as f64)])
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn ir_json_to_arg_val(key: &str, v: &crate::json::JsonValue) -> Result<ArgVal, String> {
+    use crate::json::JsonValue;
+    match v {
+        JsonValue::Number(n) => Ok(ArgVal::Float(*n as f32)),
+        JsonValue::Bool(b) => Ok(ArgVal::Float(if *b { 1.0 } else { 0.0 })),
+        JsonValue::String(s) => {
+            if is_hex_color_str(s) {
+                Ok(ArgVal::Color(parse_hex_color_linear(s)?))
+            } else {
+                Ok(ArgVal::Ident(s.clone()))
+            }
+        }
+        JsonValue::Array(items) => {
+            if items.is_empty() {
+                return Ok(if key == "stops" {
+                    ArgVal::Stops(Vec::new())
+                } else {
+                    ArgVal::Curve(Vec::new())
+                });
+            }
+            let first = items[0]
+                .as_array()
+                .ok_or_else(|| format!("IR param '{key}' array elements must be [x, y] pairs"))?;
+            if first.len() != 2 {
+                return Err(format!("IR param '{key}' pair must have length 2"));
+            }
+            if first[1].as_str().is_some() {
+                let mut stops = Vec::with_capacity(items.len());
+                for item in items {
+                    let pair = item
+                        .as_array()
+                        .ok_or_else(|| format!("IR stop in '{key}' must be [pos, \"#RRGGBB\"]"))?;
+                    if pair.len() != 2 {
+                        return Err(format!("IR stop in '{key}' must have length 2"));
+                    }
+                    let pos = pair[0]
+                        .as_f64()
+                        .ok_or_else(|| format!("IR stop position in '{key}' must be number"))?
+                        as f32;
+                    let hex = pair[1]
+                        .as_str()
+                        .ok_or_else(|| format!("IR stop color in '{key}' must be hex string"))?;
+                    stops.push((pos, parse_hex_color_linear(hex)?));
+                }
+                Ok(ArgVal::Stops(stops))
+            } else {
+                let mut pts = Vec::with_capacity(items.len());
+                for item in items {
+                    let pair = item
+                        .as_array()
+                        .ok_or_else(|| format!("IR curve point in '{key}' must be [x, y]"))?;
+                    if pair.len() != 2 {
+                        return Err(format!("IR curve point in '{key}' must have length 2"));
+                    }
+                    let x = pair[0]
+                        .as_f64()
+                        .ok_or_else(|| format!("IR curve x in '{key}' must be number"))?
+                        as f32;
+                    let y = pair[1]
+                        .as_f64()
+                        .ok_or_else(|| format!("IR curve y in '{key}' must be number"))?
+                        as f32;
+                    pts.push((x, y));
+                }
+                Ok(ArgVal::Curve(pts))
+            }
+        }
+        other => Err(format!("unsupported IR JSON value for param '{key}': {other:?}")),
+    }
+}
+
+/// Export a `MaterialGraph` to a lossless, editor-friendly JSON Graph IR (`version: 1`)
+/// with separate `inputs` (graph edges) and `params` (typed scalar/enum/color/stops/curve values).
+pub fn graph_to_ir_json(graph: &MaterialGraph) -> Result<String, String> {
+    use crate::json::JsonValue;
+    let order = graph.topo_order()?;
+    let mut nodes_arr = Vec::with_capacity(order.len());
+    for idx in order {
+        let node = &graph.nodes[idx];
+        let mut inputs = Vec::new();
+        let mut params = Vec::new();
+        let mut sorted_args = node.args.clone();
+        crate::compact_sort_by(&mut sorted_args, |(a, _), (b, _)| a.cmp(b));
+        for (k, v) in sorted_args {
+            if is_input_port_for_op(&node.op, &k)
+                && let ArgVal::Ident(dep) = v
+            {
+                inputs.push((k, JsonValue::s(dep)));
+            } else {
+                params.push((k, arg_val_to_ir_json(&v)));
+            }
+        }
+        nodes_arr.push(JsonValue::obj(vec![
+            ("id", JsonValue::s(&node.id)),
+            ("op", JsonValue::s(&node.op)),
+            ("inputs", JsonValue::Object(inputs)),
+            ("params", JsonValue::Object(params)),
+        ]));
+    }
+
+    let mut outputs = vec![
+        ("albedo".to_string(), JsonValue::s(&graph.output.albedo)),
+        ("normal".to_string(), JsonValue::s(&graph.output.normal)),
+        ("roughness".to_string(), JsonValue::s(&graph.output.roughness)),
+        ("metallic".to_string(), JsonValue::s(&graph.output.metallic)),
+        ("height".to_string(), JsonValue::s(&graph.output.height)),
+        ("ao".to_string(), JsonValue::s(&graph.output.ao)),
+    ];
+    if let Some(ref em) = graph.output.emissive {
+        outputs.push(("emissive".to_string(), JsonValue::s(em)));
+    }
+    if let Some(ref cc) = graph.output.clearcoat {
+        outputs.push(("clearcoat".to_string(), JsonValue::s(cc)));
+    }
+    if let Some(ref bn) = graph.output.bent_normal {
+        outputs.push(("bent_normal".to_string(), JsonValue::s(bn)));
+    }
+    if let Some(ref an) = graph.output.anisotropy {
+        outputs.push(("anisotropy".to_string(), JsonValue::s(an)));
+    }
+    if let Some(ref sss) = graph.output.subsurface {
+        outputs.push(("subsurface".to_string(), JsonValue::s(sss)));
+    }
+
+    let res_val = if graph.width == graph.height {
+        JsonValue::u(graph.width as usize)
+    } else {
+        JsonValue::s(format!("{}x{}", graph.width, graph.height))
+    };
+
+    let root = JsonValue::obj(vec![
+        ("version", JsonValue::u(1)),
+        ("name", JsonValue::s(&graph.name)),
+        ("res", res_val),
+        ("width", JsonValue::u(graph.width as usize)),
+        ("height", JsonValue::u(graph.height as usize)),
+        ("normal_format", JsonValue::s(graph.normal_format.as_str())),
+        ("seed", JsonValue::u(graph.seed as usize)),
+        ("nodes", JsonValue::arr(nodes_arr)),
+        ("outputs", JsonValue::Object(outputs)),
+    ]);
+    Ok(root.to_json_pretty())
+}
+
+/// Reconstruct and validate a `MaterialGraph` losslessly from a JSON Graph IR document.
+pub fn ir_json_to_graph(ir_json: &str) -> Result<MaterialGraph, String> {
+    let root = crate::json::parse_json(ir_json)?;
+    if let Some(ver) = root.get("version").and_then(|v| v.as_u64())
+        && ver != 1
+    {
+        return Err(format!("unsupported IR version {ver} (expected 1)"));
+    }
+
+    let name = root
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ir_material")
+        .to_string();
+
+    let (default_w, default_h) = match root.get("res") {
+        Some(v) if v.as_u64().is_some() => {
+            let r = v.as_u64().unwrap_or(1024) as u32;
+            (r, r)
+        }
+        Some(v) if v.as_str().is_some() => parse_res_spec(v.as_str().unwrap_or("1024"))?,
+        _ => (1024, 1024),
+    };
+    let width = root
+        .get("width")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32)
+        .unwrap_or(default_w);
+    let height = root
+        .get("height")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32)
+        .unwrap_or(default_h);
+    if !(64..=8192).contains(&width) || !(64..=8192).contains(&height) {
+        return Err(format!("IR resolution {width}x{height} out of range 64..=8192"));
+    }
+
+    let normal_format = root
+        .get("normal_format")
+        .and_then(|v| v.as_str())
+        .map(|s| {
+            NormalFormat::from_str_name(s)
+                .ok_or_else(|| format!("unknown IR normal_format '{s}'"))
+        })
+        .transpose()?
+        .unwrap_or(NormalFormat::OpenGl);
+    let seed = root
+        .get("seed")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32)
+        .unwrap_or(42);
+
+    let nodes_json = root
+        .get("nodes")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "IR JSON missing 'nodes' array".to_string())?;
+    let mut nodes = Vec::with_capacity(nodes_json.len());
+    for nj in nodes_json {
+        let id = nj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "IR node missing 'id'".to_string())?
+            .to_string();
+        let op = nj
+            .get("op")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("IR node '{id}' missing 'op'"))?
+            .to_string();
+        let mut args = Vec::new();
+        if let Some(in_obj) = nj.get("inputs").and_then(|v| v.as_object()) {
+            for (k, v) in in_obj {
+                let dep = v.as_str().ok_or_else(|| {
+                    format!("IR node '{id}' input '{k}' must be a node id string")
+                })?;
+                args.push((k.clone(), ArgVal::Ident(dep.to_string())));
+            }
+        }
+        if let Some(p_obj) = nj.get("params").and_then(|v| v.as_object()) {
+            for (k, v) in p_obj {
+                args.push((k.clone(), ir_json_to_arg_val(k, v)?));
+            }
+        }
+        nodes.push(NodeDef { id, op, args });
+    }
+
+    let out_obj = root
+        .get("outputs")
+        .or_else(|| root.get("output"))
+        .ok_or_else(|| "IR JSON missing 'outputs' object".to_string())?;
+    let req_out = |k: &str| -> Result<String, String> {
+        out_obj
+            .get(k)
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| format!("IR outputs missing required channel '{k}'"))
+    };
+    let opt_out = |k: &str| -> Option<String> {
+        out_obj.get(k).and_then(|v| v.as_str()).map(str::to_string)
+    };
+    let output = PbrOutputRefs {
+        albedo: req_out("albedo")?,
+        normal: req_out("normal")?,
+        roughness: req_out("roughness")?,
+        metallic: req_out("metallic")?,
+        height: req_out("height")?,
+        ao: req_out("ao")?,
+        emissive: opt_out("emissive"),
+        clearcoat: opt_out("clearcoat"),
+        bent_normal: opt_out("bent_normal"),
+        anisotropy: opt_out("anisotropy"),
+        subsurface: opt_out("subsurface"),
+    };
+
+    let graph = MaterialGraph {
+        name,
+        width,
+        height,
+        normal_format,
+        seed,
+        nodes,
+        output,
+    };
+    graph.topo_order()?;
+    Ok(graph)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2075,6 +2419,63 @@ mod tests {
             );
             let rt = parse_rgm(&g.to_dsl()).unwrap_or_else(|e| panic!("preset '{}' roundtrip failed: {e}", p.id));
             assert_eq!(rt.nodes.len(), g.nodes.len());
+        }
+    }
+
+    #[test]
+    fn test_format_dsl_idempotency_and_optimize_rewrite() {
+        let messy = r#"material "messy_fmt" {
+res: 128
+seed: 13
+normal_format: opengl
+alb = color_ramp(stops=[1.0:#b8b8b8, 0.0:#4a4a4a], src=h)
+n = height_to_normal(strength=2.5, src=h)
+ao = height_to_ao(radius=0.02, src=h, steps=4, directions=6)
+r = constant(0.5)
+m = constant(0.0)
+dead_n = perlin(scale=8)
+h_dup = fbm(octaves=3, scale=4, mode=simplex)
+h = fbm(mode=simplex, scale=4, octaves=3)
+h_mix = blend(opacity=0.5, mode=mix, b=h_dup, a=h)
+output { ao: ao  height: h_mix  metallic: m  roughness: r  normal: n  albedo: alb }
+}"#;
+        // 1. Plain format is strictly idempotent and topologically ordered
+        let f1 = format_dsl(messy, false).unwrap();
+        let f2 = format_dsl(&f1, false).unwrap();
+        assert_eq!(f1, f2, "format_dsl must be strictly idempotent");
+        let pos_h = f1.find("  h = ").unwrap();
+        let pos_alb = f1.find("  alb = ").unwrap();
+        assert!(pos_h < pos_alb, "canonical formatter must place deps before consumers");
+
+        // 2. Optimizing rewrite folds CSE duplicate + prunes dead node and stays idempotent
+        let o1 = format_dsl(messy, true).unwrap();
+        let o2 = format_dsl(&o1, true).unwrap();
+        assert_eq!(o1, o2, "format_dsl(optimize=true) must be strictly idempotent");
+        assert!(!o1.contains("dead_n"));
+        assert!(!o1.contains("h_dup"));
+        assert_eq!(parse_rgm(&o1).unwrap().nodes.len(), 7);
+    }
+
+    #[test]
+    fn test_ir_json_lossless_roundtrip_all_40_presets() {
+        assert_eq!(crate::presets::PRESETS.len(), 40);
+        for p in crate::presets::PRESETS {
+            let g0 = parse_rgm(p.dsl).unwrap_or_else(|e| panic!("parse {}: {e}", p.id));
+            let fmt0 = format_graph(&g0).unwrap();
+            let ir = graph_to_ir_json(&g0).unwrap_or_else(|e| panic!("to_ir {}: {e}", p.id));
+            let g1 = ir_json_to_graph(&ir).unwrap_or_else(|e| panic!("from_ir {}: {e}", p.id));
+            let fmt1 = format_graph(&g1).unwrap();
+            assert_eq!(
+                fmt0, fmt1,
+                "preset '{}' canonical DSL drifted after DSL -> IR JSON -> DSL roundtrip",
+                p.id
+            );
+            assert_eq!(g0.nodes.len(), g1.nodes.len(), "preset '{}' node count mismatch", p.id);
+            assert_eq!(g0.output.albedo, g1.output.albedo);
+            assert_eq!(g0.output.clearcoat, g1.output.clearcoat);
+            assert_eq!(g0.output.subsurface, g1.output.subsurface);
+            assert_eq!(g0.output.anisotropy, g1.output.anisotropy);
+            assert_eq!(g0.output.emissive, g1.output.emissive);
         }
     }
 }
