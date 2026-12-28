@@ -50,7 +50,7 @@ COMMON OPTIONS:
   --tileable               (from-image) Heal seams via variance-preserving tile_heal (--tile-mode diamond|hex)
   --html                   Export zero-CDN single-file interactive HTML5 PBR inspector
   --mtlx                   Export ASWF MaterialX v1.38 .mtlx XML (OpenPBR + Standard Surface)
-  --usd                    Export OpenUSD #usda 1.0 scene + UsdPreviewSurface PBR material (.usda)
+  --usd, --usda            Export OpenUSD #usda 1.0 scene + UsdPreviewSurface PBR material (.usda)
   --normal-16bit           Export 16-bit RGB PNG tangent-space normals (zero specular banding)
   --normal-format <gl|dx>  Convert exported normal Green channel: gl (+Y OpenGL/glTF) or dx (-Y DirectX/Unreal)
   --mipmaps                Export physically-based PBR mipmap pyramid (linear sRGB + unit normals + Toksvig roughness) into mipmaps/
@@ -493,7 +493,7 @@ fn run() -> Result<(), String> {
                     .unwrap_or(1024),
                 html: has_flag(rest, "--html"),
                 mtlx: has_flag(rest, "--mtlx"),
-                usd: has_flag(rest, "--usd"),
+                usd: has_flag(rest, "--usd") || has_flag(rest, "--usda"),
                 normal_16bit: has_flag(rest, "--normal-16bit"),
                 normal_format,
                 mipmaps: has_flag(rest, "--mipmaps"),
@@ -740,7 +740,7 @@ fn run() -> Result<(), String> {
                     .unwrap_or(1024),
                 html: has_flag(rest, "--html"),
                 mtlx: has_flag(rest, "--mtlx"),
-                usd: has_flag(rest, "--usd"),
+                usd: has_flag(rest, "--usd") || has_flag(rest, "--usda"),
                 normal_16bit: has_flag(rest, "--normal-16bit"),
                 normal_format,
                 mipmaps: has_flag(rest, "--mipmaps"),

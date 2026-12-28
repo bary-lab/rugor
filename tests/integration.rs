@@ -2583,7 +2583,7 @@ fn test_64ops_shape_splatter_color_balance_and_calacatta_preset_cpu_gpu_parity()
 
     // 2. 18th flagship preset `calacatta_gold_marble` — compact token budget, 100/100 on CPU & GPU, < 0.015 MAE
     let preset = find_preset("calacatta_gold_marble").expect("preset 18 calacatta_gold_marble must exist");
-    assert_eq!(PRESETS.len(), 18);
+    assert!(PRESETS.len() >= 18);
     let pg = parse_rgm(preset.dsl).unwrap();
     assert!(pg.estimated_tokens() < 600, "calacatta_gold_marble tokens too high: {}", pg.estimated_tokens());
     let p_cpu = evaluate(&pg, Some(128), EvalBackend::Cpu).unwrap();
@@ -2613,5 +2613,86 @@ fn test_64ops_shape_splatter_color_balance_and_calacatta_preset_cpu_gpu_parity()
         assert!(r_mae < 0.015, "calacatta roughness MAE: {r_mae:.5}");
         assert!(cc_mae < 0.015, "calacatta clearcoat MAE: {cc_mae:.5}");
         assert!(sss_mae < 0.015, "calacatta subsurface MAE: {sss_mae:.5}");
+    }
+}
+
+#[test]
+fn test_cli_usda_flag_end_to_end_and_spec_validation() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "rugor_cli_usda_v1417_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    let st = std::process::Command::new(bin)
+        .args([
+            "build",
+            "--preset",
+            "venetian_terrazzo_stone",
+            "-r",
+            "64",
+            "--usda",
+            "--no-glb",
+            "--backend",
+            "cpu",
+            "-o",
+            tmp_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run rugor build --usda");
+    assert!(st.status.success(), "rugor build --usda failed: {}", String::from_utf8_lossy(&st.stderr));
+
+    let usda_path = tmp_dir.join("venetian_terrazzo_stone.usda");
+    assert!(usda_path.exists(), "missing generated .usda file");
+    let usda = fs::read_to_string(&usda_path).unwrap();
+    assert!(usda.starts_with("#usda 1.0\n"));
+    assert!(usda.contains("uniform token info:id = \"UsdPreviewSurface\""));
+    assert!(usda.contains("uniform token info:id = \"UsdPrimvarReader_float2\""));
+    assert!(usda.contains("float4 inputs:scale = (2, 2, 2, 1)"));
+    assert!(usda.contains("float4 inputs:bias = (-1, -1, -1, 0)"));
+    assert!(usda.contains("token inputs:sourceColorSpace = \"sRGB\""));
+    assert!(usda.contains("token inputs:sourceColorSpace = \"raw\""));
+    assert!(usda.contains("inputs:clearcoat.connect"));
+    assert!(usda.contains("float inputs:clearcoatRoughness = 0.08"));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_20_presets_milestone_terrazzo_and_corrugated_iron_cpu_gpu_parity() {
+    assert_eq!(PRESETS.len(), 20, "expected 20 flagship AAA presets milestone");
+
+    for id in ["venetian_terrazzo_stone", "corrugated_rusted_iron"] {
+        let p = find_preset(id).unwrap_or_else(|| panic!("preset '{id}' must exist"));
+        let g = parse_rgm(p.dsl).unwrap();
+        assert!(g.estimated_tokens() < 600, "preset '{id}' tokens too high: {}", g.estimated_tokens());
+
+        let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).unwrap();
+        let cpu_rep = audit_pbr_maps(&cpu);
+        assert_eq!(cpu_rep.score, 100, "preset '{id}' CPU audit failed: {:?}", cpu_rep.issues);
+
+        if rugor::gpu::is_available() {
+            let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).unwrap();
+            let gpu_rep = audit_pbr_maps(&gpu);
+            assert_eq!(gpu_rep.score, 100, "preset '{id}' GPU audit failed: {:?}", gpu_rep.issues);
+
+            let n = cpu.height.data.len() as f32;
+            let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+                .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+                .sum::<f32>() / n;
+            let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter())
+                .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+            let r_mae = cpu.roughness.data.iter().zip(gpu.roughness.data.iter())
+                .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+            let m_mae = cpu.metallic.data.iter().zip(gpu.metallic.data.iter())
+                .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+            assert!(alb_mae < 0.015, "{id} albedo CPU/GPU drift: {alb_mae:.5}");
+            assert!(h_mae < 0.015, "{id} height CPU/GPU drift: {h_mae:.5}");
+            assert!(r_mae < 0.015, "{id} roughness CPU/GPU drift: {r_mae:.5}");
+            assert!(m_mae < 0.015, "{id} metallic CPU/GPU drift: {m_mae:.5}");
+        }
     }
 }

@@ -24,6 +24,11 @@ fn usd_ident(name: &str) -> String {
     }
 }
 
+/// Convenience pure-Rust OpenUSD `#usda 1.0` exporter defaulting to `.png` texture bindings.
+pub fn export_usda(maps: &PbrMaps) -> String {
+    encode_usda(maps, "png")
+}
+
 /// Encode a standards-compliant OpenUSD `#usda 1.0` material & preview shader-ball file.
 /// `ext` is `"exr"` when EXR maps are preferred, or `"png"` (default).
 pub fn encode_usda(maps: &PbrMaps, ext: &str) -> String {
@@ -209,6 +214,7 @@ pub fn encode_usda(maps: &PbrMaps, ext: &str) -> String {
                      shader_name: &str,
                      file_suffix: &str,
                      color_space: &str,
+                     fallback: &str,
                      is_rgb: bool,
                      is_normal: bool| {
         let _ = writeln!(out, "            def Shader \"{shader_name}\"\n            {{");
@@ -220,6 +226,10 @@ pub fn encode_usda(maps: &PbrMaps, ext: &str) -> String {
         let _ = writeln!(
             out,
             "                token inputs:sourceColorSpace = \"{color_space}\""
+        );
+        let _ = writeln!(
+            out,
+            "                float4 inputs:fallback = {fallback}"
         );
         let _ = writeln!(
             out,
@@ -239,23 +249,23 @@ pub fn encode_usda(maps: &PbrMaps, ext: &str) -> String {
         out.push_str("            }\n\n");
     };
 
-    write_tex(&mut out, "TexAlbedo", "albedo", "sRGB", true, false);
-    write_tex(&mut out, "TexNormal", "normal", "raw", true, true);
-    write_tex(&mut out, "TexRoughness", "roughness", "raw", false, false);
-    write_tex(&mut out, "TexMetallic", "metallic", "raw", false, false);
-    write_tex(&mut out, "TexAO", "ao", "raw", false, false);
-    write_tex(&mut out, "TexHeight", "height", "raw", false, false);
+    write_tex(&mut out, "TexAlbedo", "albedo", "sRGB", "(0.5, 0.5, 0.5, 1)", true, false);
+    write_tex(&mut out, "TexNormal", "normal", "raw", "(0.5, 0.5, 1, 1)", true, true);
+    write_tex(&mut out, "TexRoughness", "roughness", "raw", "(0.5, 0.5, 0.5, 1)", false, false);
+    write_tex(&mut out, "TexMetallic", "metallic", "raw", "(0, 0, 0, 1)", false, false);
+    write_tex(&mut out, "TexAO", "ao", "raw", "(1, 1, 1, 1)", false, false);
+    write_tex(&mut out, "TexHeight", "height", "raw", "(0.5, 0.5, 0.5, 1)", false, false);
     if maps.emissive.is_some() {
-        write_tex(&mut out, "TexEmissive", "emissive", "sRGB", true, false);
+        write_tex(&mut out, "TexEmissive", "emissive", "sRGB", "(0, 0, 0, 1)", true, false);
     }
     if maps.clearcoat.is_some() {
-        write_tex(&mut out, "TexClearcoat", "clearcoat", "raw", false, false);
+        write_tex(&mut out, "TexClearcoat", "clearcoat", "raw", "(0, 0, 0, 1)", false, false);
     }
     if maps.anisotropy.is_some() {
-        write_tex(&mut out, "TexAnisotropy", "anisotropy", "raw", false, false);
+        write_tex(&mut out, "TexAnisotropy", "anisotropy", "raw", "(0, 0, 0, 1)", false, false);
     }
     if maps.subsurface.is_some() {
-        write_tex(&mut out, "TexSubsurface", "subsurface", "raw", false, false);
+        write_tex(&mut out, "TexSubsurface", "subsurface", "raw", "(0, 0, 0, 1)", false, false);
     }
 
     out.push_str("        }\n");
@@ -365,5 +375,56 @@ mod tests {
         assert!(ext.contains("inputs:clearcoat.connect"));
         assert!(ext.contains("inputs:anisotropy.connect"));
         assert!(ext.contains("inputs:subsurface.connect"));
+    }
+
+    #[test]
+    fn test_usda_spec_colorspace_normal_scale_bias_and_clearcoat_ports() {
+        let usda = export_usda(&dummy_maps(true));
+        assert!(usda.starts_with("#usda 1.0\n"));
+        assert_balanced_delimiters(&usda);
+
+        // Verify all standard UsdPreviewSurface ports
+        for port in [
+            "inputs:diffuseColor.connect",
+            "inputs:normal.connect",
+            "inputs:roughness.connect",
+            "inputs:metallic.connect",
+            "inputs:occlusion.connect",
+            "inputs:displacement.connect",
+            "inputs:emissiveColor.connect",
+            "inputs:clearcoat.connect",
+            "float inputs:clearcoatRoughness = 0.08",
+        ] {
+            assert!(usda.contains(port), "missing UsdPreviewSurface port: {port}");
+        }
+
+        // Verify sRGB vs raw color spaces and exact tangent-space normal scale/bias
+        let alb_sec = usda.split("def Shader \"TexAlbedo\"").nth(1).unwrap().split("def Shader").next().unwrap();
+        assert!(alb_sec.contains("token inputs:sourceColorSpace = \"sRGB\""));
+        assert!(alb_sec.contains("float4 inputs:fallback = (0.5, 0.5, 0.5, 1)"));
+
+        let nrm_sec = usda.split("def Shader \"TexNormal\"").nth(1).unwrap().split("def Shader").next().unwrap();
+        assert!(nrm_sec.contains("token inputs:sourceColorSpace = \"raw\""));
+        assert!(nrm_sec.contains("float4 inputs:scale = (2, 2, 2, 1)"));
+        assert!(nrm_sec.contains("float4 inputs:bias = (-1, -1, -1, 0)"));
+        assert!(nrm_sec.contains("float4 inputs:fallback = (0.5, 0.5, 1, 1)"));
+
+        for raw_shader in ["TexRoughness", "TexMetallic", "TexAO", "TexHeight", "TexClearcoat"] {
+            let sec = usda
+                .split(&format!("def Shader \"{raw_shader}\""))
+                .nth(1)
+                .unwrap()
+                .split("def Shader")
+                .next()
+                .unwrap();
+            assert!(
+                sec.contains("token inputs:sourceColorSpace = \"raw\""),
+                "{raw_shader} must declare raw sourceColorSpace"
+            );
+            assert!(
+                sec.contains("inputs:st.connect = </RugorMaterialPreview/Looks/brushed_titanium/PrimvarReader.outputs:result>"),
+                "{raw_shader} must connect st to PrimvarReader"
+            );
+        }
     }
 }

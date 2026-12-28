@@ -1,0 +1,41 @@
+material "corrugated_rusted_iron" {
+  res: 1024
+  normal_format: opengl
+  seed: 2017
+
+  ribs_raw = gradient(mode=axial, scale=6, angle=0)
+  ribs = curve(src=ribs_raw, points=[0.0:0.05, 0.25:0.35, 0.5:0.82, 0.75:0.95, 1.0:0.98])
+  zinc_grain = gabor_noise(freq=22, angle=90, anisotropy=0.88, density=4, seed=21)
+  wear = scratches(count=48, length=0.22, width=0.004, angle=85, jitter=0.45, curvature=0.2, seed=41)
+  m_h1 = blend(a=ribs, b=zinc_grain, mode=overlay, opacity=0.12)
+  metal_h = blend(a=m_h1, b=wear, mode=sub, opacity=0.07)
+
+  rust_h = fbm(mode=ridged, scale=12, octaves=4, gain=0.56, seed=67)
+  rust_mask = fbm(mode=simplex, scale=4, octaves=4, gain=0.55, seed=83)
+  height = height_blend(a=metal_h, b=rust_h, ha=metal_h, hb=rust_h, mask=rust_mask, contrast=0.88)
+  crest_wear = curvature_ms(src=ribs, radius=0.016, strength=1.5, mode=convex)
+
+  zinc_base = color_ramp(src=zinc_grain, stops=[0.0:#c2cad2, 0.5:#d0d8e0, 1.0:#e0e6ec])
+  crest_col = color(#e8edf2)
+  metal_col = blend(a=zinc_base, b=crest_col, mask=crest_wear, mode=mix, opacity=0.35)
+  rust_col = color_ramp(src=rust_h, stops=[0.0:#4e2616, 0.5:#7d3a1c, 1.0:#a65226])
+  albedo = height_blend(a=metal_col, b=rust_col, ha=metal_h, hb=rust_h, mask=rust_mask, contrast=0.88)
+
+  normal = height_to_normal(src=height, strength=4.2, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.032, directions=10, steps=6, strength=1.2)
+  r_zinc = levels(src=wear, in_low=0.0, in_high=1.0, out_low=0.28, out_high=0.48)
+  r_rust = levels(src=rust_h, in_low=0.0, in_high=1.0, out_low=0.78, out_high=0.92)
+  roughness = height_blend(a=r_zinc, b=r_rust, ha=metal_h, hb=rust_h, mask=rust_mask, contrast=0.88)
+  m_zinc = constant(0.92)
+  m_rust = constant(0.0)
+  metallic = height_blend(a=m_zinc, b=m_rust, ha=metal_h, hb=rust_h, mask=rust_mask, contrast=0.88)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}

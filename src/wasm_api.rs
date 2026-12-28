@@ -347,4 +347,20 @@ mod tests {
         assert!(diff_dsl_json("bad", dsl, None).is_err());
         assert!(export_glb_bytes("material \"x\" { }", 64, 64).is_err());
     }
+
+    #[test]
+    fn test_wasm_api_export_usda_spec_channels() {
+        let dsl = find_preset("calacatta_gold_marble").unwrap().dsl;
+        let usda = export_usda_string(dsl, 64).unwrap();
+        assert!(usda.starts_with("#usda 1.0\n"));
+        assert!(usda.contains("uniform token info:id = \"UsdPreviewSurface\""));
+        assert!(usda.contains("uniform token info:id = \"UsdPrimvarReader_float2\""));
+        assert!(usda.contains("float4 inputs:scale = (2, 2, 2, 1)"));
+        assert!(usda.contains("float4 inputs:bias = (-1, -1, -1, 0)"));
+        assert!(usda.contains("token inputs:sourceColorSpace = \"sRGB\""));
+        assert!(usda.contains("token inputs:sourceColorSpace = \"raw\""));
+        assert!(usda.contains("inputs:clearcoat.connect"));
+        assert!(usda.contains("float inputs:clearcoatRoughness = 0.08"));
+        assert!(usda.contains("inputs:subsurface.connect"));
+    }
 }

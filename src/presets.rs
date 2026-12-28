@@ -765,6 +765,101 @@ pub const PRESETS: &[PresetInfo] = &[
 }
 "#,
     },
+    PresetInfo {
+        id: "venetian_terrazzo_stone",
+        category: "stone",
+        summary: "Architectural Venetian terrazzo flooring embedding multi-scale pebble shape_splatter marble chips (terracotta, charcoal slate, ochre) in creamy cement with honed scratches, 3-way color_balance, and polished clearcoat.",
+        dsl: r#"material "venetian_terrazzo_stone" {
+  res: 1024
+  normal_format: opengl
+  seed: 1917
+
+  chips_a = shape_splatter(count=72, radius=0.048, scale_var=0.45, shape=pebble, blend=max, softness=0.14, seed=19)
+  chips_b = shape_splatter(count=64, radius=0.042, scale_var=0.45, shape=pebble, blend=max, softness=0.14, seed=47)
+  chips_c = shape_splatter(count=84, radius=0.032, scale_var=0.4, shape=pebble, blend=max, softness=0.14, seed=83)
+  cement_n = fbm(mode=simplex, scale=18, octaves=4, gain=0.55, seed=11)
+  polish_wear = scratches(count=48, length=0.18, width=0.003, angle=25, jitter=0.85, curvature=0.2, seed=29)
+
+  chips_ab = blend(a=chips_a, b=chips_b, mode=max, opacity=1.0)
+  chips_all = blend(a=chips_ab, b=chips_c, mode=max, opacity=1.0)
+  h_base = blend(a=cement_n, b=chips_all, mode=overlay, opacity=0.35)
+  height = blend(a=h_base, b=polish_wear, mode=sub, opacity=0.06)
+
+  cement_col = color_ramp(src=cement_n, stops=[0.0:#c6bfb2, 0.5:#d7d1c5, 1.0:#e3ddd1])
+  terra_col = color(#9e523c)
+  slate_col = color(#434850)
+  ochre_col = color(#b99156)
+  c1 = blend(a=cement_col, b=terra_col, mask=chips_a, mode=mix, opacity=0.92)
+  c2 = blend(a=c1, b=slate_col, mask=chips_b, mode=mix, opacity=0.92)
+  c3 = blend(a=c2, b=ochre_col, mask=chips_c, mode=mix, opacity=0.9)
+  albedo = color_balance(src=c3, shadow_r=-0.015, shadow_g=-0.01, shadow_b=0.02, mid_r=0.015, mid_g=0.01, mid_b=-0.01, high_r=0.01, high_g=0.008, high_b=-0.005)
+
+  normal = height_to_normal(src=height, strength=1.8, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.022, directions=8, steps=6, strength=0.8)
+  r_base = levels(src=chips_all, in_low=0.0, in_high=1.0, out_low=0.42, out_high=0.18)
+  roughness = blend(a=r_base, b=polish_wear, mode=add, opacity=0.15)
+  metallic = constant(0.0)
+  clearcoat = levels(src=polish_wear, in_low=0.0, in_high=1.0, out_low=0.82, out_high=0.42)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+    clearcoat: clearcoat
+  }
+}
+"#,
+    },
+    PresetInfo {
+        id: "corrugated_rusted_iron",
+        category: "metal",
+        summary: "Industrial weathered corrugated iron sheet combining sinusoidal metal ribs, anisotropic gabor_noise zinc brushing, physical height_blend trough rust growth, micro-scratches, and curvature_ms worn crests.",
+        dsl: r#"material "corrugated_rusted_iron" {
+  res: 1024
+  normal_format: opengl
+  seed: 2017
+
+  ribs_raw = gradient(mode=axial, scale=6, angle=0)
+  ribs = curve(src=ribs_raw, points=[0.0:0.05, 0.25:0.35, 0.5:0.82, 0.75:0.95, 1.0:0.98])
+  zinc_grain = gabor_noise(freq=22, angle=90, anisotropy=0.88, density=4, seed=21)
+  wear = scratches(count=48, length=0.22, width=0.004, angle=85, jitter=0.45, curvature=0.2, seed=41)
+  m_h1 = blend(a=ribs, b=zinc_grain, mode=overlay, opacity=0.12)
+  metal_h = blend(a=m_h1, b=wear, mode=sub, opacity=0.07)
+
+  rust_h = fbm(mode=ridged, scale=12, octaves=4, gain=0.56, seed=67)
+  rust_mask = fbm(mode=simplex, scale=4, octaves=4, gain=0.55, seed=83)
+  height = height_blend(a=metal_h, b=rust_h, ha=metal_h, hb=rust_h, mask=rust_mask, contrast=0.88)
+  crest_wear = curvature_ms(src=ribs, radius=0.016, strength=1.5, mode=convex)
+
+  zinc_base = color_ramp(src=zinc_grain, stops=[0.0:#c2cad2, 0.5:#d0d8e0, 1.0:#e0e6ec])
+  crest_col = color(#e8edf2)
+  metal_col = blend(a=zinc_base, b=crest_col, mask=crest_wear, mode=mix, opacity=0.35)
+  rust_col = color_ramp(src=rust_h, stops=[0.0:#4e2616, 0.5:#7d3a1c, 1.0:#a65226])
+  albedo = height_blend(a=metal_col, b=rust_col, ha=metal_h, hb=rust_h, mask=rust_mask, contrast=0.88)
+
+  normal = height_to_normal(src=height, strength=4.2, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.032, directions=10, steps=6, strength=1.2)
+  r_zinc = levels(src=wear, in_low=0.0, in_high=1.0, out_low=0.28, out_high=0.48)
+  r_rust = levels(src=rust_h, in_low=0.0, in_high=1.0, out_low=0.78, out_high=0.92)
+  roughness = height_blend(a=r_zinc, b=r_rust, ha=metal_h, hb=rust_h, mask=rust_mask, contrast=0.88)
+  m_zinc = constant(0.92)
+  m_rust = constant(0.0)
+  metallic = height_blend(a=m_zinc, b=m_rust, ha=metal_h, hb=rust_h, mask=rust_mask, contrast=0.88)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#,
+    },
 ];
 
 pub fn find_preset(name: &str) -> Option<&'static PresetInfo> {
