@@ -601,6 +601,8 @@ pub fn is_known_op(op: &str) -> bool {
             | "voronoi"
             | "tile_gen"
             | "weave"
+            | "fabric_weave"
+            | "wood_grain"
             | "aniso_scratch"
             | "gradient"
             | "shape"
@@ -658,7 +660,9 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("fbm", "generator", "mode(perlin|simplex|ridged|billow), scale, octaves, lacunarity, gain, warp, seed"),
         ("voronoi", "generator", "scale, scale_x, scale_y, jitter, mode(f1|f2|f2_f1|cracks|cell_id|smooth_f1), metric(euclidean|manhattan|chebyshev), seed"),
         ("tile_gen", "generator", "pattern(brick|herringbone|hex|scales|grid), tiles_x, tiles_y, mortar, bevel, offset, rand_height, rand_rot, rand_scale, damage, out(height|id|mask), seed"),
-        ("weave", "generator", "pattern(plain|twill|satin|basket), threads_x, threads_y, width, arch, twist, gap"),
+        ("weave", "generator", "pattern(plain|twill|twill_3_1|satin|basket), threads_x/warp_count, threads_y/weft_count, width/thread_width, arch/crimp, twist, gap"),
+        ("fabric_weave", "generator", "pattern(plain|twill|twill_3_1|satin|basket), warp_count, weft_count, thread_width, crimp, twist, gap, out(height|warp_mask|weft_mask|crevice)"),
+        ("wood_grain", "generator", "rings(2..64), distortion(0..1), knots(0..8), fiber_scale(4..96), seed (periodic annual-ring wood grain)"),
         ("aniso_scratch", "generator", "mode(linear|concentric|crosshatch), scale, angle, density, length, depth, roughness_var, seed"),
         ("gradient", "generator", "mode(linear|radial|axial|saw|checker), scale, angle"),
         ("shape", "generator", "kind(circle|square|polygon|star|capsule|paraboloid|thorn), sides, repeat_x, repeat_y, radius, roundness, falloff, rotation"),
@@ -1550,7 +1554,9 @@ mod tests {
         assert!(is_known_op("cracks"));
         assert!(is_known_op("curvature_ms"));
         assert!(is_known_op("kuwahara"));
-        assert_eq!(all_op_specs().len(), 53);
+        assert!(is_known_op("wood_grain"));
+        assert!(is_known_op("fabric_weave"));
+        assert_eq!(all_op_specs().len(), 55);
 
         let g1 = parse_rgm(MINIMAL_VALID).unwrap();
         let mut g2 = g1.clone();
@@ -1560,5 +1566,28 @@ mod tests {
         assert!(d.header_changes.iter().any(|s| s.contains("seed: 7 -> 99")));
         assert_eq!(d.modified_nodes.len(), 1);
         assert_eq!(d.modified_nodes[0].id, "h");
+    }
+
+    #[test]
+    fn test_dsl_wood_grain_and_fabric_weave_op_registry_55() {
+        let dsl = r#"material "wood_textile_55" {
+  res: 128
+  normal_format: opengl
+  seed: 55
+  w = wood_grain(rings=14, distortion=0.4, knots=3, fiber_scale=32)
+  f = fabric_weave(pattern=twill_3_1, warp_count=20, weft_count=20, thread_width=0.84, crimp=0.7, out=warp_mask)
+  w2 = weave(pattern=twill_3_1, warp_count=16, weft_count=16, thread_width=0.82, crimp=0.65)
+  h = blend(a=w, b=w2, mask=f, mode=mix, opacity=0.5)
+  n = height_to_normal(src=h, strength=3.0)
+  ao = height_to_ao(src=h, radius=0.03)
+  c = color_ramp(src=h, stops=[0.0:#4a3525, 1.0:#b88a5a])
+  r = constant(0.6)
+  m = constant(0.0)
+  output { albedo: c  normal: n  roughness: r  metallic: m  height: h  ao: ao }
+}"#;
+        let g = parse_rgm(dsl).unwrap();
+        let g2 = parse_rgm(&g.to_dsl()).unwrap();
+        assert_eq!(g2.nodes.len(), g.nodes.len());
+        assert_eq!(all_op_specs().len(), 55);
     }
 }

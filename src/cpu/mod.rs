@@ -9,9 +9,10 @@ use crate::cpu::noise::{
     FbmMode, VoronoiMode,
 };
 use crate::cpu::patterns::{
-    eval_aniso_scratch, eval_cracks, eval_gradient, eval_reaction_diffusion, eval_shape,
-    eval_splatter, eval_spline_stroke, eval_tile_gen, eval_weave, ScratchMode, SplatterBlend,
-    SplatterParams, SplatterPattern, TileOutput, TileParams, TilePattern, WeavePattern,
+    eval_aniso_scratch, eval_cracks, eval_fabric_weave, eval_gradient, eval_reaction_diffusion,
+    eval_shape, eval_splatter, eval_spline_stroke, eval_tile_gen, eval_weave, eval_wood_grain,
+    ScratchMode, SplatterBlend, SplatterParams, SplatterPattern, TileOutput, TileParams,
+    TilePattern, WeavePattern,
 };
 use crate::dsl::{ArgVal, MaterialGraph, NodeDef};
 use crate::image::{ColorBuf, NodeBuf, NormalFormat, PbrMaps, ScalarBuf};
@@ -213,14 +214,41 @@ fn eval_node(
         }
         "weave" => {
             let pattern = WeavePattern::from_str(node.get_str("pattern", "twill"));
-            let tx = node.get_u32("threads_x", 24);
-            let ty = node.get_u32("threads_y", 24);
-            let width = node.get_f32("width", 0.86);
-            let arch = node.get_f32("arch", 0.65);
+            let tx = node.get_u32("warp_count", node.get_u32("threads_x", 24));
+            let ty = node.get_u32("weft_count", node.get_u32("threads_y", 24));
+            let width = node.get_f32("thread_width", node.get_f32("width", 0.86));
+            let arch = node.get_f32("crimp", node.get_f32("arch", 0.65));
             let twist = node.get_f32("twist", 0.2);
             let gap = node.get_f32("gap", 0.04);
             Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
                 eval_weave(u, v, pattern, tx, ty, width, arch, twist, gap)
+            })))
+        }
+        "fabric_weave" => {
+            let pattern = WeavePattern::from_str(node.get_str("pattern", "twill"));
+            let wx = node.get_u32("warp_count", node.get_u32("threads_x", 24));
+            let wy = node.get_u32("weft_count", node.get_u32("threads_y", 24));
+            let tw = node.get_f32("thread_width", node.get_f32("width", 0.84));
+            let crimp = node.get_f32("crimp", node.get_f32("arch", 0.68));
+            let twist = node.get_f32("twist", 0.22);
+            let gap = node.get_f32("gap", 0.05);
+            let out_mode = match node.get_str("out", "height").to_ascii_lowercase().as_str() {
+                "warp_mask" | "warp" => 1,
+                "weft_mask" | "weft" => 2,
+                "crevice" | "gap_mask" | "ao" => 3,
+                _ => 0,
+            };
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_fabric_weave(u, v, pattern, wx, wy, tw, crimp, twist, gap, out_mode)
+            })))
+        }
+        "wood_grain" => {
+            let rings = node.get_f32("rings", 12.0);
+            let distortion = node.get_f32("distortion", 0.35);
+            let knots = node.get_u32("knots", 2);
+            let fiber_scale = node.get_f32("fiber_scale", 28.0);
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_wood_grain(u, v, rings, distortion, knots, fiber_scale, seed)
             })))
         }
         "aniso_scratch" => {

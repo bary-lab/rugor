@@ -316,6 +316,7 @@ pub enum WeavePattern {
     Twill,
     Satin,
     Basket,
+    Twill31,
 }
 
 impl WeavePattern {
@@ -325,6 +326,7 @@ impl WeavePattern {
             "plain" => WeavePattern::Plain,
             "satin" => WeavePattern::Satin,
             "basket" => WeavePattern::Basket,
+            "twill_3_1" | "twill31" | "denim" | "3_1" => WeavePattern::Twill31,
             _ => WeavePattern::Twill, // 2/2 carbon fiber diagonal twill default
         }
     }
@@ -345,7 +347,7 @@ pub fn eval_weave(
 ) -> f32 {
     let period: u32 = match pattern {
         WeavePattern::Plain => 2,
-        WeavePattern::Twill | WeavePattern::Basket => 4,
+        WeavePattern::Twill | WeavePattern::Twill31 | WeavePattern::Basket => 4,
         WeavePattern::Satin => 5,
     };
     let nx = (threads_x.max(period).div_ceil(period) * period) as f32;
@@ -362,6 +364,7 @@ pub fn eval_weave(
     let warp_over = match pattern {
         WeavePattern::Plain => ((ix + iy) & 1) == 0,
         WeavePattern::Twill => ((ix + iy).rem_euclid(4)) < 2,
+        WeavePattern::Twill31 => ((ix + iy).rem_euclid(4)) < 3,
         WeavePattern::Basket => ((ix.div_euclid(2) + iy.div_euclid(2)) & 1) == 0,
         WeavePattern::Satin => ((ix + iy * 2).rem_euclid(5)) == 0,
     };
@@ -386,11 +389,11 @@ pub fn eval_weave(
     // Sinusoidal arch height along yarn length as it weaves over/under
     let arch_amp = arch.clamp(0.05, 1.0);
     let warp_phase = match pattern {
-        WeavePattern::Twill => ((ix + iy) as f32 + fy) * (PI * 0.5),
+        WeavePattern::Twill | WeavePattern::Twill31 => ((ix + iy) as f32 + fy) * (PI * 0.5),
         _ => ((ix + iy) as f32 + fy) * PI,
     };
     let weft_phase = match pattern {
-        WeavePattern::Twill => ((ix + iy) as f32 + fx) * (PI * 0.5),
+        WeavePattern::Twill | WeavePattern::Twill31 => ((ix + iy) as f32 + fx) * (PI * 0.5),
         _ => ((ix + iy) as f32 + fx) * PI,
     };
 
@@ -1181,6 +1184,168 @@ pub fn eval_cracks(
     acc.clamp(0.0, 1.0)
 }
 
+/// Periodic AAA Industrial Textile Weave Generator (`fabric_weave`).
+/// Supports `plain`, `twill` (2/2), `twill_3_1` (3/1 denim), `satin`, and `basket`,
+/// with rounded yarn cross-sections, sinusoidal crimp arch, spun twist striations,
+/// and 4 output modes (`0=height`, `1=warp_mask`, `2=weft_mask`, `3=crevice`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_fabric_weave(
+    u: f32,
+    v: f32,
+    pattern: WeavePattern,
+    warp_count: u32,
+    weft_count: u32,
+    thread_width: f32,
+    crimp: f32,
+    twist: f32,
+    gap: f32,
+    out_mode: u32,
+) -> f32 {
+    let uu = u.rem_euclid(1.0);
+    let vv = v.rem_euclid(1.0);
+    let period: u32 = match pattern {
+        WeavePattern::Plain => 2,
+        WeavePattern::Satin => 5,
+        _ => 4,
+    };
+    let nx = (warp_count.max(period).div_ceil(period) * period) as f32;
+    let ny = (weft_count.max(period).div_ceil(period) * period) as f32;
+
+    let gx = uu * nx;
+    let gy = vv * ny;
+    let ix = gx.floor() as i32;
+    let iy = gy.floor() as i32;
+    let fx = gx - ix as f32;
+    let fy = gy - iy as f32;
+
+    let warp_over = match pattern {
+        WeavePattern::Plain => ((ix + iy) & 1) == 0,
+        WeavePattern::Twill => (ix + iy).rem_euclid(4) < 2,
+        WeavePattern::Twill31 => (ix + iy).rem_euclid(4) < 3,
+        WeavePattern::Satin => (ix + iy * 2).rem_euclid(5) == 0,
+        WeavePattern::Basket => ((ix.div_euclid(2) + iy.div_euclid(2)) & 1) == 0,
+    };
+
+    let tw = (thread_width.clamp(0.25, 0.98) * (1.0 - gap.clamp(0.0, 0.45))).clamp(0.2, 0.98);
+    let hw = tw * 0.5;
+    let wdx = (fx - 0.5).abs() / hw;
+    let wdy = (fy - 0.5).abs() / hw;
+    let wp = if wdx < 1.0 { (1.0 - wdx * wdx).sqrt() } else { 0.0 };
+    let fp = if wdy < 1.0 { (1.0 - wdy * wdy).sqrt() } else { 0.0 };
+
+    let crimp_k = crimp.clamp(0.05, 1.0);
+    let fy_crest = ((fy - 0.5) * PI).cos().max(0.0);
+    let fx_crest = ((fx - 0.5) * PI).cos().max(0.0);
+    let wa = if warp_over {
+        (1.0 - 0.48 * crimp_k) + 0.48 * crimp_k * fy_crest
+    } else {
+        (1.0 - 0.62 * crimp_k) + 0.22 * crimp_k * (1.0 - fy_crest)
+    };
+    let fa = if !warp_over {
+        (1.0 - 0.48 * crimp_k) + 0.48 * crimp_k * fx_crest
+    } else {
+        (1.0 - 0.62 * crimp_k) + 0.22 * crimp_k * (1.0 - fx_crest)
+    };
+
+    let twist_k = twist.clamp(0.0, 0.4);
+    let wf = 1.0 - twist_k * 0.45 * (1.0 - (fx * TAU * 6.0 + fy * TAU).cos());
+    let ff = 1.0 - twist_k * 0.45 * (1.0 - (fy * TAU * 6.0 + fx * TAU).cos());
+
+    let hw_v = wp * wa * wf * if warp_over { 1.0 } else { 0.38 };
+    let hf_v = fp * fa * ff * if !warp_over { 1.0 } else { 0.38 };
+    let height = hw_v.max(hf_v).clamp(0.0, 1.0);
+
+    match out_mode {
+        1 => {
+            if hw_v > hf_v {
+                smoothstep(0.0, 0.15, wp)
+            } else {
+                0.0
+            }
+        }
+        2 => {
+            if hf_v > hw_v {
+                smoothstep(0.0, 0.15, fp)
+            } else {
+                0.0
+            }
+        }
+        3 => (1.0 - height).clamp(0.0, 1.0),
+        _ => height,
+    }
+}
+
+/// Periodic Annual-Ring Wood Grain Generator (`wood_grain`).
+/// Synthesizes 100% torus-periodic annual growth rings with asymmetric earlywood/latewood
+/// pulse profiles, cathedral grain distortion, toroidal wood knots with swirling ring deflection,
+/// and fine anisotropic longitudinal vessel fibers.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_wood_grain(
+    u: f32,
+    v: f32,
+    rings: f32,
+    distortion: f32,
+    knots: u32,
+    fiber_scale: f32,
+    seed: u32,
+) -> f32 {
+    let uu = u.rem_euclid(1.0);
+    let vv = v.rem_euclid(1.0);
+    let ring_freq = rings.round().clamp(2.0, 64.0);
+    let dist = distortion.clamp(0.0, 1.0);
+    let n_knots = knots.min(8);
+    let f_sc = fiber_scale.clamp(4.0, 96.0);
+
+    let w1 = (torus_simplex_2d(uu, vv, 3.0, seed.wrapping_add(101)) - 0.5) * dist * 0.45;
+    let w2 = (torus_simplex_2d(uu, vv, 7.0, seed.wrapping_add(211)) - 0.5) * dist * 0.14;
+    let warp_u = w1 + w2;
+
+    let mut knot_ring = 0.0f32;
+    let mut knot_core = 0.0f32;
+    for k in 0..n_knots {
+        let h0 = hash2(k as i32 * 13 + 7, 19, seed.wrapping_add(977));
+        let h1 = hash_u32(h0.wrapping_add(0x9e37_79b9));
+        let h2 = hash_u32(h1.wrapping_add(0x85eb_ca6b));
+        let ku = hash_f32(h0);
+        let kv = hash_f32(h1);
+        let kr = 0.042 + 0.038 * hash_f32(h2);
+        let du = (uu - ku + 0.5).rem_euclid(1.0) - 0.5;
+        let dv = (vv - kv + 0.5).rem_euclid(1.0) - 0.5;
+        let dv_s = dv * 0.48; // elongated along trunk grain (V)
+        let d2 = du * du + dv_s * dv_s;
+        let d = d2.sqrt();
+        knot_ring += (-d2 / (kr * kr * 2.2)).exp() * 2.2;
+        let core = 1.0 - smoothstep(kr * 0.15, kr * 1.15, d);
+        if core > knot_core {
+            knot_core = core;
+        }
+    }
+
+    let phi = (uu + warp_u) * ring_freq + knot_ring;
+    let theta = phi * TAU;
+    let skewed = (0.5 + 0.5 * (theta + 0.65 * theta.sin()).sin()).clamp(0.0, 1.0);
+    let ring = skewed.powf(2.2);
+
+    // Anisotropic 4D torus simplex longitudinal wood fibers
+    let au = uu * TAU;
+    let av = vv * TAU;
+    let ru = f_sc / TAU;
+    let rv = (f_sc * 0.15).max(2.0) / TAU;
+    let fibers = crate::cpu::noise::simplex_4d(
+        au.cos() * ru,
+        au.sin() * ru,
+        av.cos() * rv,
+        av.sin() * rv,
+        seed.wrapping_add(509),
+    );
+
+    let val = (0.18 + 0.62 * ring + 0.20 * fibers) * (1.0 - 0.55 * knot_core)
+        + 0.12 * knot_core * (1.0 - ring);
+    val.clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1427,5 +1592,81 @@ mod tests {
         }
         assert!(hits > 150, "cracks should form visible fracture network: hits={hits}");
         assert!(intact > 1500, "cracks should leave intact regions between crevices: intact={intact}");
+    }
+
+    #[test]
+    fn test_wood_grain_annual_rings_knots_and_periodic() {
+        for i in 0..32 {
+            let t = (i as f32 + 0.5) / 32.0;
+            let u0 = eval_wood_grain(0.0, t, 12.0, 0.35, 3, 28.0, 42);
+            let u1 = eval_wood_grain(1.0, t, 12.0, 0.35, 3, 28.0, 42);
+            let v0 = eval_wood_grain(t, 0.0, 12.0, 0.35, 3, 28.0, 42);
+            let v1 = eval_wood_grain(t, 1.0, 12.0, 0.35, 3, 28.0, 42);
+            assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+            assert!((u0 - u1).abs() < 1e-5, "wood_grain u seam: {u0} vs {u1}");
+            assert!((v0 - v1).abs() < 1e-5, "wood_grain v seam: {v0} vs {v1}");
+        }
+        let mut min_v = 1.0f32;
+        let mut max_v = 0.0f32;
+        let mut knot_diff = 0.0f32;
+        for y in 0..48 {
+            for x in 0..48 {
+                let u = (x as f32 + 0.5) / 48.0;
+                let v = (y as f32 + 0.5) / 48.0;
+                let g0 = eval_wood_grain(u, v, 10.0, 0.3, 0, 24.0, 77);
+                let g3 = eval_wood_grain(u, v, 10.0, 0.3, 3, 24.0, 77);
+                assert_eq!(g3, eval_wood_grain(u, v, 10.0, 0.3, 3, 24.0, 77));
+                min_v = min_v.min(g3);
+                max_v = max_v.max(g3);
+                knot_diff += (g0 - g3).abs();
+            }
+        }
+        assert!(max_v - min_v > 0.5, "wood_grain must have strong ring contrast: {min_v}..{max_v}");
+        assert!(knot_diff > 20.0, "knots must visibly perturb grain field: diff={knot_diff}");
+    }
+
+    #[test]
+    fn test_weave_twill31_and_fabric_weave_all_patterns_and_outputs() {
+        let pats = [
+            WeavePattern::Plain,
+            WeavePattern::Twill,
+            WeavePattern::Twill31,
+            WeavePattern::Satin,
+            WeavePattern::Basket,
+        ];
+        let mut signatures: Vec<Vec<f32>> = Vec::new();
+        for pat in pats {
+            for out_mode in 0..=3 {
+                for i in 0..16 {
+                    let t = (i as f32 + 0.5) / 16.0;
+                    let a = eval_fabric_weave(0.0, t, pat, 12, 12, 0.84, 0.68, 0.2, 0.05, out_mode);
+                    let b = eval_fabric_weave(1.0, t, pat, 12, 12, 0.84, 0.68, 0.2, 0.05, out_mode);
+                    let c = eval_fabric_weave(t, 0.0, pat, 12, 12, 0.84, 0.68, 0.2, 0.05, out_mode);
+                    let d = eval_fabric_weave(t, 1.0, pat, 12, 12, 0.84, 0.68, 0.2, 0.05, out_mode);
+                    assert!(a.is_finite() && (0.0..=1.0).contains(&a));
+                    assert!((a - b).abs() < 1e-5 && (c - d).abs() < 1e-5);
+                }
+            }
+            let mut sig = Vec::with_capacity(32 * 32);
+            for y in 0..32 {
+                for x in 0..32 {
+                    let u = (x as f32 + 0.23) / 32.0;
+                    let v = (y as f32 + 0.67) / 32.0;
+                    sig.push(eval_fabric_weave(u, v, pat, 12, 12, 0.84, 0.68, 0.2, 0.05, 0));
+                }
+            }
+            signatures.push(sig);
+        }
+        // Every pair of weave patterns must be numerically distinct!
+        for i in 0..signatures.len() {
+            for j in (i + 1)..signatures.len() {
+                let diff: f32 = signatures[i]
+                    .iter()
+                    .zip(signatures[j].iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .sum();
+                assert!(diff > 15.0, "weave patterns {i} and {j} not distinct: diff={diff}");
+            }
+        }
     }
 }

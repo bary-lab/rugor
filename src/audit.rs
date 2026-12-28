@@ -751,6 +751,235 @@ pub fn diff_pbr_maps(old: &PbrMaps, new: &PbrMaps) -> VisualDiff {
     }
 }
 
+/// Per-channel dynamic range & 256-bin histogram quantile statistics (`p05`, `p50`, `p95`, clip %).
+#[derive(Debug, Clone)]
+pub struct ChannelHistogram {
+    pub channel: String,
+    pub min: f64,
+    pub p05: f64,
+    pub p50: f64,
+    pub p95: f64,
+    pub max: f64,
+    pub mean: f64,
+    pub std_dev: f64,
+    pub clip_low_pct: f64,
+    pub clip_high_pct: f64,
+    pub warning: Option<String>,
+}
+
+/// Complete PBR channel dynamic range & truncation diagnostic report for `rugor inspect`.
+#[derive(Debug, Clone)]
+pub struct MaterialHistogramReport {
+    pub width: u32,
+    pub height: u32,
+    pub channels: Vec<ChannelHistogram>,
+    pub warnings: Vec<String>,
+}
+
+impl MaterialHistogramReport {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("width", JsonValue::u(self.width as usize)),
+            ("height", JsonValue::u(self.height as usize)),
+            (
+                "channels",
+                JsonValue::arr(
+                    self.channels
+                        .iter()
+                        .map(|c| {
+                            JsonValue::obj(vec![
+                                ("channel", JsonValue::s(c.channel.clone())),
+                                ("min", JsonValue::n(round4(c.min))),
+                                ("p05", JsonValue::n(round4(c.p05))),
+                                ("p50", JsonValue::n(round4(c.p50))),
+                                ("p95", JsonValue::n(round4(c.p95))),
+                                ("max", JsonValue::n(round4(c.max))),
+                                ("mean", JsonValue::n(round4(c.mean))),
+                                ("std_dev", JsonValue::n(round4(c.std_dev))),
+                                ("clip_low_pct", JsonValue::n(round4(c.clip_low_pct))),
+                                ("clip_high_pct", JsonValue::n(round4(c.clip_high_pct))),
+                                (
+                                    "warning",
+                                    match &c.warning {
+                                        Some(w) => JsonValue::s(w.clone()),
+                                        None => JsonValue::Null,
+                                    },
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "warnings",
+                JsonValue::arr(self.warnings.iter().cloned().map(JsonValue::s).collect()),
+            ),
+        ])
+    }
+}
+
+fn compute_scalar_histogram(channel: &str, values: &[f32]) -> ChannelHistogram {
+    if values.is_empty() {
+        return ChannelHistogram {
+            channel: channel.to_string(),
+            min: 0.0,
+            p05: 0.0,
+            p50: 0.0,
+            p95: 0.0,
+            max: 0.0,
+            mean: 0.0,
+            std_dev: 0.0,
+            clip_low_pct: 0.0,
+            clip_high_pct: 0.0,
+            warning: None,
+        };
+    }
+
+    let mut bins = [0u64; 256];
+    let mut mn = f64::INFINITY;
+    let mut mx = f64::NEG_INFINITY;
+    let mut sum = 0.0f64;
+    let mut sum2 = 0.0f64;
+    let mut clip_lo = 0u64;
+    let mut clip_hi = 0u64;
+
+    for &raw in values {
+        let v = (raw as f64).clamp(0.0, 1.0);
+        if v < mn { mn = v; }
+        if v > mx { mx = v; }
+        sum += v;
+        sum2 += v * v;
+        if v <= 0.01 { clip_lo += 1; }
+        if v >= 0.99 { clip_hi += 1; }
+        let b = ((v * 255.0).round() as usize).min(255);
+        bins[b] += 1;
+    }
+
+    let n = values.len() as u64;
+    let nf = n as f64;
+    let mean = sum / nf;
+    let std_dev = (sum2 / nf - mean * mean).max(0.0).sqrt();
+    let clip_low_pct = (clip_lo as f64 / nf) * 100.0;
+    let clip_high_pct = (clip_hi as f64 / nf) * 100.0;
+
+    let quantile = |q: f64| -> f64 {
+        let target = ((q * nf).ceil() as u64).clamp(1, n);
+        let mut acc = 0u64;
+        for (i, &c) in bins.iter().enumerate() {
+            acc += c;
+            if acc >= target {
+                return i as f64 / 255.0;
+            }
+        }
+        1.0
+    };
+    let p05 = quantile(0.05);
+    let p50 = quantile(0.50);
+    let p95 = quantile(0.95);
+
+    let warning = match channel {
+        "roughness" => {
+            if clip_low_pct > 5.0 {
+                Some(format!(
+                    "roughness low-clip: {clip_low_pct:.1}% texels <= 0.01 (GGX specular firefly risk)"
+                ))
+            } else if clip_high_pct > 25.0 {
+                Some(format!(
+                    "roughness high-clip: {clip_high_pct:.1}% texels >= 0.99 (over-clamped matte plateau)"
+                ))
+            } else {
+                None
+            }
+        }
+        "height" => {
+            if clip_low_pct > 15.0 || clip_high_pct > 15.0 {
+                Some(format!(
+                    "height clipping detected: low={clip_low_pct:.1}% high={clip_high_pct:.1}% (crushed displacement plateaus)"
+                ))
+            } else if mx - mn > 1e-4 && (p95 - p05) < 0.05 {
+                Some(format!(
+                    "height narrow dynamic range: p05={p05:.3}..p95={p95:.3} (consider levels stretch)"
+                ))
+            } else {
+                None
+            }
+        }
+        "ao" => {
+            if clip_low_pct > 10.0 {
+                Some(format!(
+                    "ao low-clip: {clip_low_pct:.1}% texels <= 0.01 (crushed black cavities)"
+                ))
+            } else {
+                None
+            }
+        }
+        "albedo" => {
+            if clip_low_pct > 10.0 || clip_high_pct > 10.0 {
+                Some(format!(
+                    "albedo luma clipping: low={clip_low_pct:.1}% high={clip_high_pct:.1}%"
+                ))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    ChannelHistogram {
+        channel: channel.to_string(),
+        min: mn,
+        p05,
+        p50,
+        p95,
+        max: mx,
+        mean,
+        std_dev,
+        clip_low_pct,
+        clip_high_pct,
+        warning,
+    }
+}
+
+/// Analyze dynamic range (`p05 / p50 / p95`, `clip_low_pct / clip_high_pct`) across all synthesized
+/// PBR channels and emit automatic truncation warnings for Roughness, Height, AO, and Albedo.
+pub fn analyze_pbr_histograms(maps: &PbrMaps) -> MaterialHistogramReport {
+    let albedo_luma: Vec<f32> = maps
+        .albedo
+        .data
+        .iter()
+        .map(|p| (0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]).clamp(0.0, 1.0))
+        .collect();
+
+    let mut channels = vec![
+        compute_scalar_histogram("albedo", &albedo_luma),
+        compute_scalar_histogram("roughness", &maps.roughness.data),
+        compute_scalar_histogram("metallic", &maps.metallic.data),
+        compute_scalar_histogram("height", &maps.height.data),
+        compute_scalar_histogram("ao", &maps.ao.data),
+    ];
+    if let Some(ref cc) = maps.clearcoat {
+        channels.push(compute_scalar_histogram("clearcoat", &cc.data));
+    }
+    if let Some(ref an) = maps.anisotropy {
+        channels.push(compute_scalar_histogram("anisotropy", &an.data));
+    }
+    if let Some(ref sss) = maps.subsurface {
+        channels.push(compute_scalar_histogram("subsurface", &sss.data));
+    }
+
+    let warnings: Vec<String> = channels
+        .iter()
+        .filter_map(|c| c.warning.clone())
+        .collect();
+
+    MaterialHistogramReport {
+        width: maps.width,
+        height: maps.height_px,
+        channels,
+        warnings,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -857,5 +1086,44 @@ mod tests {
         let r_ch = d_diff.channels.iter().find(|c| c.channel == "roughness").unwrap();
         assert!((r_ch.mae - 0.2).abs() < 1e-4);
         assert!(r_ch.psnr_db > 13.0 && r_ch.psnr_db < 15.0); // -10*log10(0.04) = 13.98 dB
+    }
+
+    #[test]
+    fn test_histogram_quantiles_and_clip_percentages_exact() {
+        let mut m = clean_maps(100, 10);
+        // Uniform ramp 0.0..=1.0 across 1000 pixels
+        for (i, v) in m.height.data.iter_mut().enumerate() {
+            *v = i as f32 / 999.0;
+        }
+        let report = analyze_pbr_histograms(&m);
+        let h = report.channels.iter().find(|c| c.channel == "height").unwrap();
+        assert!((h.p05 - 0.05).abs() < 0.015, "p05={}", h.p05);
+        assert!((h.p50 - 0.50).abs() < 0.015, "p50={}", h.p50);
+        assert!((h.p95 - 0.95).abs() < 0.015, "p95={}", h.p95);
+        assert!(h.clip_low_pct > 0.5 && h.clip_low_pct < 2.0);
+        assert!(h.clip_high_pct > 0.5 && h.clip_high_pct < 2.0);
+        assert!(h.warning.is_none());
+        let j = report.to_json();
+        assert!(j.get("channels").unwrap().as_array().unwrap().len() >= 5);
+    }
+
+    #[test]
+    fn test_histogram_detects_roughness_and_height_clipping_warnings() {
+        let mut m = clean_maps(32, 32);
+        // Clip 40% of roughness to 0.005 (mirror clipping) and 35% of height to 1.0 (plateau clipping)
+        for (i, v) in m.roughness.data.iter_mut().enumerate() {
+            *v = if i % 10 < 4 { 0.005 } else { 0.5 };
+        }
+        for (i, v) in m.height.data.iter_mut().enumerate() {
+            *v = if i % 10 < 4 { 1.0 } else { 0.45 };
+        }
+        let report = analyze_pbr_histograms(&m);
+        let r = report.channels.iter().find(|c| c.channel == "roughness").unwrap();
+        let h = report.channels.iter().find(|c| c.channel == "height").unwrap();
+        assert!(r.clip_low_pct >= 39.0);
+        assert!(r.warning.as_deref().unwrap_or("").contains("roughness low-clip"));
+        assert!(h.clip_high_pct >= 39.0);
+        assert!(h.warning.as_deref().unwrap_or("").contains("height clipping"));
+        assert!(report.warnings.len() >= 2);
     }
 }

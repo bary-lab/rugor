@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Rugor CLI — Zero-dependency command-line interface & MCP server for procedural 4K PBR synthesis.
 
-use rugor::audit::{audit_pbr_maps, autofix_graph, diff_pbr_maps};
+use rugor::audit::{analyze_pbr_histograms, audit_pbr_maps, autofix_graph, diff_pbr_maps};
 use rugor::dsl::{all_op_specs, diff_graphs, parse_res_spec, parse_rgm, MaterialGraph};
 use rugor::export::{export_pbr_maps, sanitize_name, ExportOptions, PackTarget};
 use rugor::photo::{photo_to_pbr, PhotoToPbrOptions};
@@ -185,6 +185,22 @@ fn run() -> Result<(), String> {
             let graph = load_graph(rest)?;
             let dims = parse_dims_flags(rest, &graph)?;
             let stats = graph.inspect_stats(dims)?;
+            let skip_hist = has_flag(rest, "--static") || has_flag(rest, "--no-eval");
+            let hist_res = flag_val(rest, "", "--hist-res")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(128)
+                .clamp(64, 1024);
+            let hist_report = if skip_hist {
+                None
+            } else {
+                let backend = flag_val(rest, "", "--backend")
+                    .map(|s| EvalBackend::from_str_name(&s))
+                    .transpose()?
+                    .unwrap_or(EvalBackend::Auto);
+                evaluate(&graph, Some(hist_res), backend)
+                    .ok()
+                    .map(|maps| analyze_pbr_histograms(&maps))
+            };
             if has_flag(rest, "--json") {
                 let hist = rugor::json::JsonValue::obj(
                     stats
@@ -193,7 +209,7 @@ fn run() -> Result<(), String> {
                         .map(|(op, cnt)| (op.as_str(), rugor::json::JsonValue::u(*cnt)))
                         .collect(),
                 );
-                let obj = rugor::json::JsonValue::obj(vec![
+                let mut fields = vec![
                     ("material", rugor::json::JsonValue::s(stats.material)),
                     ("width", rugor::json::JsonValue::u(stats.width as usize)),
                     ("height", rugor::json::JsonValue::u(stats.height as usize)),
@@ -212,7 +228,11 @@ fn run() -> Result<(), String> {
                     ("op_histogram", hist),
                     ("est_cpu_mem_mb", rugor::json::JsonValue::n(stats.est_cpu_mem_mb)),
                     ("est_gpu_mem_mb", rugor::json::JsonValue::n(stats.est_gpu_mem_mb)),
-                ]);
+                ];
+                if let Some(ref hr) = hist_report {
+                    fields.push(("histogram", hr.to_json()));
+                }
+                let obj = rugor::json::JsonValue::obj(fields);
                 println!("{}", obj.to_json_pretty());
             } else {
                 println!(
@@ -231,6 +251,18 @@ fn run() -> Result<(), String> {
                 println!("  Op Histogram:");
                 for (op, cnt) in &stats.op_histogram {
                     println!("    {:<22} {}", op, cnt);
+                }
+                if let Some(ref hr) = hist_report {
+                    println!("  Channel Dynamic Range ({}x{}):", hr.width, hr.height);
+                    for ch in &hr.channels {
+                        println!(
+                            "    {:<12} p05={:.3}  p50={:.3}  p95={:.3}  clip_lo={:>4.1}%  clip_hi={:>4.1}%",
+                            ch.channel, ch.p05, ch.p50, ch.p95, ch.clip_low_pct, ch.clip_high_pct
+                        );
+                    }
+                    for w in &hr.warnings {
+                        println!("    [WARN] {w}");
+                    }
                 }
             }
             Ok(())

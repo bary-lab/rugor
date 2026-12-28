@@ -1446,17 +1446,52 @@ mod inner {
                     "plain" => 0,
                     "satin" => 2,
                     "basket" => 3,
+                    "twill_3_1" | "twill31" | "denim" | "3_1" => 4,
                     _ => 1,
                 };
-                params.u_extra[0] = node.get_u32("threads_x", 24);
-                params.u_extra[1] = node.get_u32("threads_y", 24);
+                params.u_extra[0] = node.get_u32("warp_count", node.get_u32("threads_x", 24));
+                params.u_extra[1] = node.get_u32("weft_count", node.get_u32("threads_y", 24));
                 params.p0 = [
-                    node.get_f32("width", 0.86),
-                    node.get_f32("arch", 0.65),
+                    node.get_f32("thread_width", node.get_f32("width", 0.86)),
+                    node.get_f32("crimp", node.get_f32("arch", 0.65)),
                     node.get_f32("twist", 0.2),
                     node.get_f32("gap", 0.04),
                 ];
                 Ok(push_s("op_weave", params, None, None, None, None, pool, dispatches))
+            }
+            "fabric_weave" => {
+                params.dims[3] = match node.get_str("pattern", "twill").to_ascii_lowercase().as_str() {
+                    "plain" => 0,
+                    "satin" => 2,
+                    "basket" => 3,
+                    "twill_3_1" | "twill31" | "denim" | "3_1" => 4,
+                    _ => 1,
+                };
+                params.u_extra[0] = node.get_u32("warp_count", node.get_u32("threads_x", 24));
+                params.u_extra[1] = node.get_u32("weft_count", node.get_u32("threads_y", 24));
+                params.u_extra[2] = match node.get_str("out", "height").to_ascii_lowercase().as_str() {
+                    "warp_mask" | "warp" => 1,
+                    "weft_mask" | "weft" => 2,
+                    "crevice" | "gap_mask" | "ao" => 3,
+                    _ => 0,
+                };
+                params.p0 = [
+                    node.get_f32("thread_width", node.get_f32("width", 0.84)),
+                    node.get_f32("crimp", node.get_f32("arch", 0.68)),
+                    node.get_f32("twist", 0.22),
+                    node.get_f32("gap", 0.05),
+                ];
+                Ok(push_s("op_fabric_weave", params, None, None, None, None, pool, dispatches))
+            }
+            "wood_grain" => {
+                params.u_extra[0] = node.get_u32("knots", 2).min(8);
+                params.p0 = [
+                    node.get_f32("rings", 12.0),
+                    node.get_f32("distortion", 0.35),
+                    node.get_f32("fiber_scale", 28.0),
+                    0.0,
+                ];
+                Ok(push_s("op_wood_grain", params, None, None, None, None, pool, dispatches))
             }
             "aniso_scratch" => {
                 params.dims[3] = match node.get_str("mode", "linear").to_ascii_lowercase().as_str() {

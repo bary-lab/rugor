@@ -1787,3 +1787,167 @@ fn test_kuwahara_and_kintsugi_preset_cpu_gpu_parity() {
         assert!(k_mae < 0.015, "scalar kuwahara CPU/GPU drift: {k_mae:.5}");
     }
 }
+
+#[test]
+fn test_wood_grain_and_fabric_weave_cpu_gpu_parity() {
+    let wood_dsl = r#"material "walnut_annual_rings_55ops" {
+  res: 128
+  normal_format: opengl
+  seed: 404
+
+  grain = wood_grain(rings=12, distortion=0.38, knots=3, fiber_scale=30)
+  albedo = color_ramp(src=grain, stops=[0.0:#3c2516, 0.45:#6e462b, 0.8:#986742, 1.0:#b6855c])
+  normal = height_to_normal(src=grain, strength=3.0, kernel=scharr)
+  ao = height_to_ao(src=grain, radius=0.025, directions=8, steps=6, strength=1.05)
+  roughness = levels(src=grain, in_low=0.0, in_high=1.0, out_low=0.72, out_high=0.32)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: grain
+    ao: ao
+  }
+}
+"#;
+
+    let fabric_dsl = r#"material "indigo_denim_twill31_55ops" {
+  res: 128
+  normal_format: opengl
+  seed: 505
+
+  h_denim = fabric_weave(pattern=twill_3_1, warp_count=20, weft_count=20, thread_width=0.86, crimp=0.72, twist=0.22, gap=0.04, out=height)
+  warp_m = fabric_weave(pattern=twill_3_1, warp_count=20, weft_count=20, thread_width=0.86, crimp=0.72, twist=0.22, gap=0.04, out=warp_mask)
+  crev = fabric_weave(pattern=twill_3_1, warp_count=20, weft_count=20, thread_width=0.86, crimp=0.72, twist=0.22, gap=0.04, out=crevice)
+  sub_w = weave(pattern=basket, warp_count=12, weft_count=12, thread_width=0.82, crimp=0.6)
+  height = blend(a=h_denim, b=sub_w, mode=mix, opacity=0.12)
+
+  indigo = color(#3b5074)
+  ecru = color(#c6bfa8)
+  albedo = blend(a=ecru, b=indigo, mask=warp_m, mode=mix, opacity=0.92)
+  normal = height_to_normal(src=height, strength=3.6, kernel=scharr)
+  ao = levels(src=crev, in_low=0.0, in_high=1.0, out_low=1.0, out_high=0.35)
+  roughness = levels(src=height, in_low=0.0, in_high=1.0, out_low=0.92, out_high=0.64)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#;
+
+    for (label, dsl) in [("wood_grain", wood_dsl), ("fabric_weave", fabric_dsl)] {
+        let g = parse_rgm(dsl).expect(label);
+        let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).expect("cpu eval");
+        let audit_cpu = audit_pbr_maps(&cpu);
+        assert!(
+            audit_cpu.passed && audit_cpu.score == 100,
+            "{label} CPU audit failed: {}/100 {:?}",
+            audit_cpu.score,
+            audit_cpu.issues
+        );
+        if rugor::gpu::is_available() {
+            let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).expect("gpu eval");
+            let h_mae = cpu
+                .height
+                .data
+                .iter()
+                .zip(gpu.height.data.iter())
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f32>()
+                / cpu.height.data.len() as f32;
+            let alb_mae = cpu
+                .albedo
+                .data
+                .iter()
+                .zip(gpu.albedo.data.iter())
+                .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+                .sum::<f32>()
+                / cpu.albedo.data.len() as f32;
+            assert!(h_mae < 0.015, "{label} CPU/GPU height drift: {h_mae:.5}");
+            assert!(alb_mae < 0.015, "{label} CPU/GPU albedo drift: {alb_mae:.5}");
+        } else {
+            // Headless CI graceful CPU determinism fallback verification
+            let cpu2 = evaluate(&g, Some(128), EvalBackend::Cpu).expect("cpu determin");
+            assert_eq!(cpu.height.data, cpu2.height.data);
+        }
+    }
+}
+
+#[test]
+fn test_cli_inspect_histogram_quantiles_and_clipping_warnings() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp_dir = std::env::temp_dir().join("rugor_test_v1410_inspect");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Clean preset -> histogram contains p05/p50/p95 & clip percentages
+    let clean_out = std::process::Command::new(bin)
+        .args(["inspect", "--preset", "brushed_titanium", "--json"])
+        .output()
+        .expect("run rugor inspect --preset");
+    assert!(clean_out.status.success());
+    let clean_json = parse_json(&String::from_utf8_lossy(&clean_out.stdout)).unwrap();
+    assert!(clean_json.get("dag_depth").unwrap().as_u64().unwrap() >= 3);
+    let hist = clean_json.get("histogram").expect("histogram field present");
+    let chs = hist.get("channels").unwrap().as_array().unwrap();
+    assert!(chs.len() >= 5);
+    assert!(chs[0].get("p05").is_some() && chs[0].get("p50").is_some() && chs[0].get("p95").is_some());
+    assert!(chs[0].get("clip_low_pct").is_some() && chs[0].get("clip_high_pct").is_some());
+
+    // 2. Deliberately clipped height + mirror-clipped roughness -> emits automatic truncation warnings!
+    let clipped_dsl = r#"material "clipped_diag_test" {
+  res: 128
+  normal_format: opengl
+  seed: 7
+  raw = fbm(mode=simplex, scale=4, octaves=3)
+  h = histogram_scan(src=raw, position=0.5, contrast=0.98)
+  n = height_to_normal(src=h, strength=2.5)
+  ao = height_to_ao(src=h, radius=0.03)
+  alb = color_ramp(src=h, stops=[0.0:#505050, 1.0:#a0a0a0])
+  rgh = levels(src=raw, in_low=0.35, in_high=0.85, out_low=0.0, out_high=0.45)
+  met = constant(0.0)
+  output { albedo: alb  normal: n  roughness: rgh  metallic: met  height: h  ao: ao }
+}"#;
+    let clip_path = tmp_dir.join("clipped.rgm");
+    fs::write(&clip_path, clipped_dsl).unwrap();
+
+    let clip_out = std::process::Command::new(bin)
+        .args(["inspect", clip_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run rugor inspect clipped");
+    assert!(clip_out.status.success());
+    let clip_json = parse_json(&String::from_utf8_lossy(&clip_out.stdout)).unwrap();
+    let warns = clip_json
+        .get("histogram")
+        .unwrap()
+        .get("warnings")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert!(
+        warns.len() >= 2,
+        "expected roughness + height clipping warnings, got: {:?}",
+        warns
+    );
+
+    // Human-readable output also renders dynamic range & [WARN] lines
+    let txt_out = std::process::Command::new(bin)
+        .args(["inspect", clip_path.to_str().unwrap()])
+        .output()
+        .expect("run rugor inspect text");
+    assert!(txt_out.status.success());
+    let stdout = String::from_utf8_lossy(&txt_out.stdout);
+    assert!(stdout.contains("Channel Dynamic Range"));
+    assert!(stdout.contains("p05=") && stdout.contains("p50=") && stdout.contains("p95="));
+    assert!(stdout.contains("[WARN]"));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

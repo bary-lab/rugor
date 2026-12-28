@@ -2,7 +2,7 @@
 //! Provides direct string/byte entry points for browser UIs (e.g. `bary-web`) and embedded hosts
 //! without requiring filesystem access or threads.
 
-use crate::audit::{audit_pbr_maps, diff_pbr_maps};
+use crate::audit::{analyze_pbr_histograms, audit_pbr_maps, diff_pbr_maps};
 use crate::dsl::{diff_graphs, parse_rgm};
 use crate::export::{glb, mtlx, usd};
 use crate::json::JsonValue;
@@ -71,6 +71,14 @@ pub fn inspect_dsl_json(dsl: &str, res_override: Option<u32>) -> Result<String, 
         ("est_gpu_mem_mb", JsonValue::n(stats.est_gpu_mem_mb)),
     ]);
     Ok(obj.to_json_pretty())
+}
+
+/// Evaluate a `.rgm` DSL in memory and return PBR channel dynamic-range & histogram diagnostics
+/// (`p05 / p50 / p95`, `clip_low_pct / clip_high_pct`, and truncation warnings).
+pub fn inspect_histogram_json(dsl: &str, res: u32) -> Result<String, String> {
+    let graph = parse_rgm(dsl)?;
+    let maps = evaluate(&graph, Some(res.clamp(64, 1024)), EvalBackend::Auto)?;
+    Ok(analyze_pbr_histograms(&maps).to_json().to_json_pretty())
 }
 
 /// Semantic structural diff between two `.rgm` DSL strings, plus optional visual PSNR/MAE delta when `res_override` is `Some(res)`.

@@ -4,16 +4,17 @@
 >
 > **English** | **[简体中文](./README.zh-CN.md)**
 >
-> Replace multi-gigabyte, subscription-locked Adobe Substance 3D Designer with a **2.28 MiB** (`wgpu` Metal/Vulkan/DX12) / **751 KB** (`lite` CPU SIMD, **`wasm32-unknown-unknown` in-memory `wasm_api`**) **100% safe (`#![forbid(unsafe_code)]`), zero-panic** Rust binary — featuring **53 Substance-grade periodic procedural ops** (incl. **edge-preserving `kuwahara` stylization**, **multi-scale Voronoi fracture `cracks`**, **4-scale isotropic `curvature_ms`**, **`gradient_dynamic` 2D palette lookup**, **`quantize` with 4×4 Bayer dithering & soft terracing**, **Gray-Scott `reaction_diffusion`**, **`dir_blur`**, **periodic `morphology`**, **`hsl_adjust`**, **RNM `normal_blend`**) and **13 AAA presets** (incl. `kintsugi_cracked_porcelain` & `damascus_forged_steel`) generating 100% seamless **4K/8K up-to-11-channel PBR maps** (with **16-bit tangent-space normals**, multi-seed **`--variants`** batches, `emissive`, `clearcoat`, `bent_normal`, `anisotropy`, and `subsurface` thickness) from compact `.rgm` node graphs OR **any raw PNG photograph** (`rugor from-image`), with native **OpenUSD `#usda 1.0` (`--usd`)**, **ASWF MaterialX v1.38 `.mtlx` (`--mtlx`)**, multi-engine packing (`unreal`/`unity`/`godot`), zero-CDN interactive HTML5 PBR inspector (`--html`), semantic + PSNR material diff (`rugor diff`), static DAG diagnostics (`rugor inspect`), deterministic `eval --autofix`, Khronos glTF 2.0 `.glb`, built-in GGX raytraced material balls, and a Slim 5-tool MCP server.
+> Replace multi-gigabyte, subscription-locked Adobe Substance 3D Designer with a **2.29 MiB** (`wgpu` Metal/Vulkan/DX12) / **768 KB** (`lite` CPU SIMD, **`wasm32-unknown-unknown` in-memory `wasm_api`**) **100% safe (`#![forbid(unsafe_code)]`), zero-panic** Rust binary — featuring **55 Substance-grade periodic procedural ops** (incl. **annual-ring `wood_grain` w/ knots**, **multi-output `fabric_weave` & `twill_3_1`**, **edge-preserving `kuwahara` stylization**, **multi-scale Voronoi fracture `cracks`**, **4-scale isotropic `curvature_ms`**, **`gradient_dynamic` 2D palette lookup**, **`quantize` with 4×4 Bayer dithering**, **Gray-Scott `reaction_diffusion`**, **`dir_blur`**, **periodic `morphology`**, **`hsl_adjust`**, **RNM `normal_blend`**) and **13 AAA presets** (incl. `kintsugi_cracked_porcelain` & `damascus_forged_steel`) generating 100% seamless **4K/8K up-to-11-channel PBR maps** (with **16-bit tangent-space normals**, multi-seed **`--variants`** batches, `emissive`, `clearcoat`, `bent_normal`, `anisotropy`, and `subsurface` thickness) from compact `.rgm` node graphs OR **any raw PNG photograph** (`rugor from-image`), with native **OpenUSD `#usda 1.0` (`--usd`)**, **ASWF MaterialX v1.38 `.mtlx` (`--mtlx`)**, multi-engine packing (`unreal`/`unity`/`godot`), zero-CDN interactive HTML5 PBR inspector (`--html`), semantic + PSNR material diff (`rugor diff`), DAG + channel dynamic-range/quantile diagnostics (`rugor inspect`), deterministic `eval --autofix`, Khronos glTF 2.0 `.glb`, built-in GGX raytraced material balls, and a Slim 5-tool MCP server.
 
 ---
 
-## Key Highlights & Verified Metrics (`v1.4.9` — Apple M1, 8-Core GPU / 8-Core CPU)
+## Key Highlights & Verified Metrics (`v1.4.10` — Apple M1, 8-Core GPU / 8-Core CPU)
 
-| Capability | Target | **Measured (`rugor v1.4.9`)** |
+| Capability | Target | **Measured (`rugor v1.4.10`)** |
 |---|---|---|
-| **`lite` Binary (`release-lite`, zero GPU, multi-core CPU SIMD)** | `<= 895 KB` | **`751 KB`** (`769,536 bytes`) |
-| **Full GPU Binary (`release-lite`, `wgpu 31` Metal/Vulkan/DX12)** | `<= 2.65 MiB` | **`2.28 MiB`** (`2,387,920 bytes`) |
+| **`lite` Binary (`release-lite`, zero GPU, multi-core CPU SIMD)** | `<= 895 KB` | **`768 KB`** (`786,096 bytes`) |
+| **Full GPU Binary (`release-lite`, `wgpu 31` Metal/Vulkan/DX12)** | `<= 2.65 MiB` | **`2.29 MiB`** (`2,404,464 bytes`) |
+| **`wood_grain` & `fabric_weave` + `rugor inspect` Histogram Quantiles** | 55 Ops / 100+ Tests | Annual rings + knots (`wood_grain`), 5-pattern/4-output textile `fabric_weave` & `weave` (`twill_3_1`), plus `p05/p50/p95` & clip warnings |
 | **Edge-Preserving `kuwahara` Stylization & 13th Preset (`kintsugi_cracked_porcelain`)** | 53 Ops / 13 Presets | 4-quadrant periodic `kuwahara` (Scalar & Color, CPU/GPU `< 0.015` MAE) + `kintsugi_cracked_porcelain` (`517 tok`, `100/100` CPU & GPU) |
 | **Voronoi Fracture Network (`cracks`) & 4-Scale `curvature_ms`** | 52 Ops Milestone | Multi-octave warped/tapered `cracks` + 4-scale 8-tap isotropic `curvature_ms(both\|convex\|concave)` on CPU & WGSL GPU (`< 0.015` MAE) |
 | **2D Palette Lookup (`gradient_dynamic`) & Bayer `quantize`** | 50 Ops Milestone | `gradient_dynamic(src, gradient, axis=u\|v, v_pos)` + `quantize(steps, dither, softness)` on CPU & WGSL GPU (`< 0.015` MAE) |
@@ -34,9 +35,9 @@
 | **Extended `anisotropy` PBR Channel + Anisotropic GGX Raytracer** | Brushed metals / weave | `output { anisotropy: ... }` across DSL, CPU/GPU, PNG/EXR/MaterialX/USD & Burley anisotropic GGX raytracer |
 | **Deliot & Heitz (2019) Hex Stochastic Tiling + `from-image` Photo-to-PBR** | Any PNG → 100/100 PBR | `stochastic_tile` (`seam_mse < 0.001`) + `delight` + `rugor from-image` + MCP `image_path` (`100/100`) |
 | **ASWF MaterialX v1.38 `.mtlx` Export (`--mtlx`)** | VFX / USD standard | `<open_pbr_surface>` + `<standard_surface>` + `<displacement>` + `<tiledimage>` (incl. `subsurface_weight`, `specular_roughness_anisotropy`) |
-| **Substance-Grade Procedural Ops (CPU↔GPU `< 0.015` MAE)** | 53 periodic ops | **53 ops** (incl. `kuwahara`, `cracks`, `curvature_ms`, `gradient_dynamic`, `quantize`, `reaction_diffusion`, `dir_blur`, `morphology`, `hsl_adjust`, `normal_blend`, `height_to_thickness`, `spline_stroke`, `stochastic_tile`, `delight`, `height_to_bent_normal`, `multi_dir_warp`, `flood_fill_*`, `image_input`, `edge_detect`, `splatter`) |
+| **Substance-Grade Procedural Ops (CPU↔GPU `< 0.015` MAE)** | 55 periodic ops | **55 ops** (incl. `wood_grain`, `fabric_weave`, `weave`, `kuwahara`, `cracks`, `curvature_ms`, `gradient_dynamic`, `quantize`, `reaction_diffusion`, `dir_blur`, `morphology`, `hsl_adjust`, `normal_blend`, `height_to_thickness`, `spline_stroke`, `stochastic_tile`, `delight`, `height_to_bent_normal`, `multi_dir_warp`, `flood_fill_*`, `image_input`, `edge_detect`, `splatter`) |
 | **Declarative `.rgm` DSL Token Footprint** | `< 1,000` tokens | **`202 – 627` tokens** across all 13 AAA presets |
-| **Automated Test Coverage (`RUSTFLAGS="-D warnings"`)** | Cross-platform CI | **95/95 PASS** (74 unit + 21 integration tests; Linux + macOS + Windows + `wasm32` CI + automated release binaries) |
+| **Automated Test Coverage (`RUSTFLAGS="-D warnings"`)** | 100+ Tests Milestone | **102/102 PASS** (79 unit + 23 integration tests; Linux + macOS + Windows + `wasm32` CI + automated release binaries) |
 | **MCP Integration** | Slim 5-tool stdio | `rugor_describe`, `rugor_generate` (DSL/preset/`image_path` + `usd`/`mtlx`/`html`/`normal_16bit`), `rugor_eval`, `rugor_preview`, `rugor_patch` |
 
 ---
@@ -60,10 +61,10 @@
 ### 1. Build Both Compact Tiers
 
 ```bash
-# Full GPU Compute edition (wgpu Metal/Vulkan/DX12, 100% safe Rust) -> ~2.28 MiB
+# Full GPU Compute edition (wgpu Metal/Vulkan/DX12, 100% safe Rust) -> ~2.29 MiB
 cargo build --profile release-lite --features gpu
 
-# Zero-GPU pure-CPU multi-core SIMD lite edition -> ~751 KB
+# Zero-GPU pure-CPU multi-core SIMD lite edition -> ~768 KB
 cargo build --profile release-lite --no-default-features
 ```
 
@@ -174,7 +175,7 @@ material "lacquered_carbon_emissive" {
 ```
 
 Supports both LSP `Content-Length` framing and NDJSON JSON-RPC 2.0 over stdio:
-1. `rugor_describe` — Inspect all 53 procedural node ops (incl. `kuwahara`, `cracks`, `curvature_ms`, `gradient_dynamic`, `quantize`, `reaction_diffusion`, `dir_blur`, `morphology`, `hsl_adjust`, `normal_blend`, `height_to_thickness`, `spline_stroke`, `stochastic_tile`, `delight`, `height_to_bent_normal`, `multi_dir_warp`, `flood_fill_*` & `image_input`), parameters, backend status, and 13 built-in presets
+1. `rugor_describe` — Inspect all 55 procedural node ops (incl. `wood_grain`, `fabric_weave`, `kuwahara`, `cracks`, `curvature_ms`, `gradient_dynamic`, `quantize`, `reaction_diffusion`, `dir_blur`, `morphology`, `hsl_adjust`, `normal_blend`, `height_to_thickness`, `spline_stroke`, `stochastic_tile`, `delight`, `height_to_bent_normal`, `multi_dir_warp`, `flood_fill_*` & `image_input`), parameters, backend status, and 13 built-in presets
 2. `rugor_generate` — Synthesize up-to-11-channel PBR maps from `.rgm` DSL, preset, or raw PNG (`image_path` Photo-to-PBR), exporting OpenUSD `.usda`, MaterialX `.mtlx`, engine packs (`unreal`/`unity`/`godot`/`all`), `.glb`, EXR, and `--html` viewer at square or non-square `width`/`height` (`64..8192`)
 3. `rugor_eval` — Audit seamlessness & PBR physics, with `autofix: true` DSL repair
 4. `rugor_preview` — Render raytraced studio material ball (with clearcoat & emissive), 2×2 tiled sheet, and 6/8-channel contact sheet

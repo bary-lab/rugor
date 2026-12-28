@@ -524,6 +524,7 @@ fn op_weave(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (pat == 0u) { warp_over = ((ix + iy) & 1) == 0; }
     else if (pat == 1u) { warp_over = rem_i32(ix + iy, 4) < 2; }
     else if (pat == 2u) { warp_over = rem_i32(ix + iy * 2, 5) == 0; }
+    else if (pat == 4u) { warp_over = rem_i32(ix + iy, 4) < 3; }
     else { warp_over = (((ix / 2) + (iy / 2)) & 1) == 0; }
 
     let tw = clamp(clamp(P.p0.x, 0.25, 0.98) * (1.0 - clamp(P.p0.w, 0.0, 0.4)), 0.2, 0.98);
@@ -534,7 +535,7 @@ fn op_weave(@builtin(global_invocation_id) gid: vec3<u32>) {
     let fp = select(0.0, sqrt(max(1.0 - wdy * wdy, 0.0)), wdy < 1.0);
     let arch = clamp(P.p0.y, 0.05, 1.0);
     let twist = clamp(P.p0.z, 0.0, 0.4);
-    let pm = select(PI, PI * 0.5, pat == 1u);
+    let pm = select(PI, PI * 0.5, pat == 1u || pat == 4u);
     let wa = 0.55 + 0.45 * arch * abs(sin((f32(ix + iy) + fy) * pm));
     let fa = 0.55 + 0.45 * arch * abs(sin((f32(ix + iy) + fx) * pm));
     let wf = 1.0 - twist * 0.5 * (1.0 - cos(fx * TAU * 8.0 + fy * TAU));
@@ -2193,4 +2194,116 @@ fn op_kuwahara(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         out_s[idx] = clamp(best_m, 0.0, 1.0);
     }
+}
+
+// ---------- Periodic Annual-Ring Wood Grain Generator (wood_grain) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_wood_grain(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let uu = fract1((f32(gid.x) + 0.5) / f32(P.dims.x));
+    let vv = fract1((f32(gid.y) + 0.5) / f32(P.dims.y));
+    let ring_freq = clamp(round(P.p0.x), 2.0, 64.0);
+    let dist = clamp(P.p0.y, 0.0, 1.0);
+    let f_sc = clamp(P.p0.z, 4.0, 96.0);
+    let n_knots = min(P.u_extra.x, 8u);
+
+    let w1 = (torus_simplex(uu, vv, 3.0, P.dims.z + 101u) - 0.5) * dist * 0.45;
+    let w2 = (torus_simplex(uu, vv, 7.0, P.dims.z + 211u) - 0.5) * dist * 0.14;
+    let warp_u = w1 + w2;
+
+    var knot_ring = 0.0;
+    var knot_core = 0.0;
+    for (var k = 0u; k < n_knots; k = k + 1u) {
+        let h0 = hash2(i32(k) * 13 + 7, 19, P.dims.z + 977u);
+        let h1 = hash_u32(h0 + 0x9e3779b9u);
+        let h2 = hash_u32(h1 + 0x85ebca6bu);
+        let ku = hash_f32(h0);
+        let kv = hash_f32(h1);
+        let kr = 0.042 + 0.038 * hash_f32(h2);
+        let du = fract1(uu - ku + 0.5) - 0.5;
+        let dv = fract1(vv - kv + 0.5) - 0.5;
+        let dv_s = dv * 0.48;
+        let d2 = du * du + dv_s * dv_s;
+        let d = sqrt(d2);
+        knot_ring += exp(-d2 / (kr * kr * 2.2)) * 2.2;
+        knot_core = max(knot_core, 1.0 - smoothstep(kr * 0.15, kr * 1.15, d));
+    }
+
+    let phi = (uu + warp_u) * ring_freq + knot_ring;
+    let theta = phi * TAU;
+    let skewed = clamp(0.5 + 0.5 * sin(theta + 0.65 * sin(theta)), 0.0, 1.0);
+    let ring = pow(skewed, 2.2);
+
+    let au = uu * TAU;
+    let av = vv * TAU;
+    let ru = f_sc / TAU;
+    let rv = max(f_sc * 0.15, 2.0) / TAU;
+    let fibers = simplex_4d(cos(au) * ru, sin(au) * ru, cos(av) * rv, sin(av) * rv, P.dims.z + 509u);
+
+    let val = (0.18 + 0.62 * ring + 0.20 * fibers) * (1.0 - 0.55 * knot_core)
+            + 0.12 * knot_core * (1.0 - ring);
+    out_s[gid.y * P.dims.x + gid.x] = clamp(val, 0.0, 1.0);
+}
+
+// ---------- Periodic Industrial Textile Weave Generator (fabric_weave) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_fabric_weave(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let uu = fract1((f32(gid.x) + 0.5) / f32(P.dims.x));
+    let vv = fract1((f32(gid.y) + 0.5) / f32(P.dims.y));
+    let pat = P.dims.w;
+    var period = 4u;
+    if (pat == 0u) { period = 2u; } else if (pat == 2u) { period = 5u; }
+    let nx = f32(((max(P.u_extra.x, period) + period - 1u) / period) * period);
+    let ny = f32(((max(P.u_extra.y, period) + period - 1u) / period) * period);
+    let out_m = P.u_extra.z;
+
+    let gx = uu * nx;
+    let gy = vv * ny;
+    let ix = i32(floor(gx));
+    let iy = i32(floor(gy));
+    let fx = gx - f32(ix);
+    let fy = gy - f32(iy);
+
+    var warp_over = false;
+    if (pat == 0u) { warp_over = ((ix + iy) & 1) == 0; }
+    else if (pat == 1u) { warp_over = rem_i32(ix + iy, 4) < 2; }
+    else if (pat == 2u) { warp_over = rem_i32(ix + iy * 2, 5) == 0; }
+    else if (pat == 4u) { warp_over = rem_i32(ix + iy, 4) < 3; }
+    else { warp_over = (((ix / 2) + (iy / 2)) & 1) == 0; }
+
+    let tw = clamp(clamp(P.p0.x, 0.25, 0.98) * (1.0 - clamp(P.p0.w, 0.0, 0.45)), 0.2, 0.98);
+    let hw = tw * 0.5;
+    let wdx = abs(fx - 0.5) / hw;
+    let wdy = abs(fy - 0.5) / hw;
+    let wp = select(0.0, sqrt(max(1.0 - wdx * wdx, 0.0)), wdx < 1.0);
+    let fp = select(0.0, sqrt(max(1.0 - wdy * wdy, 0.0)), wdy < 1.0);
+
+    let crimp_k = clamp(P.p0.y, 0.05, 1.0);
+    let fy_crest = max(cos((fy - 0.5) * PI), 0.0);
+    let fx_crest = max(cos((fx - 0.5) * PI), 0.0);
+    let wa = select((1.0 - 0.62 * crimp_k) + 0.22 * crimp_k * (1.0 - fy_crest),
+                    (1.0 - 0.48 * crimp_k) + 0.48 * crimp_k * fy_crest, warp_over);
+    let fa = select((1.0 - 0.62 * crimp_k) + 0.22 * crimp_k * (1.0 - fx_crest),
+                    (1.0 - 0.48 * crimp_k) + 0.48 * crimp_k * fx_crest, !warp_over);
+
+    let twist_k = clamp(P.p0.z, 0.0, 0.4);
+    let wf = 1.0 - twist_k * 0.45 * (1.0 - cos(fx * TAU * 6.0 + fy * TAU));
+    let ff = 1.0 - twist_k * 0.45 * (1.0 - cos(fy * TAU * 6.0 + fx * TAU));
+
+    let hw_v = wp * wa * wf * select(0.38, 1.0, warp_over);
+    let hf_v = fp * fa * ff * select(1.0, 0.38, warp_over);
+    let height = clamp(max(hw_v, hf_v), 0.0, 1.0);
+
+    var res = height;
+    if (out_m == 1u) {
+        res = select(0.0, smoothstep(0.0, 0.15, wp), hw_v > hf_v);
+    } else if (out_m == 2u) {
+        res = select(0.0, smoothstep(0.0, 0.15, fp), hf_v > hw_v);
+    } else if (out_m == 3u) {
+        res = clamp(1.0 - height, 0.0, 1.0);
+    }
+    out_s[gid.y * P.dims.x + gid.x] = res;
 }
