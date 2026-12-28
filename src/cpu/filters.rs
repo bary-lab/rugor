@@ -821,6 +821,69 @@ pub fn height_to_thickness(
     })
 }
 
+/// Tangent-space Reoriented Normal Mapping (`rnm`, Barré-Brisebois & Hill 2012), plus `udn` and `whiteout`.
+/// Preserves steep micro-detail curvature over macro normals while guaranteeing unit length & positive +Z hemisphere.
+pub fn normal_blend(base: &ColorBuf, detail: &ColorBuf, strength: f32, mode: &str) -> ColorBuf {
+    let w = base.width;
+    let h = base.height;
+    let st = strength.clamp(0.0, 4.0);
+    let mode_id: u8 = match mode.to_ascii_lowercase().as_str() {
+        "udn" => 1,
+        "whiteout" => 2,
+        _ => 0, // rnm (default)
+    };
+
+    parallel_rows_color(w, h, |x, y| {
+        let idx = (y * w + x) as usize;
+        let pb = base.data[idx];
+        let pd = detail.data[idx];
+
+        let bx = pb[0] * 2.0 - 1.0;
+        let by = pb[1] * 2.0 - 1.0;
+        let bz = (pb[2] * 2.0 - 1.0).max(0.05);
+        let b_inv = 1.0 / (bx * bx + by * by + bz * bz).sqrt().max(1e-6);
+        let n1 = (bx * b_inv, by * b_inv, bz * b_inv);
+
+        let dx = (pd[0] * 2.0 - 1.0) * st;
+        let dy = (pd[1] * 2.0 - 1.0) * st;
+        let dz = (pd[2] * 2.0 - 1.0).max(0.05);
+        let d_inv = 1.0 / (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+        let d = (dx * d_inv, dy * d_inv, dz * d_inv);
+
+        let (rx, ry, rz) = match mode_id {
+            1 => {
+                // UDN
+                (n1.0 + d.0, n1.1 + d.1, n1.2.max(0.10))
+            }
+            2 => {
+                // Whiteout
+                (n1.0 + d.0, n1.1 + d.1, (n1.2 * d.2).max(0.10))
+            }
+            _ => {
+                // Barré-Brisebois & Hill Reoriented Normal Mapping (RNM)
+                let tx = n1.0;
+                let ty = n1.1;
+                let tz = n1.2 + 1.0;
+                let ux = -d.0;
+                let uy = -d.1;
+                let uz = d.2;
+                let k = (tx * ux + ty * uy + tz * uz) / tz.max(1e-4);
+                (tx * k - ux, ty * k - uy, (tz * k - uz).max(0.10))
+            }
+        };
+        let xy_len = (rx * rx + ry * ry).sqrt();
+        let rz_safe = rz.max(xy_len * 0.10).max(0.10);
+
+        let inv_r = 1.0 / (rx * rx + ry * ry + rz_safe * rz_safe).sqrt().max(1e-6);
+        [
+            (rx * inv_r * 0.5 + 0.5).clamp(0.0, 1.0),
+            (ry * inv_r * 0.5 + 0.5).clamp(0.0, 1.0),
+            (rz_safe * inv_r * 0.5 + 0.5).clamp(0.0, 1.0),
+            1.0,
+        ]
+    })
+}
+
 /// Multi-Directional Horizon Bent Normal Baker from Height map.
 /// Computes the normalized average unoccluded sky direction in tangent space (OpenGL +Y or DirectX -Y),
 /// eliminating indirect specular light-leaking in Unreal Engine 5 and Unity HDRP.
@@ -2474,5 +2537,32 @@ mod tests {
         assert!(peak_t < 0.72, "protruding ridge must be thin, got {peak_t}");
         assert!(base_t > 0.95, "flat base slab must stay thick, got {base_t}");
         assert!((th_inv.get_wrap(32, 32) - (1.0 - peak_t)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_normal_blend_rnm_udn_whiteout_unit_length_and_steep_detail() {
+        // Steeply tilted base normal (nx=0.6, ny=0.0, nz=0.8) + detail tilt (nx=0.0, ny=0.6, nz=0.8)
+        let base = ColorBuf::new(16, 16, [0.8, 0.5, 0.9, 1.0]);
+        let flat_detail = ColorBuf::new(16, 16, [0.5, 0.5, 1.0, 1.0]);
+        let steep_detail = ColorBuf::new(16, 16, [0.5, 0.8, 0.9, 1.0]);
+
+        for mode in ["rnm", "udn", "whiteout"] {
+            // Flat detail must return base unchanged!
+            let id_out = normal_blend(&base, &flat_detail, 1.0, mode);
+            let p0 = id_out.data[0];
+            assert!((p0[0] - 0.8).abs() < 1e-3 && (p0[1] - 0.5).abs() < 1e-3 && (p0[2] - 0.9).abs() < 1e-3);
+
+            // Steep detail must remain unit-length, +Z, and preserve both X base & Y detail tilts!
+            let out = normal_blend(&base, &steep_detail, 1.0, mode);
+            for p in &out.data {
+                let nx = p[0] * 2.0 - 1.0;
+                let ny = p[1] * 2.0 - 1.0;
+                let nz = p[2] * 2.0 - 1.0;
+                let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                assert!((len - 1.0).abs() < 1e-4, "mode {mode} non-unit normal: {len}");
+                assert!(nz > 0.05, "mode {mode} inverted Z: {nz}");
+                assert!(nx > 0.35 && ny > 0.35, "mode {mode} lost steep tilt: ({nx}, {ny}, {nz})");
+            }
+        }
     }
 }

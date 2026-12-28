@@ -273,6 +273,7 @@ fn test_export_png_exr_glb_and_preview() {
         html: false,
         mtlx: false,
         usd: false,
+        normal_16bit: false,
     };
     let summary = export_pbr_maps(&maps, &tmp_dir, &opts).unwrap();
     assert!(summary.files.len() >= 15);
@@ -501,6 +502,7 @@ fn test_non_square_trim_sheet_and_extended_pbr_pipeline() {
         html: false,
         mtlx: false,
         usd: false,
+        normal_16bit: false,
     };
     let summary = export_pbr_maps(&maps, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("lacquered_carbon_emissive_emissive.png").exists());
@@ -599,6 +601,7 @@ fn test_image_input_multi_engine_pack_and_html_inspector() {
         html: true,
         mtlx: false,
         usd: false,
+        normal_16bit: false,
     };
     export_pbr_maps(&maps_cpu, &out_all, &opts_all).unwrap();
     assert!(out_all.join("img_pack_test_orm.png").exists());
@@ -627,6 +630,7 @@ fn test_image_input_multi_engine_pack_and_html_inspector() {
         html: false,
         mtlx: false,
         usd: false,
+        normal_16bit: false,
     };
     export_pbr_maps(&maps_cpu, &out_godot, &opts_godot).unwrap();
     assert!(out_godot.join("img_pack_test_orm.png").exists());
@@ -714,6 +718,7 @@ fn test_bent_normal_multi_dir_warp_parity_and_mtlx_export() {
         html: false,
         mtlx: true,
         usd: false,
+        normal_16bit: false,
     };
     export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("vfx_bent_mtlx_bent_normal.png").exists());
@@ -825,6 +830,7 @@ fn test_stochastic_tile_delight_gpu_parity_and_photo_to_pbr() {
         html: true,
         mtlx: true,
         usd: false,
+        normal_16bit: false,
     };
     export_pbr_maps(&maps_cpu, &out_dir, &exp_opts).unwrap();
     assert!(out_dir.join("brick_photo_pbr_sphere.glb").exists());
@@ -963,6 +969,7 @@ fn test_spline_stroke_anisotropy_parity_and_usd_export() {
         html: false,
         mtlx: true,
         usd: true,
+        normal_16bit: false,
     };
     export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("welded_brushed_panel_anisotropy.png").exists());
@@ -1099,6 +1106,7 @@ fn test_height_to_thickness_subsurface_and_cli_inspect() {
         html: false,
         mtlx: true,
         usd: true,
+        normal_16bit: false,
     };
     export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("carved_jade_sss_subsurface.png").exists());
@@ -1131,6 +1139,130 @@ fn test_height_to_thickness_subsurface_and_cli_inspect() {
     let txt_str = std::str::from_utf8(&out_txt.stdout).unwrap();
     assert!(txt_str.contains("DAG Depth:"));
     assert!(txt_str.contains("Op Histogram:"));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_normal_blend_rnm_16bit_normal_and_variants_cli() {
+    let dsl = r#"material "rnm_detail_panel" {
+  res: 128
+  normal_format: opengl
+  seed: 55
+
+  macro_h = tile_gen(pattern=brick, tiles_x=4, tiles_y=8, mortar=0.05, bevel=0.08, rand_height=0.25)
+  micro_h = fbm(mode=simplex, scale=18, octaves=4, gain=0.55)
+  n_macro = height_to_normal(src=macro_h, strength=4.5, kernel=scharr)
+  n_micro = height_to_normal(src=micro_h, strength=2.2, kernel=scharr)
+  n_rnm = normal_blend(base=n_macro, detail=n_micro, strength=0.85, mode=rnm)
+  n_udn = normal_blend(base=n_macro, detail=n_micro, strength=0.85, mode=udn)
+  n_wo = normal_blend(base=n_macro, detail=n_micro, strength=0.85, mode=whiteout)
+  normal = normal_blend(base=n_rnm, detail=n_wo, strength=0.2, mode=rnm)
+  ao = height_to_ao(src=macro_h, radius=0.03, directions=8, steps=6, strength=1.1)
+  albedo = color_ramp(src=macro_h, stops=[0.0:#504842, 0.5:#7d7167, 1.0:#a6988c])
+  roughness = levels(src=micro_h, in_low=0.0, in_high=1.0, out_low=0.35, out_high=0.72)
+  metallic = constant(0.0)
+  height = blend(a=macro_h, b=micro_h, mode=add, opacity=0.12)
+  bn = normal_blend(base=n_udn, detail=n_micro, strength=0.3, mode=rnm)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+    bent_normal: bn
+  }
+}
+"#;
+
+    let g = parse_rgm(dsl).expect("parse rnm_detail_panel");
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).expect("cpu rnm eval");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(
+        audit.passed && audit.score == 100,
+        "RNM normal_blend audit failed: {}/100 {:?}",
+        audit.score,
+        audit.issues
+    );
+    assert!(
+        audit.normal_len_max_err < 0.002,
+        "RNM normal unit length error too large: {}",
+        audit.normal_len_max_err
+    );
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).expect("gpu rnm eval");
+        let n_mae = cpu
+            .normal
+            .data
+            .iter()
+            .zip(gpu.normal.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>()
+            / cpu.normal.data.len() as f32;
+        assert!(n_mae < 0.015, "normal_blend RNM CPU/GPU drift: {n_mae:.5}");
+    }
+
+    // Export 16-bit tangent-space normal PNG and verify bit depth & < 1e-4 roundtrip quantization
+    let tmp_dir = std::env::temp_dir().join("rugor_test_v142_rnm");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let opts = ExportOptions {
+        png: true,
+        exr: false,
+        orm: false,
+        pack: PackTarget::Unreal,
+        glb: false,
+        glb_max_res: 128,
+        html: false,
+        mtlx: false,
+        usd: false,
+        normal_16bit: true,
+    };
+    export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
+    let n16_bytes = fs::read(tmp_dir.join("rnm_detail_panel_normal.png")).unwrap();
+    let n16_dec = rugor::export::png::decode_png(&n16_bytes).unwrap();
+    assert_eq!(n16_dec.bit_depth, 16, "normal PNG must be 16-bit when normal_16bit=true");
+    assert_eq!(n16_dec.color_type, 2, "normal PNG must be RGB");
+    let max_q_err = cpu
+        .normal
+        .data
+        .iter()
+        .zip(n16_dec.rgba.iter())
+        .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs()))
+        .fold(0.0f32, f32::max);
+    assert!(max_q_err < 1e-4, "16-bit normal quantization error too high: {max_q_err:.6}");
+
+    // Test CLI `--variants 2 --normal-16bit` batch synthesis + batch_manifest.json
+    let batch_dir = tmp_dir.join("batch");
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let out = std::process::Command::new(bin)
+        .args([
+            "generate",
+            "--preset",
+            "brushed_titanium",
+            "-r",
+            "64",
+            "--variants",
+            "2",
+            "--normal-16bit",
+            "--no-glb",
+            "-o",
+            batch_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run rugor generate --variants 2");
+    assert!(out.status.success(), "rugor --variants failed: {:?}", out.stderr);
+    let bm_str = fs::read_to_string(batch_dir.join("batch_manifest.json")).unwrap();
+    let bm = parse_json(&bm_str).unwrap();
+    assert_eq!(bm.get("variant_count").unwrap().as_u64(), Some(2));
+    assert_eq!(bm.get("variants").unwrap().as_array().unwrap().len(), 2);
+    let v0_nrm = fs::read(batch_dir.join("variant_0/brushed_titanium_normal.png")).unwrap();
+    let v1_nrm = fs::read(batch_dir.join("variant_1/brushed_titanium_normal.png")).unwrap();
+    assert_eq!(v0_nrm[24], 16);
+    assert_eq!(v1_nrm[24], 16);
+    assert_ne!(v0_nrm, v1_nrm, "variant_0 and variant_1 must differ by seed");
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }

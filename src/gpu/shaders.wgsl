@@ -1684,3 +1684,35 @@ fn op_height_to_thickness(@builtin(global_invocation_id) gid: vec3<u32>) {
     let thick = clamp(1.0 - (thin_sum / f32(dirs)) * str_k, 0.04, 1.0);
     out_s[idx] = select(thick, clamp(1.0 - thick, 0.0, 1.0), inv_flag);
 }
+
+// ---------- Reoriented Normal Mapping (RNM / UDN / Whiteout) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_normal_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let pb = unpack_rgba(in_c0[idx]).xyz;
+    let pd = unpack_rgba(in_c1[idx]).xyz;
+    let st = clamp(P.p0.x, 0.0, 4.0);
+    let mode = P.dims.w;
+
+    let n1 = normalize(vec3<f32>(pb.x * 2.0 - 1.0, pb.y * 2.0 - 1.0, max(pb.z * 2.0 - 1.0, 0.05)));
+    let d = normalize(vec3<f32>((pd.x * 2.0 - 1.0) * st, (pd.y * 2.0 - 1.0) * st, max(pd.z * 2.0 - 1.0, 0.05)));
+
+    var r = vec3<f32>(0.0, 0.0, 1.0);
+    if (mode == 1u) {
+        r = vec3<f32>(n1.x + d.x, n1.y + d.y, max(n1.z, 0.10));
+    } else if (mode == 2u) {
+        r = vec3<f32>(n1.x + d.x, n1.y + d.y, max(n1.z * d.z, 0.10));
+    } else {
+        let t = vec3<f32>(n1.x, n1.y, n1.z + 1.0);
+        let u = vec3<f32>(-d.x, -d.y, d.z);
+        let k = dot(t, u) / max(t.z, 1e-4);
+        let raw_r = t * k - u;
+        r = vec3<f32>(raw_r.x, raw_r.y, max(raw_r.z, 0.10));
+    }
+    let xy_len = length(r.xy);
+    r.z = max(r.z, max(xy_len * 0.10, 0.10));
+    let rn = normalize(r);
+    out_c[idx] = pack_rgba(vec4<f32>(clamp(rn * 0.5 + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+}

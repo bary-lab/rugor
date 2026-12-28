@@ -99,6 +99,19 @@ pub fn encode_gray16(width: u32, height: u32, pixels: &[u16]) -> Vec<u8> {
     encode_png_core(width, height, 16, 0, &raw)
 }
 
+/// Encode 16-bit RGB (3 big-endian u16 channels per pixel) for banding-free tangent-space normal maps!
+pub fn encode_rgb16(width: u32, height: u32, pixels: &[u16]) -> Vec<u8> {
+    let stride = width as usize * 3;
+    let mut raw = Vec::with_capacity((stride * 2 + 1) * height as usize);
+    for row in pixels.chunks_exact(stride).take(height as usize) {
+        raw.push(0); // None filter for high-entropy 16-bit RGB normals
+        for &v in row {
+            raw.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    encode_png_core(width, height, 16, 2, &raw)
+}
+
 /// Decoded PNG image with normalized [0, 1] RGBA f32 samples (raw channel values; apply sRGB->linear as needed).
 #[derive(Debug, Clone)]
 pub struct DecodedPng {
@@ -520,5 +533,34 @@ mod tests {
         // Invalid scanline filter byte (filter=9)
         let bad_filter = encode_png_core(2, 2, 8, 0, &[9, 0, 0, 0, 0, 0]);
         assert!(decode_png(&bad_filter).unwrap_err().contains("invalid PNG scanline filter"));
+    }
+
+    #[test]
+    fn test_png_rgb16_normal_quantization_accuracy_roundtrip() {
+        let (w, h) = (16u32, 8u32);
+        let mut src_f32 = Vec::with_capacity((w * h) as usize);
+        let mut rgb16 = Vec::with_capacity((w * h * 3) as usize);
+        for i in 0..(w * h) as usize {
+            let t = i as f32 / (w * h - 1) as f32;
+            let nx = (t - 0.5) * 0.4;
+            let ny = (t * 3.7).sin() * 0.25;
+            let nz = (1.0 - nx * nx - ny * ny).max(0.01).sqrt();
+            let enc = [nx * 0.5 + 0.5, ny * 0.5 + 0.5, nz * 0.5 + 0.5];
+            src_f32.push(enc);
+            for c in enc {
+                rgb16.push((c.clamp(0.0, 1.0) * 65535.0).round() as u16);
+            }
+        }
+        let png = encode_rgb16(w, h, &rgb16);
+        assert_eq!(png[24], 16, "must be 16-bit PNG");
+        assert_eq!(png[25], 2, "must be RGB color type 2");
+        let dec = decode_png(&png).expect("decode rgb16");
+        assert_eq!((dec.width, dec.height, dec.bit_depth, dec.color_type), (w, h, 16, 2));
+        let max_err = src_f32
+            .iter()
+            .zip(dec.rgba.iter())
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-4, "16-bit normal quantization error must be < 1e-4, got {max_err:.6}");
     }
 }

@@ -158,6 +158,8 @@ impl NodeDef {
                     | "ao"
                     | "curv"
                     | "normal"
+                    | "base"
+                    | "detail"
             ) && let ArgVal::Ident(id) = v
             {
                 refs.push(id.as_str());
@@ -623,6 +625,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "height_to_ao"
             | "height_to_bent_normal"
             | "height_to_thickness"
+            | "normal_blend"
             | "curvature"
             | "weathering"
             | "blend"
@@ -671,6 +674,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("height_to_ao", "pbr", "src, radius, directions, steps, strength, bias"),
         ("height_to_bent_normal", "pbr", "src, radius, directions, steps, strength, bias, format(opengl|directx)"),
         ("height_to_thickness", "pbr", "src, radius, directions, steps, strength, bias, invert (subsurface thickness baker)"),
+        ("normal_blend", "pbr", "base, detail, strength, mode(rnm|udn|whiteout) (Reoriented Normal Mapping)"),
         ("curvature", "pbr", "src, radius, intensity, mode(laplacian|convex|cavity|edge_wear)"),
         ("weathering", "pbr", "kind(moss|rust|water|dust), height, ao, curv, amount, seed"),
         ("blend", "composite", "a, b, mask, opacity, mode(mix|add|sub|mul|screen|overlay|min|max|height_blend|soft_light), contrast"),
@@ -1366,6 +1370,7 @@ mod tests {
         assert!(is_known_op("delight"));
         assert!(is_known_op("spline_stroke"));
         assert!(is_known_op("height_to_thickness"));
-        assert_eq!(all_op_specs().len(), 43);
+        assert!(is_known_op("normal_blend"));
+        assert_eq!(all_op_specs().len(), 44);
     }
 }

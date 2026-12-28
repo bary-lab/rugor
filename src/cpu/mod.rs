@@ -458,6 +458,19 @@ fn eval_node(
                 &src, radius, dirs, steps, strength, bias, inv,
             )))
         }
+        "normal_blend" => {
+            let base = req_node(node, "base", bufs)
+                .or_else(|_| req_node(node, "a", bufs))?
+                .as_color();
+            let detail = req_node(node, "detail", bufs)
+                .or_else(|_| req_node(node, "b", bufs))?
+                .as_color();
+            let strength = node.get_f32("strength", 1.0);
+            let mode = node.get_str("mode", "rnm");
+            Ok(NodeBuf::Color(filters::normal_blend(
+                &base, &detail, strength, mode,
+            )))
+        }
         "height_to_bent_normal" => {
             let src = req_scalar(node, "src", bufs)?;
             let radius = node.get_f32("radius", 0.03);

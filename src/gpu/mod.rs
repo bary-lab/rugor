@@ -1953,6 +1953,64 @@ mod inner {
                 if let Some(t) = t0 { pool.free_s(t); }
                 Ok(out)
             }
+            "normal_blend" => {
+                let base_id = node
+                    .get_ref("base")
+                    .or_else(|| node.get_ref("a"))
+                    .ok_or("normal_blend requires base")?;
+                let det_id = node
+                    .get_ref("detail")
+                    .or_else(|| node.get_ref("b"))
+                    .ok_or("normal_blend requires detail")?;
+                let sb = *slots.get(base_id).ok_or("normal_blend missing base")?;
+                let sd = *slots.get(det_id).ok_or("normal_blend missing detail")?;
+                let (c0, tmp0) = match sb.kind {
+                    SlotKind::Color => (sb.pool_idx, None),
+                    SlotKind::Scalar => {
+                        let c = pool.alloc_c();
+                        dispatches.push(GpuStep::dispatch(DispatchSpec {
+                            entry: "op_scalar_to_color",
+                            params,
+                            in_s0: Some(sb.pool_idx),
+                            in_s1: None,
+                            in_s2: None,
+                            in_c0: None,
+                            in_c1: None,
+                            out_s: None,
+                            out_c: Some(c),
+                        }));
+                        (c, Some(c))
+                    }
+                };
+                let (c1, tmp1) = match sd.kind {
+                    SlotKind::Color => (sd.pool_idx, None),
+                    SlotKind::Scalar => {
+                        let c = pool.alloc_c();
+                        dispatches.push(GpuStep::dispatch(DispatchSpec {
+                            entry: "op_scalar_to_color",
+                            params,
+                            in_s0: Some(sd.pool_idx),
+                            in_s1: None,
+                            in_s2: None,
+                            in_c0: None,
+                            in_c1: None,
+                            out_s: None,
+                            out_c: Some(c),
+                        }));
+                        (c, Some(c))
+                    }
+                };
+                params.p0[0] = node.get_f32("strength", 1.0);
+                params.dims[3] = match node.get_str("mode", "rnm").to_ascii_lowercase().as_str() {
+                    "udn" => 1,
+                    "whiteout" => 2,
+                    _ => 0,
+                };
+                let out = push_c("op_normal_blend", params, None, None, None, Some(c0), Some(c1), pool, dispatches);
+                if let Some(t) = tmp0 { pool.free_c(t); }
+                if let Some(t) = tmp1 { pool.free_c(t); }
+                Ok(out)
+            }
             "curvature" => {
                 let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
                 params.p0[0] = node.get_f32("radius", 0.008);

@@ -224,6 +224,7 @@ fn tool_schemas() -> JsonValue {
                 ("html", "boolean", "Also export zero-CDN interactive HTML5 PBR inspector (*_viewer.html)"),
                 ("mtlx", "boolean", "Also export ASWF MaterialX v1.38 .mtlx XML (OpenPBR + Standard Surface)"),
                 ("usd", "boolean", "Also export OpenUSD #usda 1.0 UsdPreviewSurface material + ShaderBall (.usda)"),
+                ("normal_16bit", "boolean", "Export 16-bit RGB PNG tangent-space normals to eliminate specular banding"),
             ], vec![])),
         ]),
         JsonValue::obj(vec![
@@ -404,6 +405,7 @@ fn dispatch_tool(name: &str, args: &JsonValue) -> Result<JsonValue, String> {
                     html: args.get("html").and_then(|v| v.as_bool()).unwrap_or(false),
                     mtlx: args.get("mtlx").and_then(|v| v.as_bool()).unwrap_or(false),
                     usd: args.get("usd").and_then(|v| v.as_bool()).unwrap_or(false),
+                    normal_16bit: args.get("normal_16bit").and_then(|v| v.as_bool()).unwrap_or(false),
                 };
                 let summary = export_pbr_maps(&maps, &PathBuf::from(dir), &opts)?;
                 export_ms = summary.export_ms;

@@ -48,6 +48,8 @@ COMMON OPTIONS:
   --html                   Export zero-CDN single-file interactive HTML5 PBR inspector
   --mtlx                   Export ASWF MaterialX v1.38 .mtlx XML (OpenPBR + Standard Surface)
   --usd                    Export OpenUSD #usda 1.0 scene + UsdPreviewSurface PBR material (.usda)
+  --normal-16bit           Export 16-bit RGB PNG tangent-space normals (zero specular banding)
+  --variants <N>           (generate) Synthesize N seed variations in one warm GPU session + batch_manifest.json
   --exr                    Export lossless 32-bit float OpenEXR channels
   --no-glb                 Skip Khronos glTF 2.0 .glb material sphere export
   --autofix                (eval) Automatically repair graph & re-verify 100/100 score
@@ -256,7 +258,96 @@ fn run() -> Result<(), String> {
                 html: has_flag(rest, "--html"),
                 mtlx: has_flag(rest, "--mtlx"),
                 usd: has_flag(rest, "--usd"),
+                normal_16bit: has_flag(rest, "--normal-16bit"),
             };
+
+            let variants: u32 = flag_val(rest, "", "--variants")
+                .map(|s| s.parse::<u32>().map_err(|_| format!("invalid --variants '{s}'")))
+                .transpose()?
+                .unwrap_or(1);
+            if !(1..=64).contains(&variants) {
+                return Err("--variants must be between 1 and 64".to_string());
+            }
+
+            if variants > 1 {
+                let t_batch = Instant::now();
+                fs::create_dir_all(&out_dir)
+                    .map_err(|e| format!("create_dir_all failed: {e}"))?;
+                let mut entries: Vec<rugor::json::JsonValue> = Vec::with_capacity(variants as usize);
+                let mut last_backend = String::new();
+                let mut out_w = graph.width;
+                let mut out_h = graph.height;
+                for k in 0..variants {
+                    let mut vg = graph.clone();
+                    vg.seed = graph.seed.wrapping_add(k);
+                    let vdir = out_dir.join(format!("variant_{k}"));
+                    let maps = evaluate_dims(&vg, dims, backend)?;
+                    let audit = audit_pbr_maps(&maps);
+                    let summary = export_pbr_maps(&maps, &vdir, &opts)?;
+                    if has_flag(rest, "--preview") {
+                        let sz: u32 = flag_val(rest, "", "--preview-size")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(512);
+                        let prefix = sanitize_name(&maps.name);
+                        fs::write(
+                            vdir.join(format!("{prefix}_ball.png")),
+                            render_material_ball_png(&maps, sz),
+                        )
+                        .map_err(|e| format!("write preview failed: {e}"))?;
+                    }
+                    last_backend = maps.backend.clone();
+                    out_w = maps.width;
+                    out_h = maps.height_px;
+                    entries.push(rugor::json::JsonValue::obj(vec![
+                        ("variant", rugor::json::JsonValue::u(k as usize)),
+                        ("seed", rugor::json::JsonValue::u(vg.seed as usize)),
+                        ("dir", rugor::json::JsonValue::s(format!("variant_{k}"))),
+                        (
+                            "compute_ms",
+                            rugor::json::JsonValue::n((maps.compute_ms * 100.0).round() / 100.0),
+                        ),
+                        (
+                            "export_ms",
+                            rugor::json::JsonValue::n((summary.export_ms * 100.0).round() / 100.0),
+                        ),
+                        ("score", rugor::json::JsonValue::u(audit.score as usize)),
+                        ("passed", rugor::json::JsonValue::b(audit.passed)),
+                        ("file_count", rugor::json::JsonValue::u(summary.files.len())),
+                    ]));
+                }
+                let total_ms = t_batch.elapsed().as_secs_f64() * 1000.0;
+                let batch_manifest = rugor::json::JsonValue::obj(vec![
+                    ("material", rugor::json::JsonValue::s(graph.name.clone())),
+                    ("width", rugor::json::JsonValue::u(out_w as usize)),
+                    ("height", rugor::json::JsonValue::u(out_h as usize)),
+                    ("base_seed", rugor::json::JsonValue::u(graph.seed as usize)),
+                    ("variant_count", rugor::json::JsonValue::u(variants as usize)),
+                    ("backend", rugor::json::JsonValue::s(last_backend.clone())),
+                    (
+                        "total_ms",
+                        rugor::json::JsonValue::n((total_ms * 100.0).round() / 100.0),
+                    ),
+                    ("variants", rugor::json::JsonValue::arr(entries)),
+                ]);
+                let bm_path = out_dir.join("batch_manifest.json");
+                fs::write(&bm_path, batch_manifest.to_json_pretty())
+                    .map_err(|e| format!("write batch_manifest.json failed: {e}"))?;
+                if has_flag(rest, "--json") {
+                    println!("{}", batch_manifest.to_json_pretty());
+                } else {
+                    println!(
+                        "Generated {} variants of '{}' ({}x{}) via [{}] in {:.2} ms -> {}",
+                        variants,
+                        graph.name,
+                        out_w,
+                        out_h,
+                        last_backend,
+                        total_ms,
+                        bm_path.display()
+                    );
+                }
+                return Ok(());
+            }
 
             let maps = evaluate_dims(&graph, dims, backend)?;
             let audit = audit_pbr_maps(&maps);
@@ -399,6 +490,7 @@ fn run() -> Result<(), String> {
                 html: has_flag(rest, "--html"),
                 mtlx: has_flag(rest, "--mtlx"),
                 usd: has_flag(rest, "--usd"),
+                normal_16bit: has_flag(rest, "--normal-16bit"),
             };
 
             let (graph, maps, audit) = photo_to_pbr(&input_path, &photo_opts, backend)?;

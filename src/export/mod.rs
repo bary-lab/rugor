@@ -61,6 +61,7 @@ pub struct ExportOptions {
     pub html: bool,
     pub mtlx: bool,
     pub usd: bool,
+    pub normal_16bit: bool,
 }
 
 impl Default for ExportOptions {
@@ -75,6 +76,7 @@ impl Default for ExportOptions {
             html: false,
             mtlx: false,
             usd: false,
+            normal_16bit: false,
         }
     }
 }
@@ -119,13 +121,23 @@ pub fn export_pbr_maps(
                     png::encode_rgb8(w, h, &rgb)
                 });
                 let t_nrm = s.spawn(|| {
-                    let mut rgb = Vec::with_capacity(n * 3);
-                    for p in &maps.normal.data {
-                        rgb.push(f32_to_u8(p[0]));
-                        rgb.push(f32_to_u8(p[1]));
-                        rgb.push(f32_to_u8(p[2]));
+                    if opts.normal_16bit {
+                        let mut rgb16 = Vec::with_capacity(n * 3);
+                        for p in &maps.normal.data {
+                            rgb16.push(f32_to_u16(p[0]));
+                            rgb16.push(f32_to_u16(p[1]));
+                            rgb16.push(f32_to_u16(p[2]));
+                        }
+                        png::encode_rgb16(w, h, &rgb16)
+                    } else {
+                        let mut rgb = Vec::with_capacity(n * 3);
+                        for p in &maps.normal.data {
+                            rgb.push(f32_to_u8(p[0]));
+                            rgb.push(f32_to_u8(p[1]));
+                            rgb.push(f32_to_u8(p[2]));
+                        }
+                        png::encode_rgb8(w, h, &rgb)
                     }
-                    png::encode_rgb8(w, h, &rgb)
                 });
                 let t_rgh = s.spawn(|| {
                     let gray: Vec<u8> = maps.roughness.data.iter().map(|&v| f32_to_u8(v)).collect();
@@ -175,14 +187,25 @@ pub fn export_pbr_maps(
                         return Vec::new();
                     }
                     let flip = maps.normal_format == NormalFormat::DirectX;
-                    let mut rgb = Vec::with_capacity(n * 3);
-                    for p in &maps.normal.data {
-                        let g = if flip { 1.0 - p[1] } else { p[1] };
-                        rgb.push(f32_to_u8(p[0]));
-                        rgb.push(f32_to_u8(g));
-                        rgb.push(f32_to_u8(p[2]));
+                    if opts.normal_16bit {
+                        let mut rgb16 = Vec::with_capacity(n * 3);
+                        for p in &maps.normal.data {
+                            let g = if flip { 1.0 - p[1] } else { p[1] };
+                            rgb16.push(f32_to_u16(p[0]));
+                            rgb16.push(f32_to_u16(g));
+                            rgb16.push(f32_to_u16(p[2]));
+                        }
+                        png::encode_rgb16(w, h, &rgb16)
+                    } else {
+                        let mut rgb = Vec::with_capacity(n * 3);
+                        for p in &maps.normal.data {
+                            let g = if flip { 1.0 - p[1] } else { p[1] };
+                            rgb.push(f32_to_u8(p[0]));
+                            rgb.push(f32_to_u8(g));
+                            rgb.push(f32_to_u8(p[2]));
+                        }
+                        png::encode_rgb8(w, h, &rgb)
                     }
-                    png::encode_rgb8(w, h, &rgb)
                 });
                 let t_emi = s.spawn(|| {
                     maps.emissive.as_ref().map(|em| {
@@ -203,13 +226,23 @@ pub fn export_pbr_maps(
                 });
                 let t_bn = s.spawn(|| {
                     maps.bent_normal.as_ref().map(|bn| {
-                        let mut rgb = Vec::with_capacity(n * 3);
-                        for p in &bn.data {
-                            rgb.push(f32_to_u8(p[0]));
-                            rgb.push(f32_to_u8(p[1]));
-                            rgb.push(f32_to_u8(p[2]));
+                        if opts.normal_16bit {
+                            let mut rgb16 = Vec::with_capacity(n * 3);
+                            for p in &bn.data {
+                                rgb16.push(f32_to_u16(p[0]));
+                                rgb16.push(f32_to_u16(p[1]));
+                                rgb16.push(f32_to_u16(p[2]));
+                            }
+                            png::encode_rgb16(w, h, &rgb16)
+                        } else {
+                            let mut rgb = Vec::with_capacity(n * 3);
+                            for p in &bn.data {
+                                rgb.push(f32_to_u8(p[0]));
+                                rgb.push(f32_to_u8(p[1]));
+                                rgb.push(f32_to_u8(p[2]));
+                            }
+                            png::encode_rgb8(w, h, &rgb)
                         }
-                        png::encode_rgb8(w, h, &rgb)
                     })
                 });
                 let t_an = s.spawn(|| {
@@ -410,6 +443,7 @@ pub fn export_pbr_maps(
         ("width", JsonValue::u(w as usize)),
         ("height", JsonValue::u(h as usize)),
         ("normal_format", JsonValue::s(maps.normal_format.as_str())),
+        ("normal_16bit", JsonValue::b(opts.normal_16bit)),
         ("pack_target", JsonValue::s(opts.pack.as_str())),
         ("has_emissive", JsonValue::b(maps.emissive.is_some())),
         ("has_clearcoat", JsonValue::b(maps.clearcoat.is_some())),
