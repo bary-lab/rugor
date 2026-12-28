@@ -20,7 +20,10 @@ use rugor::mix::{
     mix_pbr_materials, pack_material_atlas, MixMaskMode, MixOptions,
 };
 use rugor::photo::{photo_to_pbr, PhotoToPbrOptions};
-use rugor::presets::{find_preset, PRESETS};
+use rugor::presets::{
+    find_preset, match_png_bytes_to_presets, preset_extended_channels, preset_tags, search_presets,
+    PRESETS,
+};
 use rugor::preview::{render_contact_sheet_png, render_material_ball_png, render_tiled_2x2_png};
 use rugor::{evaluate, evaluate_dims, EvalBackend};
 use std::env;
@@ -53,6 +56,8 @@ COMMANDS:
   patch       Semantically patch <node>.<param>=<val> in a .rgm graph
   bench       Per-node profiler (--res 512 [--json]) or multi-res 1K/2K/4K/8K benchmark
   presets     List 40 built-in AAA PBR presets (--dump <id>)
+  search      Search 40 presets by query/tags & --has clearcoat|subsurface|emissive|anisotropy
+  match       Reverse-match reference <photo.png> to Top-K built-in presets (--top 3 --res 64)
   ops         List all 100 periodic procedural ops & params
   fmt         Format & validate .rgm (--optimize, --check, -w/--write)
   ir          Bidirectional lossless JSON Graph IR (<file.rgm>|--preset <id> | --from-ir <f.json> --to-dsl)
@@ -64,6 +69,7 @@ OPTIONS:
   --width/--height <px>    Non-square trim sheets   --backend <auto|gpu|cpu> Execution backend
   --pack <orm|rma|unity|godot|all>                  --normal-format <gl|dx> --normal-16bit
   --mipmaps  --tile-check  --contact-sheet  --exr   --no-glb  --html  --mtlx  --usda/--usd
+  --obj [--mesh-res 64] [--disp-scale 0.08]         (export displaced 3D relief .obj mesh)
   --variants <N>  --tile/--no-tile  --tileable  --autofix  --write-fixed <f>  --write-rgm <f>  --json
 "#,
         env!("CARGO_PKG_VERSION"),
@@ -184,6 +190,15 @@ fn parse_export_options(args: &[String]) -> Result<ExportOptions, String> {
         mipmaps: has_flag(args, "--mipmaps"),
         tile_check: has_flag(args, "--tile-check"),
         contact_sheet: has_flag(args, "--contact-sheet"),
+        obj: has_flag(args, "--obj"),
+        mesh_res: parse_u32_flag(args, "", "--mesh-res")?.unwrap_or(64),
+        disp_scale: flag_val(args, "", "--disp-scale")
+            .map(|s| {
+                s.parse::<f32>()
+                    .map_err(|_| format!("invalid --disp-scale '{s}'"))
+            })
+            .transpose()?
+            .unwrap_or(0.08),
     })
 }
 
@@ -251,6 +266,123 @@ fn run() -> Result<(), String> {
                     g.estimated_tokens(),
                     p.summary
                 );
+            }
+            Ok(())
+        }
+        "search" => {
+            let has_ch = flag_val(rest, "", "--has");
+            let mut query_parts: Vec<&str> = Vec::new();
+            let mut i = 0usize;
+            while i < rest.len() {
+                let a = rest[i].as_str();
+                if a == "--has" {
+                    i += 2;
+                    continue;
+                }
+                if a == "--json" {
+                    i += 1;
+                    continue;
+                }
+                if !a.starts_with('-') {
+                    query_parts.push(a);
+                }
+                i += 1;
+            }
+            let query = query_parts.join(" ");
+            let hits = search_presets(&query, has_ch.as_deref());
+            if has_flag(rest, "--json") {
+                use rugor::json::JsonValue;
+                let arr: Vec<JsonValue> = hits
+                    .iter()
+                    .map(|p| {
+                        JsonValue::obj(vec![
+                            ("id", JsonValue::s(p.id)),
+                            ("category", JsonValue::s(p.category)),
+                            (
+                                "tags",
+                                JsonValue::arr(
+                                    preset_tags(p).into_iter().map(JsonValue::s).collect(),
+                                ),
+                            ),
+                            (
+                                "extended_channels",
+                                JsonValue::arr(
+                                    preset_extended_channels(p)
+                                        .into_iter()
+                                        .map(JsonValue::s)
+                                        .collect(),
+                                ),
+                            ),
+                            ("summary", JsonValue::s(p.summary)),
+                        ])
+                    })
+                    .collect();
+                let obj = JsonValue::obj(vec![
+                    ("query", JsonValue::s(&query)),
+                    ("count", JsonValue::u(arr.len())),
+                    ("presets", JsonValue::arr(arr)),
+                ]);
+                println!("{}", obj.to_json_pretty());
+            } else {
+                for p in hits {
+                    let exts = preset_extended_channels(p);
+                    let ext_s = if exts.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", exts.join(","))
+                    };
+                    println!("{:<28} [{:<8}]{:<22} {}", p.id, p.category, ext_s, p.summary);
+                }
+            }
+            Ok(())
+        }
+        "match" => {
+            let top_k = parse_u32_flag(rest, "", "--top")?.unwrap_or(3) as usize;
+            let res = parse_u32_flag(rest, "-r", "--res")?.unwrap_or(64);
+            let photo_path = flag_val(rest, "-i", "--input").or_else(|| {
+                let mut i = 0usize;
+                while i < rest.len() {
+                    let a = rest[i].as_str();
+                    if matches!(a, "--top" | "-r" | "--res" | "-i" | "--input") {
+                        i += 2;
+                        continue;
+                    }
+                    if !a.starts_with('-') {
+                        return Some(a.to_string());
+                    }
+                    i += 1;
+                }
+                None
+            });
+            let path = photo_path
+                .ok_or_else(|| "usage: rugor match <photo.png> [--top 3] [--res 64] [--json]".to_string())?;
+            let bytes = fs::read(&path).map_err(|e| format!("read '{path}' failed: {e}"))?;
+            let matches = match_png_bytes_to_presets(&bytes, top_k, res)?;
+            if has_flag(rest, "--json") {
+                use rugor::json::JsonValue;
+                let obj = JsonValue::obj(vec![
+                    ("photo", JsonValue::s(&path)),
+                    ("top_k", JsonValue::u(matches.len())),
+                    ("res", JsonValue::u(res.clamp(32, 128) as usize)),
+                    (
+                        "matches",
+                        JsonValue::arr(matches.iter().map(|m| m.to_json()).collect()),
+                    ),
+                ]);
+                println!("{}", obj.to_json_pretty());
+            } else {
+                println!("Top-{} preset matches for '{}' (res={}):", matches.len(), path, res);
+                for (idx, m) in matches.iter().enumerate() {
+                    println!(
+                        "  #{:<2} {:<28} {:>6.2}% (dist={:.4}) [{}] {}",
+                        idx + 1,
+                        m.id,
+                        m.similarity,
+                        m.distance,
+                        m.category,
+                        m.summary
+                    );
+                }
             }
             Ok(())
         }

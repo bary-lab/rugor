@@ -6,6 +6,7 @@ pub mod exr;
 pub mod glb;
 pub mod html;
 pub mod mtlx;
+pub mod obj;
 pub mod png;
 pub mod usd;
 
@@ -524,6 +525,9 @@ pub struct ExportOptions {
     pub mipmaps: bool,
     pub tile_check: bool,
     pub contact_sheet: bool,
+    pub obj: bool,
+    pub mesh_res: u32,
+    pub disp_scale: f32,
 }
 
 impl Default for ExportOptions {
@@ -543,6 +547,9 @@ impl Default for ExportOptions {
             mipmaps: false,
             tile_check: false,
             contact_sheet: false,
+            obj: false,
+            mesh_res: 64,
+            disp_scale: 0.08,
         }
     }
 }
@@ -775,6 +782,14 @@ pub fn export_pbr_maps(
         let usda_str = usd::encode_usda(maps, ext);
         let p = out_dir.join(format!("{prefix}.usda"));
         fs::write(&p, usda_str.as_bytes())
+            .map_err(|e| format!("write {} failed: {e}", p.display()))?;
+        files.push(p);
+    }
+
+    if opts.obj {
+        let obj_str = obj::export_displaced_obj(maps, opts.mesh_res, opts.disp_scale);
+        let p = out_dir.join(format!("{prefix}_relief.obj"));
+        fs::write(&p, obj_str.as_bytes())
             .map_err(|e| format!("write {} failed: {e}", p.display()))?;
         files.push(p);
     }

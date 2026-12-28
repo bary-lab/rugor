@@ -1,9 +1,9 @@
 [package]
 name = "rugor"
-version = "1.4.40"
+version = "1.4.41"
 edition = "2024"
 rust-version = "1.87"
-description = "AI-native 100% safe pure-Rust GPU/WASM procedural 4K/8K PBR & Photo-to-PBR engine — 100 periodic procedural ops, 40 AAA presets, canonical `.rgm` formatter & CSE+DNE rewriter (`rugor fmt --optimize --check -w`), bidirectional lossless JSON Graph IR (`rugor ir`), studio CI quality gate (`rugor validate`), upgraded zero-CDN WebGL2 HTML5 PBR inspector (Split-Wipe, 3 environments, 1x/2x/3x tiling), full extended PBR across glTF 2.0 .glb / OpenUSD #usda 1.0 / MaterialX v1.38 .mtlx, Trim-Sheet Atlas (`rugor atlas`), physical `rugor mix`, tiling audit (`rugor inspect`), CI `rugor batch`, Look-Dev `rugor sweep`, per-node `rugor bench`, Toksvig --mipmaps, --normal-format gl|dx, --pack orm|rma|unity, from-image --tileable, wasm_api, 11-ch PBR & 5-tool MCP."
+description = "AI-native 100% safe pure-Rust GPU/WASM procedural 4K/8K PBR & Photo-to-PBR engine — 100 periodic procedural ops, 40 AAA presets, reverse photo-to-preset matcher (`rugor match`), multi-dimensional preset search (`rugor search`), 3D displaced relief mesh export (`--obj` for Blender/ZBrush/CNC/3D printing), canonical `.rgm` formatter (`rugor fmt --optimize --check -w`), bidirectional lossless JSON Graph IR (`rugor ir`), studio CI gate (`rugor validate`), zero-CDN HTML5 Split-Wipe PBR inspector, full extended PBR across glTF 2.0 .glb / OpenUSD #usda 1.0 / MaterialX v1.38 .mtlx, Trim-Sheet Atlas (`rugor atlas`), physical `rugor mix`, Look-Dev `rugor sweep`, Toksvig --mipmaps, --pack orm|rma|unity, wasm_api & 5-tool MCP."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/bary-lab/rugor"

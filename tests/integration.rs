@@ -278,6 +278,7 @@ fn test_export_png_exr_glb_and_preview() {
         mipmaps: false,
         tile_check: false,
         contact_sheet: false,
+        ..Default::default()
     };
     let summary = export_pbr_maps(&maps, &tmp_dir, &opts).unwrap();
     assert!(summary.files.len() >= 15);
@@ -511,6 +512,7 @@ fn test_non_square_trim_sheet_and_extended_pbr_pipeline() {
         mipmaps: false,
         tile_check: false,
         contact_sheet: false,
+        ..Default::default()
     };
     let summary = export_pbr_maps(&maps, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("lacquered_carbon_emissive_emissive.png").exists());
@@ -614,6 +616,7 @@ fn test_image_input_multi_engine_pack_and_html_inspector() {
         mipmaps: false,
         tile_check: false,
         contact_sheet: false,
+        ..Default::default()
     };
     export_pbr_maps(&maps_cpu, &out_all, &opts_all).unwrap();
     assert!(out_all.join("img_pack_test_orm.png").exists());
@@ -647,6 +650,7 @@ fn test_image_input_multi_engine_pack_and_html_inspector() {
         mipmaps: false,
         tile_check: false,
         contact_sheet: false,
+        ..Default::default()
     };
     export_pbr_maps(&maps_cpu, &out_godot, &opts_godot).unwrap();
     assert!(out_godot.join("img_pack_test_orm.png").exists());
@@ -739,6 +743,7 @@ fn test_bent_normal_multi_dir_warp_parity_and_mtlx_export() {
         mipmaps: false,
         tile_check: false,
         contact_sheet: false,
+        ..Default::default()
     };
     export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("vfx_bent_mtlx_bent_normal.png").exists());
@@ -855,6 +860,7 @@ fn test_stochastic_tile_delight_gpu_parity_and_photo_to_pbr() {
         mipmaps: false,
         tile_check: false,
         contact_sheet: false,
+        ..Default::default()
     };
     export_pbr_maps(&maps_cpu, &out_dir, &exp_opts).unwrap();
     assert!(out_dir.join("brick_photo_pbr_sphere.glb").exists());
@@ -998,6 +1004,7 @@ fn test_spline_stroke_anisotropy_parity_and_usd_export() {
         mipmaps: false,
         tile_check: false,
         contact_sheet: false,
+        ..Default::default()
     };
     export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("welded_brushed_panel_anisotropy.png").exists());
@@ -1139,6 +1146,7 @@ fn test_height_to_thickness_subsurface_and_cli_inspect() {
         mipmaps: false,
         tile_check: false,
         contact_sheet: false,
+        ..Default::default()
     };
     export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
     assert!(tmp_dir.join("carved_jade_sss_subsurface.png").exists());
@@ -1255,6 +1263,7 @@ fn test_normal_blend_rnm_16bit_normal_and_variants_cli() {
         mipmaps: false,
         tile_check: false,
         contact_sheet: false,
+        ..Default::default()
     };
     export_pbr_maps(&cpu, &tmp_dir, &opts).unwrap();
     let n16_bytes = fs::read(tmp_dir.join("rnm_detail_panel_normal.png")).unwrap();
@@ -5629,4 +5638,137 @@ fn test_ir_json_all_arg_variants_stops_curve_color_and_non_square() {
     assert_eq!(m0.albedo.data, m1.albedo.data);
     assert_eq!(m0.normal.data, m1.normal.data);
     assert_eq!(m0.height.data, m1.height.data);
+}
+
+#[test]
+fn test_cli_search_presets_query_has_channel_and_json() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let out = std::process::Command::new(bin)
+        .args(["search", "ceramic", "--has", "clearcoat", "--json"])
+        .output()
+        .expect("run rugor search");
+    assert!(out.status.success(), "rugor search failed: {}", String::from_utf8_lossy(&out.stderr));
+    let j = parse_json(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    let arr = j.get("presets").unwrap().as_array().unwrap();
+    assert!(arr.len() >= 2);
+    assert!(arr.iter().any(|p| p.get("id").unwrap().as_str() == Some("moroccan_zellige_mosaic")));
+
+    let out_txt = std::process::Command::new(bin)
+        .args(["search", "--has", "emissive"])
+        .output()
+        .expect("run rugor search text");
+    assert!(out_txt.status.success());
+    let txt = String::from_utf8_lossy(&out_txt.stdout);
+    assert!(txt.contains("cathedral_stained_glass") && txt.contains("pool_caustics_mosaic"));
+}
+
+#[test]
+fn test_cli_match_photo_png_self_hit_top1_over_98_percent() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp = std::env::temp_dir().join(format!("rugor_match_v1441_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    for preset in ["moroccan_zellige_mosaic", "cyber_pcb_motherboard"] {
+        let pdir = tmp.join(preset);
+        let bld = std::process::Command::new(bin)
+            .args([
+                "build",
+                "--preset",
+                preset,
+                "-r",
+                "64",
+                "--no-glb",
+                "--backend",
+                "cpu",
+                "-o",
+                pdir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("build preset albedo for match");
+        assert!(bld.status.success());
+
+        let alb_png = pdir.join(format!("{preset}_albedo.png"));
+        let m_out = std::process::Command::new(bin)
+            .args([
+                "match",
+                alb_png.to_str().unwrap(),
+                "--top",
+                "3",
+                "--res",
+                "64",
+                "--json",
+            ])
+            .output()
+            .expect("run rugor match");
+        assert!(m_out.status.success(), "rugor match failed: {}", String::from_utf8_lossy(&m_out.stderr));
+        let j = parse_json(&String::from_utf8_lossy(&m_out.stdout)).unwrap();
+        let list = j.get("matches").unwrap().as_array().unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].get("id").unwrap().as_str(), Some(preset), "Top-1 self-hit failed for {preset}: {j:?}");
+        let sim = list[0].get("similarity").unwrap().as_f64().unwrap();
+        assert!(sim > 98.0, "expected >98% self-hit similarity for {preset}, got {sim:.2}%");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_cli_build_obj_relief_mesh_end_to_end_topology_and_normals() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp = std::env::temp_dir().join(format!("rugor_obj_v1441_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let st = std::process::Command::new(bin)
+        .args([
+            "build",
+            "--preset",
+            "weathered_brick",
+            "-r",
+            "64",
+            "--obj",
+            "--mesh-res",
+            "32",
+            "--disp-scale",
+            "0.10",
+            "--no-glb",
+            "--backend",
+            "cpu",
+            "-o",
+            tmp.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run rugor build --obj");
+    assert!(st.status.success(), "CLI --obj failed: {}", String::from_utf8_lossy(&st.stderr));
+
+    let obj = fs::read_to_string(tmp.join("weathered_brick_relief.obj")).expect("read _relief.obj");
+    let expected_v = 33 * 33;
+    let expected_f = 2 * 32 * 32;
+    let mut v_cnt = 0usize;
+    let mut vn_cnt = 0usize;
+    let mut f_cnt = 0usize;
+    let mut max_y = 0.0f32;
+    for line in obj.lines() {
+        if let Some(r) = line.strip_prefix("v ") {
+            let ns: Vec<f32> = r.split_whitespace().map(|s| s.parse().unwrap()).collect();
+            assert_eq!(ns.len(), 3);
+            assert!((0.0..=0.1001).contains(&ns[1]));
+            max_y = max_y.max(ns[1]);
+            v_cnt += 1;
+        } else if let Some(r) = line.strip_prefix("vn ") {
+            let ns: Vec<f32> = r.split_whitespace().map(|s| s.parse().unwrap()).collect();
+            let len = (ns[0] * ns[0] + ns[1] * ns[1] + ns[2] * ns[2]).sqrt();
+            assert!((len - 1.0).abs() < 1e-3);
+            vn_cnt += 1;
+        } else if line.starts_with("f ") {
+            f_cnt += 1;
+        }
+    }
+    assert_eq!(v_cnt, expected_v);
+    assert_eq!(vn_cnt, expected_v);
+    assert_eq!(f_cnt, expected_f);
+    assert!(max_y > 0.05, "relief mesh must exhibit real displacement: max_y={max_y}");
+
+    let _ = fs::remove_dir_all(&tmp);
 }

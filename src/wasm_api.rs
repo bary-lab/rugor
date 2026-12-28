@@ -14,7 +14,7 @@ use crate::dsl::{
 };
 use crate::export::{
     encode_contact_sheet_png, encode_normal_buf_png, encode_normal_png, encode_packed_png,
-    encode_tile_check_2x2_png, glb, mtlx, parse_param_sweep_spec, png, run_param_sweep, usd,
+    encode_tile_check_2x2_png, glb, mtlx, obj, parse_param_sweep_spec, png, run_param_sweep, usd,
     PackFormat,
 };
 use crate::image::{f32_to_u16, f32_to_u8, linear_to_srgb, NormalFormat};
@@ -322,6 +322,59 @@ pub fn export_usda_string(dsl: &str, res: u32) -> Result<String, String> {
     let graph = parse_rgm(dsl)?;
     let maps = evaluate(&graph, Some(res.clamp(64, 2048)), EvalBackend::Auto)?;
     Ok(usd::encode_usda(&maps, "png"))
+}
+
+/// Synthesize a `.rgm` DSL and export its `height` channel as a watertight, smooth-normal
+/// Wavefront `.obj` 3D displaced relief mesh in memory (ready for Blender / ZBrush / CNC / 3D printing).
+pub fn export_displaced_obj_str(
+    dsl: &str,
+    res: u32,
+    mesh_res: u32,
+    disp_scale: f32,
+) -> Result<String, String> {
+    let graph = parse_rgm(dsl)?;
+    let maps = evaluate(&graph, Some(res.clamp(64, 2048)), EvalBackend::Auto)?;
+    Ok(obj::export_displaced_obj(&maps, mesh_res, disp_scale))
+}
+
+/// Search all 40 built-in presets by free-text query and optional `--has` extended PBR channel filter.
+pub fn search_presets_json(query: &str, has_channel: Option<&str>) -> String {
+    let hits = crate::presets::search_presets(query, has_channel);
+    let items: Vec<JsonValue> = hits
+        .into_iter()
+        .map(|p| {
+            let tags = crate::presets::preset_tags(p);
+            let exts = crate::presets::preset_extended_channels(p);
+            JsonValue::obj(vec![
+                ("id", JsonValue::s(p.id)),
+                ("category", JsonValue::s(p.category)),
+                ("tags", JsonValue::arr(tags.into_iter().map(JsonValue::s).collect())),
+                (
+                    "extended_channels",
+                    JsonValue::arr(exts.into_iter().map(JsonValue::s).collect()),
+                ),
+                ("summary", JsonValue::s(p.summary)),
+            ])
+        })
+        .collect();
+    JsonValue::obj(vec![
+        ("query", JsonValue::s(query)),
+        ("count", JsonValue::u(items.len())),
+        ("presets", JsonValue::arr(items)),
+    ])
+    .to_json_pretty()
+}
+
+/// Match raw PNG reference photo bytes against all 40 built-in presets, returning Top-K JSON rankings.
+pub fn match_png_bytes_json(png_bytes: &[u8], top_k: usize, res: u32) -> Result<String, String> {
+    let matches = crate::presets::match_png_bytes_to_presets(png_bytes, top_k, res)?;
+    let arr: Vec<JsonValue> = matches.iter().map(crate::presets::PresetMatch::to_json).collect();
+    Ok(JsonValue::obj(vec![
+        ("top_k", JsonValue::u(arr.len())),
+        ("res", JsonValue::u(res.clamp(32, 128) as usize)),
+        ("matches", JsonValue::arr(arr)),
+    ])
+    .to_json_pretty())
 }
 
 /// Format a `.rgm` DSL string into canonical form (optionally running CSE+DNE optimization first).
@@ -747,5 +800,30 @@ mod tests {
 
         assert!(ir_json_to_dsl("{bad json").is_err());
         assert!(ir_json_to_dsl("{\"version\": 99}").is_err());
+    }
+
+    #[test]
+    fn test_wasm_api_search_match_and_displaced_obj() {
+        let sj = parse_json(&search_presets_json("marble", Some("subsurface"))).unwrap();
+        assert!(sj.get("count").unwrap().as_u64().unwrap() >= 1);
+
+        let dsl = find_preset("weathered_brick").unwrap().dsl;
+        let obj = export_displaced_obj_str(dsl, 64, 16, 0.1).unwrap();
+        assert!(obj.contains("o weathered_brick"));
+        assert!(obj.contains("v ") && obj.contains("vt ") && obj.contains("vn ") && obj.contains("f "));
+
+        let g = parse_rgm(dsl).unwrap();
+        let maps = evaluate(&g, Some(64), EvalBackend::Cpu).unwrap();
+        let mut rgb = Vec::with_capacity(64 * 64 * 3);
+        for px in &maps.albedo.data {
+            rgb.push(f32_to_u8(linear_to_srgb(px[0])));
+            rgb.push(f32_to_u8(linear_to_srgb(px[1])));
+            rgb.push(f32_to_u8(linear_to_srgb(px[2])));
+        }
+        let png_bytes = png::encode_rgb8(64, 64, &rgb);
+        let mj = parse_json(&match_png_bytes_json(&png_bytes, 3, 64).unwrap()).unwrap();
+        let top0 = &mj.get("matches").unwrap().as_array().unwrap()[0];
+        assert_eq!(top0.get("id").unwrap().as_str(), Some("weathered_brick"));
+        assert!(top0.get("similarity").unwrap().as_f64().unwrap() > 98.0);
     }
 }
