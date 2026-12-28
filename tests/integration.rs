@@ -3767,7 +3767,7 @@ fn test_80ops_milestone_swirl_and_emboss_cpu_gpu_parity() {
 
 #[test]
 fn test_preset_29_geodesic_tri_armor_cpu_gpu_parity() {
-    assert_eq!(PRESETS.len(), 30, "expected 30 flagship AAA presets milestone");
+    assert!(PRESETS.len() >= 30, "expected >= 30 flagship AAA presets milestone");
     let p = find_preset("geodesic_tri_armor").expect("preset 29 must exist");
     let g = parse_rgm(p.dsl).unwrap();
     assert!(g.estimated_tokens() < 550, "preset 29 tokens too high: {}", g.estimated_tokens());
@@ -4201,7 +4201,7 @@ material "slope_blur_{mode}" {{
 #[test]
 fn test_84ops_milestone_catalog_and_cli_ops() {
     let specs = rugor::dsl::all_op_specs();
-    assert_eq!(specs.len(), 84, "v1.4.31 must expose exactly 84 periodic procedural ops");
+    assert!(specs.len() >= 84, "v1.4.31+ must expose >= 84 periodic procedural ops");
     for required in ["chevron", "unsharp_mask"] {
         assert!(
             specs.iter().any(|&(op, _, _)| op == required),
@@ -4212,7 +4212,7 @@ fn test_84ops_milestone_catalog_and_cli_ops() {
     let out = std::process::Command::new(bin).arg("ops").output().expect("run rugor ops");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(stdout.lines().filter(|l| !l.trim().is_empty()).count(), 84);
+    assert!(stdout.lines().filter(|l| !l.trim().is_empty()).count() >= 84);
     assert!(stdout.contains("chevron") && stdout.contains("unsharp_mask"));
 }
 
@@ -4296,7 +4296,7 @@ fn test_all_30_presets_catalog_integrity_and_cli_list() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
-    assert_eq!(lines.len(), 30, "`rugor presets` must list all 30 built-in presets");
+    assert_eq!(lines.len(), rugor::presets::PRESETS.len(), "`rugor presets` must list all built-in presets");
 
     for p in rugor::presets::PRESETS {
         assert!(stdout.contains(p.id), "CLI presets missing '{}'", p.id);
@@ -4369,4 +4369,114 @@ material "chevron_sweep" {
     assert_eq!(sw.entries.len(), 2);
     assert_eq!(sw.strip_width, 64 * 2 + 2);
     assert_eq!(sw.strip_height, 64);
+}
+
+#[test]
+fn test_86ops_and_32_presets_milestone_catalog() {
+    let specs = rugor::dsl::all_op_specs();
+    assert_eq!(specs.len(), 86, "v1.4.32 must expose exactly 86 periodic procedural ops");
+    assert_eq!(PRESETS.len(), 32, "v1.4.32 must ship exactly 32 flagship AAA presets");
+    for required in ["diamond_plate", "posterize_smooth"] {
+        assert!(specs.iter().any(|&(op, _, _)| op == required));
+    }
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let out = std::process::Command::new(bin).arg("ops").output().expect("run rugor ops");
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).count(), 86);
+}
+
+#[test]
+fn test_86ops_diamond_plate_and_posterize_smooth_cpu_gpu_parity() {
+    let dsl = r#"
+material "agate_tread_86ops" {
+  res: 128
+  seed: 320
+
+  dp = diamond_plate(scale=6, bars=3, length=0.66, width=0.22, bevel=0.25)
+  bands = fbm(mode=simplex, scale=4, octaves=4, gain=0.5, seed=19)
+  banded_h = posterize_smooth(src=bands, levels=6, softness=0.18)
+  height = blend(a=dp, b=banded_h, mode=mix, opacity=0.35)
+  col_raw = color_ramp(src=bands, stops=[0:#325852, 0.5:#548a78, 1:#8ec4aa])
+  albedo = posterize_smooth(src=col_raw, levels=5, softness=0.15)
+  normal = height_to_normal(src=height, strength=2.8, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.02, directions=8, steps=5, strength=1.0)
+  roughness = levels(src=height, in_low=0.05, in_high=0.95, out_low=0.72, out_high=0.32)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#;
+    let g = parse_rgm(dsl).expect("parse 86ops");
+    let g_rt = parse_rgm(&g.to_dsl()).expect("roundtrip 86ops");
+    let cpu = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu 86ops");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(audit.passed && audit.score == 100, "86ops audit failed: {}/100 {:?}", audit.score, audit.issues);
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g_rt, Some(128), EvalBackend::Gpu).expect("gpu 86ops");
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "86ops height CPU/GPU MAE: {h_mae:.5}");
+        assert!(alb_mae < 0.015, "86ops albedo CPU/GPU MAE: {alb_mae:.5}");
+    } else {
+        let cpu2 = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu determin 86ops");
+        assert_eq!(cpu.height.data, cpu2.height.data);
+    }
+}
+
+#[test]
+fn test_preset_31_french_chevron_walnut_cpu_gpu_parity() {
+    let p = find_preset("french_chevron_walnut").expect("preset #31 missing");
+    let g = parse_rgm(p.dsl).expect("parse preset #31");
+    assert!(g.estimated_tokens() < 600, "preset #31 tokens={}", g.estimated_tokens());
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).expect("cpu preset #31");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(audit.passed && audit.score == 100, "preset #31 CPU audit: {}/100 {:?}", audit.score, audit.issues);
+    assert!(cpu.clearcoat.is_some());
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).expect("gpu preset #31");
+        let g_audit = audit_pbr_maps(&gpu);
+        assert!(g_audit.passed && g_audit.score == 100, "preset #31 GPU audit: {}/100 {:?}", g_audit.score, g_audit.issues);
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "preset #31 height MAE={h_mae:.5}");
+        assert!(alb_mae < 0.015, "preset #31 albedo MAE={alb_mae:.5}");
+    }
+}
+
+#[test]
+fn test_preset_32_industrial_diamond_steel_cpu_gpu_parity() {
+    let p = find_preset("industrial_diamond_steel").expect("preset #32 missing");
+    let g = parse_rgm(p.dsl).expect("parse preset #32");
+    assert!(g.estimated_tokens() < 600, "preset #32 tokens={}", g.estimated_tokens());
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).expect("cpu preset #32");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(audit.passed && audit.score == 100, "preset #32 CPU audit: {}/100 {:?}", audit.score, audit.issues);
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).expect("gpu preset #32");
+        let g_audit = audit_pbr_maps(&gpu);
+        assert!(g_audit.passed && g_audit.score == 100, "preset #32 GPU audit: {}/100 {:?}", g_audit.score, g_audit.issues);
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "preset #32 height MAE={h_mae:.5}");
+        assert!(alb_mae < 0.015, "preset #32 albedo MAE={alb_mae:.5}");
+    }
 }

@@ -594,6 +594,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "scales"
             | "herringbone"
             | "chevron"
+            | "diamond_plate"
             | "knurling"
             | "caustics"
             | "crystal_facets"
@@ -636,6 +637,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "levels"
             | "curve"
             | "quantize"
+            | "posterize_smooth"
             | "bevel"
             | "distance"
             | "halftone"
@@ -683,6 +685,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("scales", "generator", "cols(2..64), rows(2..64), overlap(0..0.8), bevel(0.02..0.8), jitter(0..0.45), out(height|id), seed (overlapping periodic shingles/scales)"),
         ("herringbone", "generator", "scale(1..16), ratio(2..6), grout(0..0.35), bevel(0.01..0.45), out(height|id|orient), seed (periodic herringbone planks/bricks)"),
         ("chevron", "generator", "cols(1..32), rows(1..64), slope(0.1..4), grout(0..0.35), bevel(0.01..0.45), out(height|id|side), seed (French mitered chevron parquet/tiles)"),
+        ("diamond_plate", "generator", "scale(2..32), bars(1|3|5), length(0.15..0.92), width(0.05..0.45), bevel(0.05..0.95) (orthogonal alternating industrial tread steel)"),
         ("hex_tile", "generator", "scale(2..64), grout(0..0.35), bevel(0.01..0.5), out(height|id|dist), seed (exact periodic hexagonal honeycomb tiles)"),
         ("tri_tile", "generator", "scale(2..64), grout(0..0.35), bevel(0.01..0.5), out(height|id|dist), seed (exact periodic equilateral triangular mosaic)"),
         ("knurling", "generator", "cells_x(2..128), cells_y(2..128), mode(diamond|straight), flat_top(0..0.85), bevel(0.02..0.95) (CNC machined knurling)"),
@@ -725,6 +728,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("levels", "filter", "src, in_low, in_high, gamma, out_low, out_high"),
         ("curve", "filter", "src, points([(x:y,...)] cubic Hermite)"),
         ("quantize", "filter", "src, steps(2..256), dither(0..1 Bayer 4x4), softness(0..1)"),
+        ("posterize_smooth", "filter", "src(Scalar|Color), levels(2..64), softness(0..0.5) (anti-aliased Hermite stepped bands)"),
         ("bevel", "filter", "src, distance, smoothness, profile(linear|round|step)"),
         ("distance", "filter", "src, threshold(0..1), max_dist(0.002..1), mode(outside|inside|signed) (exact periodic 2D EDT / JFA)"),
         ("halftone", "filter", "src(optional), cells(2..128), shape(circle|diamond|line), angle(deg), softness(0.005..0.35), density(0..1)"),
@@ -2116,7 +2120,7 @@ mod tests {
     #[test]
     fn test_dsl_70_ops_milestone_registry() {
         let specs = all_op_specs();
-        assert_eq!(specs.len(), 84);
+        assert_eq!(specs.len(), 86);
         let mut names = std::collections::HashSet::new();
         for &(op, _, _) in specs {
             assert!(is_known_op(op), "op '{op}' missing from is_known_op");
@@ -2127,7 +2131,7 @@ mod tests {
     #[test]
     fn test_all_30_presets_parse_valid_dag_zero_dead_nodes_and_unique_ids() {
         let mut ids = std::collections::HashSet::new();
-        assert_eq!(crate::presets::PRESETS.len(), 30);
+        assert_eq!(crate::presets::PRESETS.len(), 32);
         for p in crate::presets::PRESETS {
             assert!(ids.insert(p.id), "duplicate preset id '{}'", p.id);
             let g = parse_rgm(p.dsl).unwrap_or_else(|e| panic!("preset '{}' parse failed: {e}", p.id));

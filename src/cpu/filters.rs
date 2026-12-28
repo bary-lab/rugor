@@ -3782,6 +3782,49 @@ pub fn unsharp_mask(src: &NodeBuf, radius: f32, amount: f32, threshold: f32) -> 
     }
 }
 
+/// Anti-aliased smooth stepped posterization (`posterize_smooth`):
+/// Maps `[0, 1]` onto `levels` stepped bands with C1 Hermite transition width `softness`,
+/// supporting both Scalar and Color buffers.
+#[inline]
+fn posterize_scalar_val(x: f32, levels: f32, softness: f32) -> f32 {
+    let xc = x.clamp(0.0, 1.0);
+    let nm1 = (levels.clamp(2.0, 64.0) - 1.0).max(1.0);
+    let t = xc * nm1;
+    if t >= nm1 {
+        return 1.0;
+    }
+    let s = softness.clamp(0.0, 0.5);
+    if s <= 1e-5 {
+        return (t.round() / nm1).clamp(0.0, 1.0);
+    }
+    let k = t.floor();
+    let f = t - k;
+    let e0 = 0.5 - s;
+    let e1 = 0.5 + s;
+    let q = ((f - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
+    let blend = q * q * (3.0 - 2.0 * q);
+    ((k + blend) / nm1).clamp(0.0, 1.0)
+}
+
+pub fn posterize_smooth(src: &NodeBuf, levels: f32, softness: f32) -> NodeBuf {
+    let lv = levels.clamp(2.0, 64.0);
+    let sf = softness.clamp(0.0, 0.5);
+    match src {
+        NodeBuf::Scalar(s) => NodeBuf::Scalar(parallel_rows_scalar(s.width, s.height, |x, y| {
+            posterize_scalar_val(s.get_wrap(x as i32, y as i32), lv, sf)
+        })),
+        NodeBuf::Color(c) => NodeBuf::Color(parallel_rows_color(c.width, c.height, |x, y| {
+            let p = c.get_wrap(x as i32, y as i32);
+            [
+                posterize_scalar_val(p[0], lv, sf),
+                posterize_scalar_val(p[1], lv, sf),
+                posterize_scalar_val(p[2], lv, sf),
+                1.0,
+            ]
+        })),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5073,5 +5116,55 @@ mod tests {
         let cj = uc.get_wrap((w / 2) as i32, (h / 2) as i32)[0]
             - uc.get_wrap((w / 2 - 1) as i32, (h / 2) as i32)[0];
         assert!(cj > 0.50, "color unsharp_mask must boost RGB edge jump (>0.40): {cj}");
+    }
+
+    #[test]
+    fn test_posterize_smooth_crisp_levels_soft_continuity_scalar_and_color() {
+        let (w, h) = (128u32, 8u32);
+        let mut ramp = ScalarBuf::new(w, h, 0.0);
+        let mut ramp_c = ColorBuf::new(w, h, [0.0, 0.0, 0.0, 1.0]);
+        for y in 0..h {
+            for x in 0..w {
+                let v = x as f32 / (w - 1) as f32;
+                ramp.data[(y * w + x) as usize] = v;
+                ramp_c.data[(y * w + x) as usize] = [v, 1.0 - v, (v * 0.7).clamp(0.0, 1.0), 1.0];
+            }
+        }
+        // Crisp softness=0 with levels=6 must snap strictly onto {0, 0.2, 0.4, 0.6, 0.8, 1.0}
+        let crisp = match posterize_smooth(&NodeBuf::Scalar(ramp.clone()), 6.0, 0.0) {
+            NodeBuf::Scalar(s) => s,
+            _ => unreachable!(),
+        };
+        let mut unique = Vec::new();
+        for &v in &crisp.data[..w as usize] {
+            if !unique.iter().any(|&u: &f32| (u - v).abs() < 1e-4) {
+                unique.push(v);
+            }
+        }
+        assert_eq!(unique.len(), 6, "crisp posterize(levels=6) must yield exact 6 plateaus: {unique:?}");
+
+        // Smooth softness=0.25 must be strictly non-decreasing with smaller max step jump than crisp!
+        let smooth = match posterize_smooth(&NodeBuf::Scalar(ramp), 6.0, 0.25) {
+            NodeBuf::Scalar(s) => s,
+            _ => unreachable!(),
+        };
+        let mut max_jump_crisp = 0.0f32;
+        let mut max_jump_smooth = 0.0f32;
+        for x in 1..w as usize {
+            assert!(smooth.data[x] >= smooth.data[x - 1] - 1e-6, "smooth posterize must remain monotonic");
+            max_jump_crisp = max_jump_crisp.max((crisp.data[x] - crisp.data[x - 1]).abs());
+            max_jump_smooth = max_jump_smooth.max((smooth.data[x] - smooth.data[x - 1]).abs());
+        }
+        assert!(
+            max_jump_smooth < max_jump_crisp * 0.5,
+            "softness=0.25 must dramatically reduce step aliasing jump: smooth={max_jump_smooth} vs crisp={max_jump_crisp}"
+        );
+
+        let col_out = match posterize_smooth(&NodeBuf::Color(ramp_c), 5.0, 0.15) {
+            NodeBuf::Color(c) => c,
+            _ => unreachable!(),
+        };
+        assert!((col_out.data[0][0] - 0.0).abs() < 1e-5 && (col_out.data[0][1] - 1.0).abs() < 1e-5);
+        assert!((col_out.data[(w - 1) as usize][0] - 1.0).abs() < 1e-5);
     }
 }

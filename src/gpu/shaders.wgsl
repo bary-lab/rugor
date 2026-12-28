@@ -3830,3 +3830,84 @@ fn op_unsharp_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
         out_s[idx] = clamp(res, 0.0, 1.0);
     }
 }
+
+// ---------- Industrial Alternating Tread / Diamond Plate (diamond_plate) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_diamond_plate(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let sc = i32(max(clamp(P.u_extra.x, 2u, 32u) / 2u, 1u) * 2u);
+    let uu = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let vv = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let gx = uu * f32(sc);
+    let gy = vv * f32(sc);
+    let cx = i32(floor(gx));
+    let cy = i32(floor(gy));
+    var lx = gx - f32(cx) - 0.5;
+    var ly = gy - f32(cy) - 0.5;
+    if (((cx + cy) & 1) != 0) {
+        let tmp = lx;
+        lx = ly;
+        ly = tmp;
+    }
+
+    var n_bars = 5;
+    if (P.u_extra.y <= 2u) { n_bars = 1; }
+    else if (P.u_extra.y <= 4u) { n_bars = 3; }
+
+    let half_len = clamp(P.p0.x, 0.15, 0.92) * 0.5;
+    let base_hw = clamp(P.p0.y, 0.05, 0.45) * 0.5;
+    let pitch = select(0.72 / f32(n_bars), 0.0, n_bars == 1);
+    let hw = select(min(base_hw * 0.48, pitch * 0.42), base_hw, n_bars == 1);
+    let bev = clamp(P.p0.z, 0.05, 0.95);
+    let ex = abs(lx) / max(half_len, 1e-4);
+
+    var best_h = 0.0;
+    let half_span = 0.5 * f32(n_bars - 1);
+    for (var i = 0; i < n_bars; i = i + 1) {
+        let cy_bar = (f32(i) - half_span) * pitch;
+        let ey = abs(ly - cy_bar) / max(hw, 1e-4);
+        let d = sqrt(ex * ex + ey * ey + 0.65 * ex * ey);
+        if (d < 1.0) {
+            best_h = max(best_h, 1.0 - smoothstep(1.0 - bev, 1.0, d));
+        }
+    }
+    out_s[idx] = clamp(0.18 + 0.82 * best_h, 0.0, 1.0);
+}
+
+// ---------- Anti-Aliased Smooth Posterize (posterize_smooth) ----------
+
+fn posterize_ch(x: f32, lv: f32, sf: f32) -> f32 {
+    let xc = clamp(x, 0.0, 1.0);
+    let nm1 = max(lv - 1.0, 1.0);
+    let t = xc * nm1;
+    if (t >= nm1) { return 1.0; }
+    if (sf <= 1e-5) { return clamp(round(t) / nm1, 0.0, 1.0); }
+    let k = floor(t);
+    let f = t - k;
+    let e0 = 0.5 - sf;
+    let e1 = 0.5 + sf;
+    let q = clamp((f - e0) / max(e1 - e0, 1e-6), 0.0, 1.0);
+    let blend = q * q * (3.0 - 2.0 * q);
+    return clamp((k + blend) / nm1, 0.0, 1.0);
+}
+
+@compute @workgroup_size(16, 16)
+fn op_posterize_smooth(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let lv = clamp(P.p0.x, 2.0, 64.0);
+    let sf = clamp(P.p0.y, 0.0, 0.5);
+    if (P.dims.w == 1u) {
+        let p = unpack_rgba(in_c0[idx]).xyz;
+        out_c[idx] = pack_rgba(vec4<f32>(
+            posterize_ch(p.x, lv, sf),
+            posterize_ch(p.y, lv, sf),
+            posterize_ch(p.z, lv, sf),
+            1.0
+        ));
+    } else {
+        out_s[idx] = posterize_ch(in_s0[idx], lv, sf);
+    }
+}

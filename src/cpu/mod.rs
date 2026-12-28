@@ -545,6 +545,16 @@ fn eval_node(
                 patterns::eval_chevron(u, v, cols, rows, slope, grout, bevel, out_mode, seed)
             })))
         }
+        "diamond_plate" => {
+            let scale = node.get_u32("scale", 6);
+            let bars = node.get_u32("bars", 5);
+            let length = node.get_f32("length", 0.65);
+            let width = node.get_f32("width", 0.22);
+            let bevel = node.get_f32("bevel", 0.25);
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                patterns::eval_diamond_plate(u, v, scale, bars, length, width, bevel)
+            })))
+        }
         "ripple" => {
             let sources = node.get_u32("sources", 4);
             let freq = node.get_f32("freq", 8.0);
@@ -891,6 +901,12 @@ fn eval_node(
             let amount = node.get_f32("amount", 1.2);
             let threshold = node.get_f32("threshold", 0.02);
             Ok(filters::unsharp_mask(src, radius, amount, threshold))
+        }
+        "posterize_smooth" => {
+            let src = req_node(node, "src", bufs)?;
+            let levels = node.get_f32("levels", 6.0);
+            let softness = node.get_f32("softness", 0.15);
+            Ok(filters::posterize_smooth(src, levels, softness))
         }
         "kuwahara" => {
             let src = req_node(node, "src", bufs)?;

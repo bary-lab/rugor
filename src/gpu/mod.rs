@@ -3230,6 +3230,31 @@ mod inner {
                 };
                 Ok(out)
             }
+            "diamond_plate" => {
+                params.u_extra[0] = node.get_u32("scale", 6);
+                params.u_extra[1] = node.get_u32("bars", 5);
+                params.p0[0] = node.get_f32("length", 0.65);
+                params.p0[1] = node.get_f32("width", 0.22);
+                params.p0[2] = node.get_f32("bevel", 0.25);
+                Ok(push_s("op_diamond_plate", params, None, None, None, None, pool, dispatches))
+            }
+            "posterize_smooth" => {
+                let src_id = node.get_ref("src").ok_or("posterize_smooth requires src")?;
+                let src = *slots.get(src_id).ok_or("posterize_smooth missing src")?;
+                params.p0[0] = node.get_f32("levels", 6.0);
+                params.p0[1] = node.get_f32("softness", 0.15);
+                let out = match src.kind {
+                    SlotKind::Scalar => {
+                        params.dims[3] = 0;
+                        push_s("op_posterize_smooth", params, Some(src.pool_idx), None, None, None, pool, dispatches)
+                    }
+                    SlotKind::Color => {
+                        params.dims[3] = 1;
+                        push_c("op_posterize_smooth", params, None, None, None, Some(src.pool_idx), None, pool, dispatches)
+                    }
+                };
+                Ok(out)
+            }
             "dust_accumulate" => {
                 let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
                 params.p0[0] = node.get_f32("azimuth", 90.0);

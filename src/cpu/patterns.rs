@@ -2289,6 +2289,70 @@ pub fn eval_chevron(
     (prof * rand_h).clamp(0.0, 1.0)
 }
 
+/// Industrial alternating orthogonal tread / diamond plate (`diamond_plate`):
+/// Uses an even checkerboard cell count `sc` so alternating 0°/90° tread clusters wrap seamlessly
+/// across all 4 torus seams. Supports `bars = 1 | 3 | 5` willow-leaf raised beveled lugs.
+#[inline]
+pub fn eval_diamond_plate(
+    u: f32,
+    v: f32,
+    scale: u32,
+    bars: u32,
+    length: f32,
+    width: f32,
+    bevel: f32,
+) -> f32 {
+    let sc = ((scale.clamp(2, 32) / 2).max(1) * 2) as i32;
+    let uu = u.rem_euclid(1.0);
+    let vv = v.rem_euclid(1.0);
+    let gx = uu * sc as f32;
+    let gy = vv * sc as f32;
+    let cx = gx.floor() as i32;
+    let cy = gy.floor() as i32;
+    let mut lx = gx - cx as f32 - 0.5;
+    let mut ly = gy - cy as f32 - 0.5;
+    if ((cx + cy) & 1) != 0 {
+        std::mem::swap(&mut lx, &mut ly);
+    }
+
+    let n_bars: i32 = match bars {
+        0..=2 => 1,
+        3 | 4 => 3,
+        _ => 5,
+    };
+    let half_len = length.clamp(0.15, 0.92) * 0.5;
+    let base_hw = width.clamp(0.05, 0.45) * 0.5;
+    let pitch = if n_bars == 1 {
+        0.0
+    } else {
+        0.72 / n_bars as f32
+    };
+    let hw = if n_bars == 1 {
+        base_hw
+    } else {
+        (base_hw * 0.48).min(pitch * 0.42)
+    };
+    let bev = bevel.clamp(0.05, 0.95);
+    let px = lx.abs();
+    let ex = px / half_len.max(1e-4);
+
+    let mut best_h = 0.0_f32;
+    let half_span = 0.5 * (n_bars - 1) as f32;
+    for i in 0..n_bars {
+        let cy_bar = (i as f32 - half_span) * pitch;
+        let py = (ly - cy_bar).abs();
+        let ey = py / hw.max(1e-4);
+        let d = (ex * ex + ey * ey + 0.65 * ex * ey).sqrt();
+        if d < 1.0 {
+            let h_bar = 1.0 - smoothstep(1.0 - bev, 1.0, d);
+            if h_bar > best_h {
+                best_h = h_bar;
+            }
+        }
+    }
+    (0.18 + 0.82 * best_h).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3044,5 +3108,31 @@ mod tests {
             }
         }
         assert_eq!(right_cnt * 2, total, "chevron side mask must be exact 50%/50%: {right_cnt}/{total}");
+    }
+
+    #[test]
+    fn test_diamond_plate_1_3_5_bars_periodic_and_orthogonal_parity() {
+        for bars in [1u32, 3, 5] {
+            for i in 0..32 {
+                let t = (i as f32 + 0.5) / 32.0;
+                let u0 = eval_diamond_plate(0.0, t, 6, bars, 0.65, 0.22, 0.25);
+                let u1 = eval_diamond_plate(1.0, t, 6, bars, 0.65, 0.22, 0.25);
+                let v0 = eval_diamond_plate(t, 0.0, 6, bars, 0.65, 0.22, 0.25);
+                let v1 = eval_diamond_plate(t, 1.0, 6, bars, 0.65, 0.22, 0.25);
+                assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+                assert!((u0 - u1).abs() < 1e-5, "diamond_plate(bars={bars}) u seam: {u0} vs {u1}");
+                assert!((v0 - v1).abs() < 1e-5, "diamond_plate(bars={bars}) v seam: {v0} vs {v1}");
+            }
+        }
+        // Center of cell (0,0) must sit on a raised lug crest (~1.0); cell corner must be base plate (0.18)
+        let crest = eval_diamond_plate(0.5 / 6.0, 0.5 / 6.0, 6, 5, 0.65, 0.22, 0.25);
+        let base = eval_diamond_plate(0.0, 0.0, 6, 5, 0.65, 0.22, 0.25);
+        assert!(crest > 0.95, "lug crest expected ~1.0, got {crest}");
+        assert!((base - 0.18).abs() < 1e-4, "base plate expected 0.18, got {base}");
+        // Single-bar cell (0,0) is horizontal; adjacent cell (1,0) is vertical (90 deg rotated)
+        let c0_horiz = eval_diamond_plate((0.5 + 0.25) / 4.0, 0.5 / 4.0, 4, 1, 0.72, 0.20, 0.20);
+        let c1_horiz = eval_diamond_plate((1.5 + 0.25) / 4.0, 0.5 / 4.0, 4, 1, 0.72, 0.20, 0.20);
+        let c1_vert = eval_diamond_plate(1.5 / 4.0, (0.5 + 0.25) / 4.0, 4, 1, 0.72, 0.20, 0.20);
+        assert!(c0_horiz > 0.5 && c1_vert > 0.5 && c1_horiz < 0.25, "adjacent cells must alternate 0/90 deg");
     }
 }

@@ -1168,6 +1168,91 @@ ao: ao
 }
 "#,
     },
+    PresetInfo {
+        id: "french_chevron_walnut",
+        category: "wood",
+        summary: "Luxury French mitered chevron walnut parquet uniting chevron(height|id|side), dual-axis annual-ring wood_grain, unsharp_mask crisp walnut pore sharpening, and satin clearcoat lacquer.",
+        dsl: r#"material "french_chevron_walnut" {
+res: 1024
+normal_format: opengl
+seed: 3132
+ch_h = chevron(cols=3, rows=6, slope=1.0, grout=0.03, bevel=0.1, out=height, seed=31)
+ch_id = chevron(cols=3, rows=6, slope=1.0, grout=0.03, bevel=0.1, out=id, seed=31)
+ch_side = chevron(cols=3, rows=6, slope=1.0, grout=0.03, bevel=0.1, out=side, seed=31)
+wg_a = wood_grain(rings=14, distortion=0.42, knots=2, fiber_scale=38, seed=11)
+wg_b = transform(src=wg_a, offset_x=0.37, offset_y=0.23, tile_x=1, tile_y=1, rot_90=1)
+wg_dir = blend(a=wg_a, b=wg_b, mask=ch_side, mode=mix)
+wg_crisp = unsharp_mask(src=wg_dir, radius=2.5, amount=1.35, threshold=0.015)
+h_raw = blend(a=ch_h, b=wg_crisp, mode=overlay, opacity=0.2)
+height = unsharp_mask(src=h_raw, radius=2.0, amount=0.8, threshold=0.02)
+wood_a = color_ramp(src=wg_crisp, stops=[0.0:#4c3120, 0.5:#6e4931, 1.0:#8f6445])
+plank_tint = color_ramp(src=ch_id, stops=[0.0:#c8b8a8, 1.0:#f2e6d8])
+wood_tinted = blend(a=wood_a, b=plank_tint, mode=mul, opacity=0.42)
+grout_col = color(#362418)
+grout_m = histogram_scan(src=ch_h, position=0.16, contrast=0.85, invert=1)
+albedo = blend(a=wood_tinted, b=grout_col, mask=grout_m, mode=mix)
+normal = height_to_normal(src=height, strength=2.8, kernel=scharr)
+ao = height_to_ao(src=height, radius=0.022, directions=10, steps=6, strength=1.1)
+r_wood = levels(src=wg_crisp, in_low=0.0, in_high=1.0, out_low=0.46, out_high=0.26)
+r_grout = constant(0.76)
+roughness = blend(a=r_wood, b=r_grout, mask=grout_m, mode=mix)
+metallic = constant(0.0)
+cc_wood = constant(0.58)
+cc_grout = constant(0.12)
+clearcoat = blend(a=cc_wood, b=cc_grout, mask=grout_m, mode=mix)
+output {
+albedo: albedo
+normal: normal
+roughness: roughness
+metallic: metallic
+height: height
+ao: ao
+clearcoat: clearcoat
+}
+}
+"#,
+    },
+    PresetInfo {
+        id: "industrial_diamond_steel",
+        category: "metal",
+        summary: "Heavy-duty 5-bar industrial diamond tread steel uniting alternating orthogonal diamond_plate lugs, curvature_ms foot-polished bright crests, micro-scratches, and recessed dust_accumulate grime.",
+        dsl: r#"material "industrial_diamond_steel" {
+res: 1024
+normal_format: opengl
+seed: 3232
+tread = diamond_plate(scale=6, bars=5, length=0.68, width=0.22, bevel=0.25)
+grain = fbm(mode=simplex, scale=28, octaves=4, gain=0.52, seed=52)
+wear_sc = scratches(count=64, length=0.24, width=0.004, angle=25, jitter=0.7, curvature=0.25, seed=71)
+h1 = blend(a=tread, b=grain, mode=overlay, opacity=0.08)
+height = blend(a=h1, b=wear_sc, mode=sub, opacity=0.07)
+crests = curvature_ms(src=tread, radius=0.012, strength=2.0, mode=convex)
+grime = dust_accumulate(src=tread, azimuth=90, tilt=0.45, contrast=2.2, crevice_bias=0.72)
+steel_base = color_ramp(src=grain, stops=[0.0:#b2bac2, 0.5:#c4ccd4, 1.0:#d6dee6])
+steel_bright = color(#e8edf2)
+steel_worn = blend(a=steel_base, b=steel_bright, mask=crests, mode=mix, opacity=0.58)
+grime_col = color(#5a534a)
+albedo = blend(a=steel_worn, b=grime_col, mask=grime, mode=mix, opacity=0.42)
+normal = height_to_normal(src=height, strength=3.6, kernel=scharr)
+ao = height_to_ao(src=height, radius=0.024, directions=10, steps=6, strength=1.15)
+r_steel = levels(src=grain, in_low=0.0, in_high=1.0, out_low=0.46, out_high=0.32)
+r_crest = constant(0.18)
+r_worn = blend(a=r_steel, b=r_crest, mask=crests, mode=mix, opacity=0.65)
+r_grime = constant(0.84)
+roughness = blend(a=r_worn, b=r_grime, mask=grime, mode=mix, opacity=0.55)
+m_steel = constant(0.95)
+m_grime = constant(0.18)
+metallic = blend(a=m_steel, b=m_grime, mask=grime, mode=mix, opacity=0.65)
+output {
+albedo: albedo
+normal: normal
+roughness: roughness
+metallic: metallic
+height: height
+ao: ao
+}
+}
+"#,
+    },
 ];
 
 pub fn find_preset(name: &str) -> Option<&'static PresetInfo> {

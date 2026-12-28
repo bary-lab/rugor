@@ -49,8 +49,8 @@ COMMANDS:
   preview     Cook-Torrance GGX raytraced material ball + 2x2 tiled & contact sheets
   patch       Semantically patch <node>.<param>=<val> in a .rgm graph
   bench       Per-node profiler (--res 512 [--json]) or multi-res 1K/2K/4K/8K benchmark
-  presets     List 30 built-in AAA PBR presets (--dump <id>)
-  ops         List all 84 periodic procedural ops & params
+  presets     List 32 built-in AAA PBR presets (--dump <id>)
+  ops         List all 86 periodic procedural ops & params
   fmt         Format and validate a .rgm file
   mcp         Start Slim 5-tool MCP JSON-RPC 2.0 stdio server
 
