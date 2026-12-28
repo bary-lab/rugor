@@ -1951,3 +1951,134 @@ fn test_cli_inspect_histogram_quantiles_and_clipping_warnings() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_pack_orm_rma_unity_cli_and_exact_channel_verification() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp_dir = std::env::temp_dir().join("rugor_test_v1411_pack");
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    // Run CLI `rugor build --preset walnut_parquet_wood -r 64 --pack orm,rma,unity --no-glb`
+    let out = std::process::Command::new(bin)
+        .args([
+            "build",
+            "--preset",
+            "walnut_parquet_wood",
+            "-r",
+            "64",
+            "--pack",
+            "orm,rma,unity",
+            "--no-glb",
+            "--backend",
+            "cpu",
+            "-o",
+            tmp_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run rugor build --pack orm,rma,unity");
+    assert!(
+        out.status.success(),
+        "rugor build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Verify both standard packed_*.png names and prefix-scoped names exist!
+    let p_orm = tmp_dir.join("packed_orm.png");
+    let p_rma = tmp_dir.join("packed_rma.png");
+    let p_unity = tmp_dir.join("packed_maskmap.png");
+    assert!(p_orm.exists() && tmp_dir.join("walnut_parquet_wood_orm.png").exists());
+    assert!(p_rma.exists() && tmp_dir.join("walnut_parquet_wood_rma.png").exists());
+    assert!(p_unity.exists() && tmp_dir.join("walnut_parquet_wood_maskmap.png").exists());
+
+    // Decode exported single channels & packed textures and verify 0-error per-pixel correspondence!
+    let dec_ao = rugor::export::png::decode_png(&fs::read(tmp_dir.join("walnut_parquet_wood_ao.png")).unwrap()).unwrap();
+    let dec_rgh = rugor::export::png::decode_png(&fs::read(tmp_dir.join("walnut_parquet_wood_roughness.png")).unwrap()).unwrap();
+    let dec_met = rugor::export::png::decode_png(&fs::read(tmp_dir.join("walnut_parquet_wood_metallic.png")).unwrap()).unwrap();
+    let dec_orm = rugor::export::png::decode_png(&fs::read(&p_orm).unwrap()).unwrap();
+    let dec_rma = rugor::export::png::decode_png(&fs::read(&p_rma).unwrap()).unwrap();
+    let dec_uni = rugor::export::png::decode_png(&fs::read(&p_unity).unwrap()).unwrap();
+
+    for i in 0..dec_orm.rgba.len() {
+        let ao_u = (dec_ao.rgba[i][0] * 255.0).round() as i32;
+        let rgh_u = (dec_rgh.rgba[i][0] * 255.0).round() as i32;
+        let met_u = (dec_met.rgba[i][0] * 255.0).round() as i32;
+
+        // ORM: R=AO, G=Roughness, B=Metallic
+        assert_eq!((dec_orm.rgba[i][0] * 255.0).round() as i32, ao_u);
+        assert_eq!((dec_orm.rgba[i][1] * 255.0).round() as i32, rgh_u);
+        assert_eq!((dec_orm.rgba[i][2] * 255.0).round() as i32, met_u);
+
+        // RMA: R=Roughness, G=Metallic, B=AO
+        assert_eq!((dec_rma.rgba[i][0] * 255.0).round() as i32, rgh_u);
+        assert_eq!((dec_rma.rgba[i][1] * 255.0).round() as i32, met_u);
+        assert_eq!((dec_rma.rgba[i][2] * 255.0).round() as i32, ao_u);
+
+        // Unity MaskMap: R=Metallic, G=AO, A=Smoothness (1.0 - Roughness)
+        assert_eq!((dec_uni.rgba[i][0] * 255.0).round() as i32, met_u);
+        assert_eq!((dec_uni.rgba[i][1] * 255.0).round() as i32, ao_u);
+        assert_eq!((dec_uni.rgba[i][3] * 255.0).round() as i32, 255 - rgh_u);
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_presets_14_walnut_and_15_denim_cpu_gpu_parity() {
+    assert!(PRESETS.len() >= 15);
+    for id in ["walnut_parquet_wood", "denim_twill_fabric"] {
+        let preset = find_preset(id).unwrap_or_else(|| panic!("missing preset {id}"));
+        let g = parse_rgm(preset.dsl).unwrap_or_else(|e| panic!("parse {id} failed: {e}"));
+        assert!(
+            g.estimated_tokens() < 650,
+            "{id} exceeded 650 token budget: {}",
+            g.estimated_tokens()
+        );
+
+        let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).expect("cpu eval");
+        let audit_cpu = audit_pbr_maps(&cpu);
+        assert!(
+            audit_cpu.passed && audit_cpu.score == 100,
+            "{id} CPU audit failed: {}/100 {:?}",
+            audit_cpu.score,
+            audit_cpu.issues
+        );
+
+        if rugor::gpu::is_available() {
+            let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).expect("gpu eval");
+            let audit_gpu = audit_pbr_maps(&gpu);
+            assert!(
+                audit_gpu.passed && audit_gpu.score == 100,
+                "{id} GPU audit failed: {}/100 {:?}",
+                audit_gpu.score,
+                audit_gpu.issues
+            );
+            let h_mae = cpu
+                .height
+                .data
+                .iter()
+                .zip(gpu.height.data.iter())
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f32>()
+                / cpu.height.data.len() as f32;
+            let alb_mae = cpu
+                .albedo
+                .data
+                .iter()
+                .zip(gpu.albedo.data.iter())
+                .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+                .sum::<f32>()
+                / cpu.albedo.data.len() as f32;
+            let rgh_mae = cpu
+                .roughness
+                .data
+                .iter()
+                .zip(gpu.roughness.data.iter())
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f32>()
+                / cpu.roughness.data.len() as f32;
+            assert!(h_mae < 0.015, "{id} CPU/GPU height drift: {h_mae:.5}");
+            assert!(alb_mae < 0.015, "{id} CPU/GPU albedo drift: {alb_mae:.5}");
+            assert!(rgh_mae < 0.015, "{id} CPU/GPU roughness drift: {rgh_mae:.5}");
+        }
+    }
+}

@@ -23,7 +23,7 @@ USAGE:
   rugor <COMMAND> [OPTIONS]
 
 COMMANDS:
-  generate    Evaluate .rgm or --preset and export 6-to-9-ch PBR maps (PNG/EXR/ORM/.glb/.mtlx)
+  generate    Evaluate .rgm or --preset and export PBR maps (alias: build; PNG/EXR/ORM/RMA/MaskMap/.glb/.mtlx/.usda)
   from-image  Convert ANY PNG photo into seamless 4K PBR maps + .glb/.mtlx/.html (Deliot-Heitz + delight)
   eval        Run deterministic PBR physics & seamless-MSE audit (with optional --autofix)
   inspect     Static DAG diagnostics (depth, op histogram, tokens, channels, est. CPU/GPU RAM)
@@ -44,7 +44,7 @@ COMMON OPTIONS:
   --width <px>             Explicit output width (64..8192, for non-square trim sheets)
   --height <px>            Explicit output height (64..8192, for non-square trim sheets)
   --backend <auto|gpu|cpu> Execution backend (default: auto)
-  --pack <engine>          Channel packing preset: unreal (ORM), unity (MaskMap), godot, all
+  --pack <preset[,...]>    Channel packing: orm (Unreal/glTF), rma, unity (MaskMap), godot, all (comma multi-select)
   --tile / --no-tile       (from-image) Enable/disable Deliot-Heitz hex stochastic tiling (default on)
   --html                   Export zero-CDN single-file interactive HTML5 PBR inspector
   --mtlx                   Export ASWF MaterialX v1.38 .mtlx XML (OpenPBR + Standard Surface)
@@ -459,7 +459,7 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
-        "generate" => {
+        "generate" | "gen" | "build" => {
             let graph = load_graph(rest)?;
             let dims = parse_dims_flags(rest, &graph)?;
             let backend = flag_val(rest, "", "--backend")

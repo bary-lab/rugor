@@ -9,9 +9,9 @@ pub mod mtlx;
 pub mod png;
 pub mod usd;
 
+use crate::image::{f32_to_u8, PbrMaps};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::image::{f32_to_u16, f32_to_u8, linear_to_srgb, NormalFormat};
-use crate::image::PbrMaps;
+use crate::image::{f32_to_u16, linear_to_srgb, NormalFormat};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::json::JsonValue;
 #[cfg(not(target_arch = "wasm32"))]
@@ -20,38 +20,187 @@ use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
+/// Single channel-packed texture format for real-time game engines (pure in-memory, `wasm32`-ready).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackFormat {
+    /// glTF 2.0 / Unreal Engine ORM (RGB: R=AO, G=Roughness, B=Metallic)
+    Orm,
+    /// DCC / UE RMA variant (RGB: R=Roughness, G=Metallic, B=AO)
+    Rma,
+    /// Unity URP/HDRP MaskMap (RGBA: R=Metallic, G=AO, B=Height/Detail, A=Smoothness = 1-Roughness)
+    Unity,
+}
+
+impl PackFormat {
+    pub fn from_str_name(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "orm" | "unreal" | "ue" | "ue5" => Ok(PackFormat::Orm),
+            "rma" => Ok(PackFormat::Rma),
+            "unity" | "hdrp" | "urp" | "maskmap" => Ok(PackFormat::Unity),
+            other => Err(format!(
+                "unknown pack format '{other}' (expected orm|rma|unity)"
+            )),
+        }
+    }
+
+    pub fn filename(self) -> &'static str {
+        match self {
+            PackFormat::Orm => "packed_orm.png",
+            PackFormat::Rma => "packed_rma.png",
+            PackFormat::Unity => "packed_maskmap.png",
+        }
+    }
+}
+
+/// Encode glTF 2.0 / Unreal Engine ORM PNG in memory: `R=AO, G=Roughness, B=Metallic`.
+pub fn encode_packed_orm_png(maps: &PbrMaps) -> Vec<u8> {
+    let n = (maps.width as usize) * (maps.height_px as usize);
+    let mut rgb = Vec::with_capacity(n * 3);
+    for i in 0..n {
+        rgb.push(f32_to_u8(maps.ao.data[i]));
+        rgb.push(f32_to_u8(maps.roughness.data[i]));
+        rgb.push(f32_to_u8(maps.metallic.data[i]));
+    }
+    png::encode_rgb8(maps.width, maps.height_px, &rgb)
+}
+
+/// Encode DCC / UE RMA PNG in memory: `R=Roughness, G=Metallic, B=AO`.
+pub fn encode_packed_rma_png(maps: &PbrMaps) -> Vec<u8> {
+    let n = (maps.width as usize) * (maps.height_px as usize);
+    let mut rgb = Vec::with_capacity(n * 3);
+    for i in 0..n {
+        rgb.push(f32_to_u8(maps.roughness.data[i]));
+        rgb.push(f32_to_u8(maps.metallic.data[i]));
+        rgb.push(f32_to_u8(maps.ao.data[i]));
+    }
+    png::encode_rgb8(maps.width, maps.height_px, &rgb)
+}
+
+/// Encode Unity URP/HDRP MaskMap RGBA PNG in memory:
+/// `R=Metallic, G=AO, B=Height/Detail, A=Smoothness (1.0 - Roughness)`.
+pub fn encode_packed_unity_maskmap_png(maps: &PbrMaps) -> Vec<u8> {
+    let n = (maps.width as usize) * (maps.height_px as usize);
+    let mut rgba = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        rgba.push(f32_to_u8(maps.metallic.data[i]));
+        rgba.push(f32_to_u8(maps.ao.data[i]));
+        rgba.push(f32_to_u8(maps.height.data[i]));
+        rgba.push(f32_to_u8(1.0 - maps.roughness.data[i]));
+    }
+    png::encode_rgba8(maps.width, maps.height_px, &rgba)
+}
+
+/// Encode any real-time engine channel-packed PNG in memory.
+pub fn encode_packed_png(maps: &PbrMaps, format: PackFormat) -> Vec<u8> {
+    match format {
+        PackFormat::Orm => encode_packed_orm_png(maps),
+        PackFormat::Rma => encode_packed_rma_png(maps),
+        PackFormat::Unity => encode_packed_unity_maskmap_png(maps),
+    }
+}
+
+const PACK_BIT_ORM: u8 = 1 << 0;
+const PACK_BIT_RMA: u8 = 1 << 1;
+const PACK_BIT_UNITY: u8 = 1 << 2;
+const PACK_BIT_GODOT_GL: u8 = 1 << 3;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackTarget {
     /// Unreal Engine / glTF ORM (RGB: R=AO, G=Roughness, B=Metallic)
     Unreal,
+    /// DCC / UE RMA (RGB: R=Roughness, G=Metallic, B=AO)
+    Rma,
     /// Unity HDRP/URP MaskMap (RGBA: R=Metallic, G=AO, B=Detail/Height, A=Smoothness = 1-Roughness)
     Unity,
     /// Godot 4 (ORM + guaranteed OpenGL +Y normal map)
     Godot,
-    /// Export both ORM and Unity MaskMap
+    /// Export ORM + RMA + Unity MaskMap
     All,
+    /// Comma-separated combination bitmask (e.g. `orm,rma`, `orm,unity`, `orm,rma,unity`)
+    Custom(u8),
 }
 
 impl PackTarget {
     pub fn as_str(self) -> &'static str {
         match self {
             PackTarget::Unreal => "unreal",
+            PackTarget::Rma => "rma",
             PackTarget::Unity => "unity",
             PackTarget::Godot => "godot",
             PackTarget::All => "all",
+            PackTarget::Custom(_) => "custom",
+        }
+    }
+
+    pub fn want_orm(self) -> bool {
+        match self {
+            PackTarget::Unreal | PackTarget::Godot | PackTarget::All => true,
+            PackTarget::Custom(b) => (b & PACK_BIT_ORM) != 0,
+            _ => false,
+        }
+    }
+
+    pub fn want_rma(self) -> bool {
+        match self {
+            PackTarget::Rma | PackTarget::All => true,
+            PackTarget::Custom(b) => (b & PACK_BIT_RMA) != 0,
+            _ => false,
+        }
+    }
+
+    pub fn want_unity(self) -> bool {
+        match self {
+            PackTarget::Unity | PackTarget::All => true,
+            PackTarget::Custom(b) => (b & PACK_BIT_UNITY) != 0,
+            _ => false,
+        }
+    }
+
+    pub fn want_godot_gl_normal(self) -> bool {
+        match self {
+            PackTarget::Godot => true,
+            PackTarget::Custom(b) => (b & PACK_BIT_GODOT_GL) != 0,
+            _ => false,
         }
     }
 
     pub fn from_str_name(s: &str) -> Result<Self, String> {
-        match s.to_ascii_lowercase().as_str() {
-            "unreal" | "ue" | "ue5" | "orm" => Ok(PackTarget::Unreal),
-            "unity" | "hdrp" | "urp" | "maskmap" => Ok(PackTarget::Unity),
-            "godot" | "godot4" => Ok(PackTarget::Godot),
-            "all" | "both" => Ok(PackTarget::All),
-            other => Err(format!(
-                "unknown --pack target '{other}' (expected unreal|unity|godot|all)"
-            )),
+        let parts: Vec<&str> = s
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.is_empty() {
+            return Err("empty --pack specification (expected orm|rma|unity|unreal|godot|all)".to_string());
         }
+        if parts.len() == 1 {
+            return match parts[0].to_ascii_lowercase().as_str() {
+                "unreal" | "ue" | "ue5" | "orm" => Ok(PackTarget::Unreal),
+                "rma" => Ok(PackTarget::Rma),
+                "unity" | "hdrp" | "urp" | "maskmap" => Ok(PackTarget::Unity),
+                "godot" | "godot4" => Ok(PackTarget::Godot),
+                "all" | "both" => Ok(PackTarget::All),
+                other => Err(format!(
+                    "unknown --pack target '{other}' (expected orm|rma|unity|unreal|godot|all)"
+                )),
+            };
+        }
+        let mut bits = 0u8;
+        for part in parts {
+            match part.to_ascii_lowercase().as_str() {
+                "unreal" | "ue" | "ue5" | "orm" => bits |= PACK_BIT_ORM,
+                "rma" => bits |= PACK_BIT_RMA,
+                "unity" | "hdrp" | "urp" | "maskmap" => bits |= PACK_BIT_UNITY,
+                "godot" | "godot4" => bits |= PACK_BIT_ORM | PACK_BIT_GODOT_GL,
+                "all" | "both" => bits |= PACK_BIT_ORM | PACK_BIT_RMA | PACK_BIT_UNITY,
+                other => {
+                    return Err(format!(
+                        "unknown --pack target '{other}' in '{s}' (expected orm|rma|unity|unreal|godot|all)"
+                    ));
+                }
+            }
+        }
+        Ok(PackTarget::Custom(bits))
     }
 }
 
@@ -120,12 +269,13 @@ pub fn export_pbr_maps(
     let mut files: Vec<PathBuf> = Vec::new();
 
     if opts.png {
-        let want_orm = opts.orm && matches!(opts.pack, PackTarget::Unreal | PackTarget::Godot | PackTarget::All);
-        let want_unity_mask = opts.orm && matches!(opts.pack, PackTarget::Unity | PackTarget::All);
-        let want_godot_gl_nrm = opts.pack == PackTarget::Godot;
+        let want_orm = opts.orm && opts.pack.want_orm();
+        let want_rma = opts.orm && opts.pack.want_rma();
+        let want_unity_mask = opts.orm && opts.pack.want_unity();
+        let want_godot_gl_nrm = opts.pack.want_godot_gl_normal();
 
         // Encode PNG channels in parallel using std::thread::scope!
-        let (alb_b, nrm_b, rgh_b, met_b, hgt_b, ao_b, orm_b, mask_b, nrm_gl_b, emi_b, cc_b, bn_b, an_b, sss_b) =
+        let (alb_b, nrm_b, rgh_b, met_b, hgt_b, ao_b, orm_b, rma_b, mask_b, nrm_gl_b, emi_b, cc_b, bn_b, an_b, sss_b) =
             std::thread::scope(|s| -> Result<_, String> {
                 let t_alb = s.spawn(|| {
                     let mut rgb = Vec::with_capacity(n * 3);
@@ -176,27 +326,19 @@ pub fn export_pbr_maps(
                     if !want_orm {
                         return Vec::new();
                     }
-                    let mut rgb = Vec::with_capacity(n * 3);
-                    for i in 0..n {
-                        rgb.push(f32_to_u8(maps.ao.data[i]));
-                        rgb.push(f32_to_u8(maps.roughness.data[i]));
-                        rgb.push(f32_to_u8(maps.metallic.data[i]));
+                    encode_packed_orm_png(maps)
+                });
+                let t_rma = s.spawn(|| {
+                    if !want_rma {
+                        return Vec::new();
                     }
-                    png::encode_rgb8(w, h, &rgb)
+                    encode_packed_rma_png(maps)
                 });
                 let t_mask = s.spawn(|| {
                     if !want_unity_mask {
                         return Vec::new();
                     }
-                    // Unity HDRP/URP MaskMap: R=Metallic, G=AO, B=Detail/Height, A=Smoothness (1-Roughness)
-                    let mut rgba = Vec::with_capacity(n * 4);
-                    for i in 0..n {
-                        rgba.push(f32_to_u8(maps.metallic.data[i]));
-                        rgba.push(f32_to_u8(maps.ao.data[i]));
-                        rgba.push(f32_to_u8(maps.height.data[i]));
-                        rgba.push(f32_to_u8(1.0 - maps.roughness.data[i]));
-                    }
-                    png::encode_rgba8(w, h, &rgba)
+                    encode_packed_unity_maskmap_png(maps)
                 });
                 let t_nrm_gl = s.spawn(|| {
                     if !want_godot_gl_nrm {
@@ -283,6 +425,7 @@ pub fn export_pbr_maps(
                     t_hgt.join().map_err(|_| join_err("height"))?,
                     t_ao.join().map_err(|_| join_err("ao"))?,
                     t_orm.join().map_err(|_| join_err("orm"))?,
+                    t_rma.join().map_err(|_| join_err("rma"))?,
                     t_mask.join().map_err(|_| join_err("maskmap"))?,
                     t_nrm_gl.join().map_err(|_| join_err("normal_gl"))?,
                     t_emi.join().map_err(|_| join_err("emissive"))?,
@@ -293,42 +436,48 @@ pub fn export_pbr_maps(
                 ))
             })?;
 
-        let mut write_file = |suffix: &str, bytes: &[u8]| -> Result<(), String> {
-            let p = out_dir.join(format!("{prefix}_{suffix}"));
+        let mut write_named = |fname: String, bytes: &[u8]| -> Result<(), String> {
+            let p = out_dir.join(fname);
             fs::write(&p, bytes).map_err(|e| format!("write {} failed: {e}", p.display()))?;
             files.push(p);
             Ok(())
         };
 
-        write_file("albedo.png", &alb_b)?;
-        write_file("normal.png", &nrm_b)?;
-        write_file("roughness.png", &rgh_b)?;
-        write_file("metallic.png", &met_b)?;
-        write_file("height.png", &hgt_b)?;
-        write_file("ao.png", &ao_b)?;
+        write_named(format!("{prefix}_albedo.png"), &alb_b)?;
+        write_named(format!("{prefix}_normal.png"), &nrm_b)?;
+        write_named(format!("{prefix}_roughness.png"), &rgh_b)?;
+        write_named(format!("{prefix}_metallic.png"), &met_b)?;
+        write_named(format!("{prefix}_height.png"), &hgt_b)?;
+        write_named(format!("{prefix}_ao.png"), &ao_b)?;
         if want_orm {
-            write_file("orm.png", &orm_b)?;
+            write_named(format!("{prefix}_orm.png"), &orm_b)?;
+            write_named("packed_orm.png".to_string(), &orm_b)?;
+        }
+        if want_rma {
+            write_named(format!("{prefix}_rma.png"), &rma_b)?;
+            write_named("packed_rma.png".to_string(), &rma_b)?;
         }
         if want_unity_mask {
-            write_file("maskmap.png", &mask_b)?;
+            write_named(format!("{prefix}_maskmap.png"), &mask_b)?;
+            write_named("packed_maskmap.png".to_string(), &mask_b)?;
         }
         if want_godot_gl_nrm {
-            write_file("normal_gl.png", &nrm_gl_b)?;
+            write_named(format!("{prefix}_normal_gl.png"), &nrm_gl_b)?;
         }
         if let Some(ref em_bytes) = emi_b {
-            write_file("emissive.png", em_bytes)?;
+            write_named(format!("{prefix}_emissive.png"), em_bytes)?;
         }
         if let Some(ref cc_bytes) = cc_b {
-            write_file("clearcoat.png", cc_bytes)?;
+            write_named(format!("{prefix}_clearcoat.png"), cc_bytes)?;
         }
         if let Some(ref bn_bytes) = bn_b {
-            write_file("bent_normal.png", bn_bytes)?;
+            write_named(format!("{prefix}_bent_normal.png"), bn_bytes)?;
         }
         if let Some(ref an_bytes) = an_b {
-            write_file("anisotropy.png", an_bytes)?;
+            write_named(format!("{prefix}_anisotropy.png"), an_bytes)?;
         }
         if let Some(ref sss_bytes) = sss_b {
-            write_file("subsurface.png", sss_bytes)?;
+            write_named(format!("{prefix}_subsurface.png"), sss_bytes)?;
         }
     }
 
@@ -502,5 +651,97 @@ pub fn sanitize_name(name: &str) -> String {
         "material".to_string()
     } else {
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::{ColorBuf, NormalFormat, ScalarBuf};
+
+    #[test]
+    fn test_pack_target_single_and_comma_multi_parse() {
+        let orm = PackTarget::from_str_name("orm").unwrap();
+        assert!(orm.want_orm() && !orm.want_rma() && !orm.want_unity());
+        let rma = PackTarget::from_str_name("rma").unwrap();
+        assert!(!rma.want_orm() && rma.want_rma() && !rma.want_unity());
+        let unity = PackTarget::from_str_name("unity").unwrap();
+        assert!(!unity.want_orm() && !unity.want_rma() && unity.want_unity());
+
+        let multi = PackTarget::from_str_name("orm,rma,unity").unwrap();
+        assert!(multi.want_orm() && multi.want_rma() && multi.want_unity());
+        let pair = PackTarget::from_str_name("rma,unity").unwrap();
+        assert!(!pair.want_orm() && pair.want_rma() && pair.want_unity());
+        assert!(PackTarget::from_str_name("invalid_pack").is_err());
+        assert!(PackTarget::from_str_name("orm,bad").is_err());
+    }
+
+    #[test]
+    fn test_packed_orm_rma_unity_maskmap_exact_per_pixel_channels() {
+        let (w, h) = (4u32, 2u32);
+        let n = (w * h) as usize;
+        let mut ao = ScalarBuf::new(w, h, 0.0);
+        let mut rough = ScalarBuf::new(w, h, 0.0);
+        let mut metal = ScalarBuf::new(w, h, 0.0);
+        let mut height = ScalarBuf::new(w, h, 0.0);
+        for i in 0..n {
+            ao.data[i] = (i as f32 + 1.0) / 10.0;
+            rough.data[i] = 0.15 + (i as f32) * 0.10;
+            metal.data[i] = if i % 2 == 0 { 0.0 } else { 0.92 };
+            height.data[i] = 0.05 + (i as f32) * 0.12;
+        }
+        let maps = PbrMaps {
+            name: "pack_exact".to_string(),
+            width: w,
+            height_px: h,
+            normal_format: NormalFormat::OpenGl,
+            albedo: ColorBuf::new(w, h, [0.5, 0.5, 0.5, 1.0]),
+            normal: ColorBuf::new(w, h, [0.5, 0.5, 1.0, 1.0]),
+            roughness: rough.clone(),
+            metallic: metal.clone(),
+            height: height.clone(),
+            ao: ao.clone(),
+            emissive: None,
+            clearcoat: None,
+            bent_normal: None,
+            anisotropy: None,
+            subsurface: None,
+            backend: "cpu-simd".to_string(),
+            compute_ms: 0.1,
+            kernel_ms: 0.1,
+        };
+
+        // 1. ORM: R=AO, G=Roughness, B=Metallic
+        let dec_orm = png::decode_png(&encode_packed_png(&maps, PackFormat::Orm)).unwrap();
+        assert_eq!((dec_orm.width, dec_orm.height), (w, h));
+        for i in 0..n {
+            let px = dec_orm.rgba[i];
+            assert_eq!(f32_to_u8(px[0]), f32_to_u8(ao.data[i]), "ORM R!=AO at {i}");
+            assert_eq!(f32_to_u8(px[1]), f32_to_u8(rough.data[i]), "ORM G!=Rough at {i}");
+            assert_eq!(f32_to_u8(px[2]), f32_to_u8(metal.data[i]), "ORM B!=Metal at {i}");
+        }
+
+        // 2. RMA: R=Roughness, G=Metallic, B=AO
+        let dec_rma = png::decode_png(&encode_packed_png(&maps, PackFormat::Rma)).unwrap();
+        for i in 0..n {
+            let px = dec_rma.rgba[i];
+            assert_eq!(f32_to_u8(px[0]), f32_to_u8(rough.data[i]), "RMA R!=Rough at {i}");
+            assert_eq!(f32_to_u8(px[1]), f32_to_u8(metal.data[i]), "RMA G!=Metal at {i}");
+            assert_eq!(f32_to_u8(px[2]), f32_to_u8(ao.data[i]), "RMA B!=AO at {i}");
+        }
+
+        // 3. Unity MaskMap: R=Metallic, G=AO, B=Height, A=Smoothness (1.0 - Roughness)
+        let dec_u = png::decode_png(&encode_packed_png(&maps, PackFormat::Unity)).unwrap();
+        for i in 0..n {
+            let px = dec_u.rgba[i];
+            assert_eq!(f32_to_u8(px[0]), f32_to_u8(metal.data[i]), "Unity R!=Metal at {i}");
+            assert_eq!(f32_to_u8(px[1]), f32_to_u8(ao.data[i]), "Unity G!=AO at {i}");
+            assert_eq!(f32_to_u8(px[2]), f32_to_u8(height.data[i]), "Unity B!=Height at {i}");
+            assert_eq!(
+                f32_to_u8(px[3]),
+                f32_to_u8(1.0 - rough.data[i]),
+                "Unity A!=Smoothness(1-Rough) at {i}"
+            );
+        }
     }
 }

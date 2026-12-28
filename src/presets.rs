@@ -540,6 +540,98 @@ pub const PRESETS: &[PresetInfo] = &[
 }
 "#,
     },
+    PresetInfo {
+        id: "walnut_parquet_wood",
+        category: "wood",
+        summary: "Dark American walnut herringbone parquet combining periodic wood_grain annual rings & knots, per-plank grain slicing, 4-scale curvature_ms edge wear, and satin-gloss polyurethane clearcoat.",
+        dsl: r#"material "walnut_parquet_wood" {
+  res: 1024
+  normal_format: opengl
+  seed: 1411
+
+  planks = tile_gen(pattern=herringbone, tiles_x=6, tiles_y=12, mortar=0.025, bevel=0.048, rand_height=0.14, out=height)
+  plank_id = tile_gen(pattern=herringbone, tiles_x=6, tiles_y=12, mortar=0.025, bevel=0.048, rand_height=0.14, out=id)
+  plank_mask = tile_gen(pattern=herringbone, tiles_x=6, tiles_y=12, mortar=0.025, bevel=0.048, rand_height=0.14, out=mask)
+
+  grain_raw = wood_grain(rings=14, distortion=0.36, knots=3, fiber_scale=32, seed=17)
+  grain_sliced = dir_warp(src=grain_raw, warp_map=plank_id, intensity=0.22, angle=0)
+  grain_masked = blend(a=planks, b=grain_sliced, mode=overlay, opacity=0.32)
+  height = blend(a=planks, b=grain_masked, mask=plank_mask, mode=mix, opacity=0.85)
+
+  edge_wear = curvature_ms(src=height, radius=0.012, strength=1.5, mode=convex)
+  walnut_col = color_ramp(src=grain_sliced, stops=[0.0:#4a3121, 0.35:#66442d, 0.72:#845b3e, 1.0:#a27453])
+  plank_tint = color_ramp(src=plank_id, stops=[0.0:#72523c, 1.0:#9e7758])
+  wood_var = blend(a=walnut_col, b=plank_tint, mode=overlay, opacity=0.22)
+  worn_edge = color(#b68d6b)
+  wood_worn = blend(a=wood_var, b=worn_edge, mask=edge_wear, mode=mix, opacity=0.28)
+  seam_col = color(#423024)
+  albedo = blend(a=seam_col, b=wood_worn, mask=plank_mask, mode=mix, opacity=1.0)
+
+  normal = height_to_normal(src=height, strength=3.4, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.025, directions=10, steps=6, strength=1.15)
+  r_wood = levels(src=grain_sliced, in_low=0.0, in_high=1.0, out_low=0.46, out_high=0.24)
+  r_seam = constant(0.84)
+  roughness = blend(a=r_seam, b=r_wood, mask=plank_mask, mode=mix, opacity=1.0)
+  metallic = constant(0.0)
+  cc_wood = levels(src=grain_sliced, in_low=0.0, in_high=1.0, out_low=0.66, out_high=0.88)
+  cc_seam = constant(0.14)
+  clearcoat = blend(a=cc_seam, b=cc_wood, mask=plank_mask, mode=mix, opacity=1.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+    clearcoat: clearcoat
+  }
+}
+"#,
+    },
+    PresetInfo {
+        id: "denim_twill_fabric",
+        category: "fabric",
+        summary: "Authentic 3/1 diagonal twill indigo denim using fabric_weave multi-output height, indigo warp_mask, unbleached cotton weft_mask, interlaced crevice AO, and subtle stone-wash fade.",
+        dsl: r#"material "denim_twill_fabric" {
+  res: 1024
+  normal_format: opengl
+  seed: 1511
+
+  twill_h = fabric_weave(pattern=twill_3_1, warp_count=28, weft_count=28, thread_width=0.86, crimp=0.72, twist=0.24, gap=0.04, out=height)
+  warp_m = fabric_weave(pattern=twill_3_1, warp_count=28, weft_count=28, thread_width=0.86, crimp=0.72, twist=0.24, gap=0.04, out=warp_mask)
+  weft_m = fabric_weave(pattern=twill_3_1, warp_count=28, weft_count=28, thread_width=0.86, crimp=0.72, twist=0.24, gap=0.04, out=weft_mask)
+  crev_m = fabric_weave(pattern=twill_3_1, warp_count=28, weft_count=28, thread_width=0.86, crimp=0.72, twist=0.24, gap=0.04, out=crevice)
+
+  wash = fbm(mode=simplex, scale=4, octaves=4, gain=0.52, seed=31)
+  fuzz = fbm(mode=perlin, scale=36, octaves=2, gain=0.5, seed=71)
+  height = blend(a=twill_h, b=fuzz, mode=overlay, opacity=0.14)
+
+  indigo_col = color_ramp(src=wash, stops=[0.0:#3d5377, 0.5:#4c658e, 1.0:#657fa8])
+  ecru_col = color_ramp(src=fuzz, stops=[0.0:#beb6a2, 1.0:#d8d1be])
+  base_col = color(#445269)
+  with_weft = blend(a=base_col, b=ecru_col, mask=weft_m, mode=mix, opacity=0.92)
+  with_warp = blend(a=with_weft, b=indigo_col, mask=warp_m, mode=mix, opacity=0.95)
+  shade_col = color(#384458)
+  albedo = blend(a=with_warp, b=shade_col, mask=crev_m, mode=mix, opacity=0.22)
+
+  normal = height_to_normal(src=height, strength=3.4, kernel=scharr)
+  ao = levels(src=crev_m, in_low=0.0, in_high=1.0, out_low=1.0, out_high=0.38)
+  r_weave = levels(src=height, in_low=0.0, in_high=1.0, out_low=0.94, out_high=0.78)
+  roughness = blend(a=r_weave, b=wash, mode=mix, opacity=0.12)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#,
+    },
 ];
 
 pub fn find_preset(name: &str) -> Option<&'static PresetInfo> {

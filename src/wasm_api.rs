@@ -4,7 +4,7 @@
 
 use crate::audit::{analyze_pbr_histograms, audit_pbr_maps, diff_pbr_maps};
 use crate::dsl::{diff_graphs, parse_rgm};
-use crate::export::{glb, mtlx, usd};
+use crate::export::{encode_packed_png, glb, mtlx, usd, PackFormat};
 use crate::json::JsonValue;
 use crate::preview::render_material_ball_png;
 use crate::{evaluate, EvalBackend};
@@ -184,6 +184,15 @@ pub fn export_glb_bytes(dsl: &str, res: u32, glb_max_res: u32) -> Result<Vec<u8>
     Ok(glb::encode_glb_material_sphere(&maps, glb_max_res.clamp(64, 2048)))
 }
 
+/// Synthesize a `.rgm` DSL at `res x res` and encode a real-time engine channel-packed PNG
+/// (`orm` -> R=AO,G=Rough,B=Metal; `rma` -> R=Rough,G=Metal,B=AO; `unity` -> R=Metal,G=AO,B=Height,A=1-Rough).
+pub fn export_packed_png_bytes(dsl: &str, res: u32, pack_format: &str) -> Result<Vec<u8>, String> {
+    let fmt = PackFormat::from_str_name(pack_format)?;
+    let graph = parse_rgm(dsl)?;
+    let maps = evaluate(&graph, Some(res.clamp(64, 2048)), EvalBackend::Auto)?;
+    Ok(encode_packed_png(&maps, fmt))
+}
+
 /// Synthesize a `.rgm` DSL and encode an ASWF MaterialX v1.38 `.mtlx` XML document in memory.
 pub fn export_mtlx_string(dsl: &str, res: u32) -> Result<String, String> {
     let graph = parse_rgm(dsl)?;
@@ -224,6 +233,12 @@ mod tests {
 
         let glb_b = export_glb_bytes(dsl, 64, 64).unwrap();
         assert_eq!(&glb_b[0..4], b"glTF");
+
+        for fmt in ["orm", "rma", "unity"] {
+            let p_bytes = export_packed_png_bytes(dsl, 64, fmt).unwrap();
+            assert_eq!(&p_bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        }
+        assert!(export_packed_png_bytes(dsl, 64, "bogus").is_err());
 
         let mtlx_s = export_mtlx_string(dsl, 64).unwrap();
         assert!(mtlx_s.contains("<materialx version=\"1.38\">"));
