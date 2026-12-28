@@ -450,6 +450,46 @@ pub const PRESETS: &[PresetInfo] = &[
 }
 "#,
     },
+    PresetInfo {
+        id: "damascus_forged_steel",
+        category: "metal",
+        summary: "Acid-etched forged Damascus steel combining Gray-Scott reaction_diffusion folded billets, dir_blur hammer flow, RNM normal_blend micro-polish, hsl_adjust bluing, anisotropy, and oiled clearcoat.",
+        dsl: r#"material "damascus_forged_steel" {
+  res: 1024
+  normal_format: opengl
+  seed: 707
+
+  rd_raw = reaction_diffusion(feed=0.037, kill=0.060, iters=180, scale=4)
+  forge_warp = fbm(mode=simplex, scale=3, octaves=4, gain=0.52, seed=19)
+  folded = dir_warp(src=rd_raw, warp_map=forge_warp, intensity=0.075, angle=18)
+  billet = dir_blur(src=folded, angle=14, length=0.024, samples=12, kernel=gaussian)
+  grain = aniso_scratch(mode=linear, scale=64, angle=0, density=0.82, length=0.88, depth=0.22)
+  height = blend(a=billet, b=grain, mode=overlay, opacity=0.18)
+  n_etch = height_to_normal(src=billet, strength=3.4, kernel=scharr)
+  n_polish = height_to_normal(src=grain, strength=1.6, kernel=scharr)
+  normal = normal_blend(base=n_etch, detail=n_polish, strength=0.65, mode=rnm)
+  ao = height_to_ao(src=height, radius=0.025, directions=10, steps=6, strength=1.05)
+  steel_raw = color_ramp(src=billet, stops=[0.0:#aeb5be, 0.45:#c8cfd8, 0.78:#dce2e9, 1.0:#eceff3])
+  albedo = hsl_adjust(src=steel_raw, hue=-8, sat=1.18, light=0.01, contrast=1.06, exposure=0.0)
+  r_etch = levels(src=billet, in_low=0.0, in_high=1.0, out_low=0.44, out_high=0.14)
+  roughness = blend(a=r_etch, b=grain, mode=overlay, opacity=0.14)
+  metallic = constant(0.96)
+  anisotropy = levels(src=billet, in_low=0.0, in_high=1.0, out_low=0.28, out_high=0.88)
+  clearcoat = levels(src=billet, in_low=0.0, in_high=1.0, out_low=0.18, out_high=0.52)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+    clearcoat: clearcoat
+    anisotropy: anisotropy
+  }
+}
+"#,
+    },
 ];
 
 pub fn find_preset(name: &str) -> Option<&'static PresetInfo> {

@@ -4,20 +4,21 @@
 >
 > **English** | **[简体中文](./README.zh-CN.md)**
 >
-> Replace multi-gigabyte, subscription-locked Adobe Substance 3D Designer with a **2.25 MiB** (`wgpu` Metal/Vulkan/DX12) / **735 KB** (`lite` CPU SIMD, **`wasm32-unknown-unknown` browser-ready**) **100% safe (`#![forbid(unsafe_code)]`), zero-panic** Rust binary — generating 100% seamless **4K/8K up-to-11-channel PBR maps** (incl. **Gray-Scott `reaction_diffusion`**, **directional motion blur `dir_blur`**, **periodic `morphology`**, **HSL color grading `hsl_adjust`**, **16-bit tangent-space normals**, **RNM `normal_blend`**, multi-seed **`--variants`** batches, `emissive`, `clearcoat`, `bent_normal`, `anisotropy`, and `subsurface` thickness) from compact `.rgm` node graphs OR **any raw PNG photograph** (`rugor from-image`), with native **OpenUSD `#usda 1.0` (`--usd`)**, **ASWF MaterialX v1.38 `.mtlx` (`--mtlx`)**, multi-engine packing (`unreal`/`unity`/`godot`), zero-CDN interactive HTML5 PBR inspector (`--html`), semantic + PSNR material diff (`rugor diff`), static DAG diagnostics (`rugor inspect`), deterministic `eval --autofix`, Khronos glTF 2.0 `.glb`, built-in GGX raytraced material balls, and a Slim 5-tool MCP server.
+> Replace multi-gigabyte, subscription-locked Adobe Substance 3D Designer with a **2.26 MiB** (`wgpu` Metal/Vulkan/DX12) / **735 KB** (`lite` CPU SIMD, **`wasm32-unknown-unknown` in-memory `wasm_api`**) **100% safe (`#![forbid(unsafe_code)]`), zero-panic** Rust binary — generating 100% seamless **4K/8K up-to-11-channel PBR maps** across **12 AAA presets** (incl. `damascus_forged_steel`, **Gray-Scott `reaction_diffusion`**, **`dir_blur`**, **periodic `morphology`**, **`hsl_adjust`**, **16-bit tangent-space normals**, **RNM `normal_blend`**, multi-seed **`--variants`** batches, `emissive`, `clearcoat`, `bent_normal`, `anisotropy`, and `subsurface` thickness) from compact `.rgm` node graphs OR **any raw PNG photograph** (`rugor from-image`), with native **OpenUSD `#usda 1.0` (`--usd`)**, **ASWF MaterialX v1.38 `.mtlx` (`--mtlx`)**, multi-engine packing (`unreal`/`unity`/`godot`), zero-CDN interactive HTML5 PBR inspector (`--html`), semantic + PSNR material diff (`rugor diff`), static DAG diagnostics (`rugor inspect`), deterministic `eval --autofix`, Khronos glTF 2.0 `.glb`, built-in GGX raytraced material balls, and a Slim 5-tool MCP server.
 
 ---
 
-## Key Highlights & Verified Metrics (`v1.4.5` — Apple M1, 8-Core GPU / 8-Core CPU)
+## Key Highlights & Verified Metrics (`v1.4.6` — Apple M1, 8-Core GPU / 8-Core CPU)
 
-| Capability | Target | **Measured (`rugor v1.4.5`)** |
+| Capability | Target | **Measured (`rugor v1.4.6`)** |
 |---|---|---|
-| **`lite` Binary (`release-lite`, zero GPU, multi-core CPU SIMD)** | `<= 850 KB` | **`735 KB`** (`752,912 bytes`) |
-| **Full GPU Binary (`release-lite`, `wgpu 31` Metal/Vulkan/DX12)** | `<= 2.56 MiB` | **`2.25 MiB`** (`2,354,784 bytes`) |
+| **`lite` Binary (`release-lite`, zero GPU, multi-core CPU SIMD)** | `<= 865 KB` | **`735 KB`** (`752,912 bytes`) |
+| **Full GPU Binary (`release-lite`, `wgpu 31` Metal/Vulkan/DX12)** | `<= 2.58 MiB` | **`2.26 MiB`** (`2,371,296 bytes`) |
+| **Browser WebAssembly In-Memory Public API (`src/wasm_api.rs`)** | 0-warning `wasm32` | `synthesize_and_audit_json`, `inspect_dsl_json`, `diff_dsl_json`, `render_preview_png_bytes`, `export_glb_bytes`, `export_mtlx_string`, `export_usda_string` |
+| **12th Flagship Preset (`damascus_forged_steel`, 394 tokens)** | `100/100` CPU & GPU | Combines `reaction_diffusion` + `dir_blur` + RNM `normal_blend` + `hsl_adjust` + `anisotropy` + `clearcoat` (`< 0.015` MAE) |
 | **Gray-Scott Reaction-Diffusion (`reaction_diffusion`) & `dir_blur`** | CPU & WGSL GPU parity | Toroidal 2D PDE (`f32x2` GPU ping-pong, Turing coral/Damascus) + oriented motion blur (`< 0.015` MAE parity) |
 | **Periodic Morphological Filter (`morphology`: `dilate`/`erode`/`open`/`close`)** | CPU & WGSL GPU parity | Torus-wrapping `disk`/`box` kernel (`1..=8` px) on Scalar & Color (`< 0.015` MAE parity) |
 | **Semantic + Visual PSNR Diff (`rugor diff`)** | Look-dev regression gate | Structural node/param/output/token diff + optional `--res N` per-channel MAE/RMSE/PSNR (dB) & audit score delta |
-| **Browser WebAssembly Library (`wasm32-unknown-unknown`)** | 0-warning browser build | **`cargo check --lib --no-default-features --target wasm32-unknown-unknown` PASS** (CI-verified, sequential CPU fallback) |
 | **Color Grading (`hsl_adjust`: Hue / Sat / Light / Contrast / Exposure)** | CPU & WGSL GPU parity | Exact RGB↔HSL grading (`< 0.015` MAE parity, 1-param AI look-dev shifts without rewriting hex stops) |
 | **100% Memory-Safe & Zero-Panic Production Hardening** | 0 `unsafe`, 0 `.unwrap()` | **`#![forbid(unsafe_code)]`** (`0` `unsafe` blocks) + **`0` prod `.unwrap()/.expect()`** + 8K GPU limit guards |
 | **Reoriented Normal Mapping (`normal_blend`: RNM / UDN / Whiteout)** | CPU & WGSL GPU parity | Exact Barré-Brisebois & Hill RNM (`< 0.015` MAE parity, unit-length `< 0.002`, guaranteed `+Z` hemisphere) |
@@ -31,8 +32,8 @@
 | **Deliot & Heitz (2019) Hex Stochastic Tiling + `from-image` Photo-to-PBR** | Any PNG → 100/100 PBR | `stochastic_tile` (`seam_mse < 0.001`) + `delight` + `rugor from-image` + MCP `image_path` (`100/100`) |
 | **ASWF MaterialX v1.38 `.mtlx` Export (`--mtlx`)** | VFX / USD standard | `<open_pbr_surface>` + `<standard_surface>` + `<displacement>` + `<tiledimage>` (incl. `subsurface_weight`, `specular_roughness_anisotropy`) |
 | **Substance-Grade Procedural Ops (CPU↔GPU `< 0.015` MAE)** | 48 periodic ops | **48 ops** (incl. `reaction_diffusion`, `dir_blur`, `morphology`, `hsl_adjust`, `normal_blend`, `height_to_thickness`, `spline_stroke`, `stochastic_tile`, `delight`, `height_to_bent_normal`, `multi_dir_warp`, `flood_fill_*`, `image_input`, `edge_detect`, `splatter`) |
-| **Declarative `.rgm` DSL Token Footprint** | `< 1,000` tokens | **`202 – 627` tokens** across all 11 AAA presets |
-| **Automated Test Coverage (`RUSTFLAGS="-D warnings"`)** | Cross-platform CI | **85/85 PASS** (68 unit + 17 integration tests; Linux + macOS + Windows + `wasm32` CI + automated release binaries) |
+| **Declarative `.rgm` DSL Token Footprint** | `< 1,000` tokens | **`202 – 627` tokens** across all 12 AAA presets |
+| **Automated Test Coverage (`RUSTFLAGS="-D warnings"`)** | Cross-platform CI | **87/87 PASS** (69 unit + 18 integration tests; Linux + macOS + Windows + `wasm32` CI + automated release binaries) |
 | **MCP Integration** | Slim 5-tool stdio | `rugor_describe`, `rugor_generate` (DSL/preset/`image_path` + `usd`/`mtlx`/`html`/`normal_16bit`), `rugor_eval`, `rugor_preview`, `rugor_patch` |
 
 ---
@@ -56,7 +57,7 @@
 ### 1. Build Both Compact Tiers
 
 ```bash
-# Full GPU Compute edition (wgpu Metal/Vulkan/DX12, 100% safe Rust) -> ~2.25 MiB
+# Full GPU Compute edition (wgpu Metal/Vulkan/DX12, 100% safe Rust) -> ~2.26 MiB
 cargo build --profile release-lite --features gpu
 
 # Zero-GPU pure-CPU multi-core SIMD lite edition -> ~735 KB
@@ -170,7 +171,7 @@ material "lacquered_carbon_emissive" {
 ```
 
 Supports both LSP `Content-Length` framing and NDJSON JSON-RPC 2.0 over stdio:
-1. `rugor_describe` — Inspect all 48 procedural node ops (incl. `reaction_diffusion`, `dir_blur`, `morphology`, `hsl_adjust`, `normal_blend`, `height_to_thickness`, `spline_stroke`, `stochastic_tile`, `delight`, `height_to_bent_normal`, `multi_dir_warp`, `flood_fill_*` & `image_input`), parameters, backend status, and 11 built-in presets
+1. `rugor_describe` — Inspect all 48 procedural node ops (incl. `reaction_diffusion`, `dir_blur`, `morphology`, `hsl_adjust`, `normal_blend`, `height_to_thickness`, `spline_stroke`, `stochastic_tile`, `delight`, `height_to_bent_normal`, `multi_dir_warp`, `flood_fill_*` & `image_input`), parameters, backend status, and 12 built-in presets
 2. `rugor_generate` — Synthesize up-to-11-channel PBR maps from `.rgm` DSL, preset, or raw PNG (`image_path` Photo-to-PBR), exporting OpenUSD `.usda`, MaterialX `.mtlx`, engine packs (`unreal`/`unity`/`godot`/`all`), `.glb`, EXR, and `--html` viewer at square or non-square `width`/`height` (`64..8192`)
 3. `rugor_eval` — Audit seamlessness & PBR physics, with `autofix: true` DSL repair
 4. `rugor_preview` — Render raytraced studio material ball (with clearcoat & emissive), 2×2 tiled sheet, and 6/8-channel contact sheet

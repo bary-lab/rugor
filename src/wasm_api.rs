@@ -1,0 +1,232 @@
+//! Zero-File-I/O Browser WASM & Embedded In-Memory Public API (`wasm32-unknown-unknown` & native).
+//! Provides direct string/byte entry points for browser UIs (e.g. `bary-web`) and embedded hosts
+//! without requiring filesystem access or threads.
+
+use crate::audit::{audit_pbr_maps, diff_pbr_maps};
+use crate::dsl::{diff_graphs, parse_rgm};
+use crate::export::{glb, mtlx, usd};
+use crate::json::JsonValue;
+use crate::preview::render_material_ball_png;
+use crate::{evaluate, EvalBackend};
+
+/// Evaluate a `.rgm` DSL string in memory at `res x res` and return a structured JSON report
+/// containing synthesis metadata, active extended channels, and full deterministic PBR audit metrics.
+pub fn synthesize_and_audit_json(dsl: &str, res: u32) -> Result<String, String> {
+    let graph = parse_rgm(dsl)?;
+    let r = res.clamp(64, 4096);
+    let maps = evaluate(&graph, Some(r), EvalBackend::Auto)?;
+    let audit = audit_pbr_maps(&maps);
+    let obj = JsonValue::obj(vec![
+        ("material", JsonValue::s(maps.name)),
+        ("width", JsonValue::u(maps.width as usize)),
+        ("height", JsonValue::u(maps.height_px as usize)),
+        ("normal_format", JsonValue::s(maps.normal_format.as_str())),
+        ("backend", JsonValue::s(maps.backend)),
+        (
+            "compute_ms",
+            JsonValue::n((maps.compute_ms * 100.0).round() / 100.0),
+        ),
+        ("tokens", JsonValue::u(graph.estimated_tokens())),
+        ("has_emissive", JsonValue::b(maps.emissive.is_some())),
+        ("has_clearcoat", JsonValue::b(maps.clearcoat.is_some())),
+        ("has_bent_normal", JsonValue::b(maps.bent_normal.is_some())),
+        ("has_anisotropy", JsonValue::b(maps.anisotropy.is_some())),
+        ("has_subsurface", JsonValue::b(maps.subsurface.is_some())),
+        ("audit", audit.to_json()),
+    ]);
+    Ok(obj.to_json_pretty())
+}
+
+/// Static DAG inspection of a `.rgm` DSL string without running texture synthesis.
+pub fn inspect_dsl_json(dsl: &str, res_override: Option<u32>) -> Result<String, String> {
+    let graph = parse_rgm(dsl)?;
+    let dims = res_override.map(|r| {
+        let c = r.clamp(64, 8192);
+        (c, c)
+    });
+    let stats = graph.inspect_stats(dims)?;
+    let hist = JsonValue::obj(
+        stats
+            .op_histogram
+            .iter()
+            .map(|(op, cnt)| (op.as_str(), JsonValue::u(*cnt)))
+            .collect(),
+    );
+    let obj = JsonValue::obj(vec![
+        ("material", JsonValue::s(stats.material)),
+        ("width", JsonValue::u(stats.width as usize)),
+        ("height", JsonValue::u(stats.height as usize)),
+        ("normal_format", JsonValue::s(stats.normal_format)),
+        ("seed", JsonValue::u(stats.seed as usize)),
+        ("total_nodes", JsonValue::u(stats.total_nodes)),
+        ("live_nodes", JsonValue::u(stats.live_nodes)),
+        ("dag_depth", JsonValue::u(stats.dag_depth)),
+        ("estimated_tokens", JsonValue::u(stats.estimated_tokens)),
+        (
+            "channels",
+            JsonValue::arr(stats.channels.into_iter().map(JsonValue::s).collect()),
+        ),
+        ("op_histogram", hist),
+        ("est_cpu_mem_mb", JsonValue::n(stats.est_cpu_mem_mb)),
+        ("est_gpu_mem_mb", JsonValue::n(stats.est_gpu_mem_mb)),
+    ]);
+    Ok(obj.to_json_pretty())
+}
+
+/// Semantic structural diff between two `.rgm` DSL strings, plus optional visual PSNR/MAE delta when `res_override` is `Some(res)`.
+pub fn diff_dsl_json(
+    old_dsl: &str,
+    new_dsl: &str,
+    res_override: Option<u32>,
+) -> Result<String, String> {
+    let old_g = parse_rgm(old_dsl)?;
+    let new_g = parse_rgm(new_dsl)?;
+    let gdiff = diff_graphs(&old_g, &new_g);
+
+    let visual = match res_override {
+        Some(r) => {
+            let c = r.clamp(64, 2048);
+            let old_maps = evaluate(&old_g, Some(c), EvalBackend::Auto)?;
+            let new_maps = evaluate(&new_g, Some(c), EvalBackend::Auto)?;
+            let v = diff_pbr_maps(&old_maps, &new_maps);
+            JsonValue::obj(vec![
+                ("width", JsonValue::u(v.width as usize)),
+                ("height", JsonValue::u(v.height as usize)),
+                ("old_score", JsonValue::u(v.old_score as usize)),
+                ("new_score", JsonValue::u(v.new_score as usize)),
+                ("score_delta", JsonValue::i(v.score_delta as i64)),
+                (
+                    "channels",
+                    JsonValue::arr(
+                        v.channels
+                            .into_iter()
+                            .map(|ch| {
+                                JsonValue::obj(vec![
+                                    ("channel", JsonValue::s(ch.channel)),
+                                    ("mae", JsonValue::n(ch.mae)),
+                                    ("rmse", JsonValue::n(ch.rmse)),
+                                    ("psnr_db", JsonValue::n(ch.psnr_db)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ])
+        }
+        None => JsonValue::Null,
+    };
+
+    let mod_arr = JsonValue::arr(
+        gdiff
+            .modified_nodes
+            .into_iter()
+            .map(|m| {
+                JsonValue::obj(vec![
+                    ("id", JsonValue::s(m.id)),
+                    ("old_op", JsonValue::s(m.old_op)),
+                    ("new_op", JsonValue::s(m.new_op)),
+                    (
+                        "changed_params",
+                        JsonValue::arr(m.changed_params.into_iter().map(JsonValue::s).collect()),
+                    ),
+                ])
+            })
+            .collect(),
+    );
+
+    let obj = JsonValue::obj(vec![
+        ("old_material", JsonValue::s(gdiff.old_material)),
+        ("new_material", JsonValue::s(gdiff.new_material)),
+        (
+            "header_changes",
+            JsonValue::arr(gdiff.header_changes.into_iter().map(JsonValue::s).collect()),
+        ),
+        (
+            "added_nodes",
+            JsonValue::arr(gdiff.added_nodes.into_iter().map(JsonValue::s).collect()),
+        ),
+        (
+            "removed_nodes",
+            JsonValue::arr(gdiff.removed_nodes.into_iter().map(JsonValue::s).collect()),
+        ),
+        ("modified_nodes", mod_arr),
+        (
+            "output_changes",
+            JsonValue::arr(gdiff.output_changes.into_iter().map(JsonValue::s).collect()),
+        ),
+        ("old_tokens", JsonValue::u(gdiff.old_tokens)),
+        ("new_tokens", JsonValue::u(gdiff.new_tokens)),
+        ("token_delta", JsonValue::i(gdiff.token_delta as i64)),
+        ("visual", visual),
+    ]);
+    Ok(obj.to_json_pretty())
+}
+
+/// Synthesize a `.rgm` DSL at `res x res` and render a Cook-Torrance GGX studio material ball PNG in memory.
+pub fn render_preview_png_bytes(dsl: &str, res: u32, size: u32) -> Result<Vec<u8>, String> {
+    let graph = parse_rgm(dsl)?;
+    let maps = evaluate(&graph, Some(res.clamp(64, 2048)), EvalBackend::Auto)?;
+    Ok(render_material_ball_png(&maps, size.clamp(64, 1024)))
+}
+
+/// Synthesize a `.rgm` DSL at `res x res` and encode a Khronos glTF 2.0 material sphere `.glb` entirely in memory.
+pub fn export_glb_bytes(dsl: &str, res: u32, glb_max_res: u32) -> Result<Vec<u8>, String> {
+    let graph = parse_rgm(dsl)?;
+    let maps = evaluate(&graph, Some(res.clamp(64, 2048)), EvalBackend::Auto)?;
+    Ok(glb::encode_glb_material_sphere(&maps, glb_max_res.clamp(64, 2048)))
+}
+
+/// Synthesize a `.rgm` DSL and encode an ASWF MaterialX v1.38 `.mtlx` XML document in memory.
+pub fn export_mtlx_string(dsl: &str, res: u32) -> Result<String, String> {
+    let graph = parse_rgm(dsl)?;
+    let maps = evaluate(&graph, Some(res.clamp(64, 2048)), EvalBackend::Auto)?;
+    Ok(mtlx::encode_mtlx(&maps, "png"))
+}
+
+/// Synthesize a `.rgm` DSL and encode an OpenUSD `#usda 1.0` scene + `UsdPreviewSurface` in memory.
+pub fn export_usda_string(dsl: &str, res: u32) -> Result<String, String> {
+    let graph = parse_rgm(dsl)?;
+    let maps = evaluate(&graph, Some(res.clamp(64, 2048)), EvalBackend::Auto)?;
+    Ok(usd::encode_usda(&maps, "png"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::parse_json;
+    use crate::presets::find_preset;
+
+    #[test]
+    fn test_wasm_api_end_to_end_and_malformed_zero_panic() {
+        let dsl = find_preset("brushed_titanium").unwrap().dsl;
+
+        let synth = parse_json(&synthesize_and_audit_json(dsl, 64).unwrap()).unwrap();
+        assert_eq!(synth.get("audit").unwrap().get("score").unwrap().as_u64(), Some(100));
+
+        let insp = parse_json(&inspect_dsl_json(dsl, Some(1024)).unwrap()).unwrap();
+        assert_eq!(insp.get("width").unwrap().as_u64(), Some(1024));
+        assert!(insp.get("dag_depth").unwrap().as_u64().unwrap() >= 3);
+
+        let dsl2 = dsl.replace("seed: 101", "seed: 202");
+        let diff = parse_json(&diff_dsl_json(dsl, &dsl2, Some(64)).unwrap()).unwrap();
+        assert!(diff.get("visual").unwrap().get("channels").unwrap().as_array().unwrap().len() >= 6);
+
+        let png = render_preview_png_bytes(dsl, 64, 64).unwrap();
+        assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        let glb_b = export_glb_bytes(dsl, 64, 64).unwrap();
+        assert_eq!(&glb_b[0..4], b"glTF");
+
+        let mtlx_s = export_mtlx_string(dsl, 64).unwrap();
+        assert!(mtlx_s.contains("<materialx version=\"1.38\">"));
+
+        let usda_s = export_usda_string(dsl, 64).unwrap();
+        assert!(usda_s.starts_with("#usda 1.0\n"));
+
+        // Malformed DSL must return clean Err without panicking!
+        assert!(synthesize_and_audit_json("not valid {{{", 64).is_err());
+        assert!(inspect_dsl_json("", None).is_err());
+        assert!(diff_dsl_json("bad", dsl, None).is_err());
+        assert!(export_glb_bytes("material \"x\" { }", 64, 64).is_err());
+    }
+}

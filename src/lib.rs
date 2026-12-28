@@ -12,6 +12,7 @@ pub mod mcp;
 pub mod photo;
 pub mod presets;
 pub mod preview;
+pub mod wasm_api;
 
 use crate::dsl::MaterialGraph;
 use crate::image::PbrMaps;

@@ -1487,3 +1487,56 @@ fn test_dir_blur_and_reaction_diffusion_gpu_parity() {
         assert!(alb_mae < 0.015, "dir_blur color CPU/GPU albedo drift: {alb_mae:.5}");
     }
 }
+
+#[test]
+fn test_wasm_api_in_memory_and_damascus_preset_cpu_gpu_parity() {
+    let preset = find_preset("damascus_forged_steel").expect("damascus_forged_steel preset");
+    let g = parse_rgm(preset.dsl).expect("parse damascus_forged_steel");
+    assert!(
+        g.estimated_tokens() < 650,
+        "damascus_forged_steel exceeded 650 token budget: {}",
+        g.estimated_tokens()
+    );
+
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).expect("cpu damascus eval");
+    assert!(cpu.anisotropy.is_some());
+    assert!(cpu.clearcoat.is_some());
+    let audit_cpu = audit_pbr_maps(&cpu);
+    assert!(
+        audit_cpu.passed && audit_cpu.score == 100,
+        "damascus_forged_steel CPU audit failed: {}/100 {:?}",
+        audit_cpu.score,
+        audit_cpu.issues
+    );
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).expect("gpu damascus eval");
+        let audit_gpu = audit_pbr_maps(&gpu);
+        assert!(
+            audit_gpu.passed && audit_gpu.score == 100,
+            "damascus_forged_steel GPU audit failed: {}/100 {:?}",
+            audit_gpu.score,
+            audit_gpu.issues
+        );
+        let h_mae = cpu
+            .height
+            .data
+            .iter()
+            .zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / cpu.height.data.len() as f32;
+        assert!(h_mae < 0.015, "damascus_forged_steel CPU/GPU height drift: {h_mae:.5}");
+    }
+
+    // Exercise pure in-memory wasm_api on damascus_forged_steel
+    let synth = parse_json(&rugor::wasm_api::synthesize_and_audit_json(preset.dsl, 128).unwrap()).unwrap();
+    assert_eq!(synth.get("has_anisotropy").unwrap().as_bool(), Some(true));
+    assert_eq!(synth.get("has_clearcoat").unwrap().as_bool(), Some(true));
+    assert_eq!(synth.get("audit").unwrap().get("score").unwrap().as_u64(), Some(100));
+
+    let glb_bytes = rugor::wasm_api::export_glb_bytes(preset.dsl, 128, 128).unwrap();
+    assert_eq!(&glb_bytes[0..4], b"glTF");
+    let png_bytes = rugor::wasm_api::render_preview_png_bytes(preset.dsl, 128, 128).unwrap();
+    assert_eq!(&png_bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+}
