@@ -2367,6 +2367,38 @@ mod inner {
                 ];
                 Ok(push_s("op_caustics", params, None, None, None, None, pool, dispatches))
             }
+            "crystal_facets" => {
+                params.p0 = [
+                    node.get_f32("scale", 8.0),
+                    node.get_f32("jitter", 0.85),
+                    node.get_f32("tilt", 0.6),
+                    0.0,
+                ];
+                Ok(push_s("op_crystal_facets", params, None, None, None, None, pool, dispatches))
+            }
+            "edge_mask" => {
+                let src_id = node.get_ref("src").ok_or("edge_mask requires src")?;
+                let src = *slots.get(src_id).ok_or("edge_mask missing src")?;
+                let inv = node.get_f32("invert", 0.0) > 0.5
+                    || node.get_str("invert", "false").eq_ignore_ascii_case("true");
+                params.u_extra[0] = u32::from(inv);
+                params.p0 = [
+                    node.get_f32("width", 1.5),
+                    node.get_f32("threshold", 0.08),
+                    node.get_f32("softness", 0.1),
+                    0.0,
+                ];
+                match src.kind {
+                    SlotKind::Color => {
+                        params.dims[3] = 1;
+                        Ok(push_s("op_edge_mask", params, None, None, None, Some(src.pool_idx), pool, dispatches))
+                    }
+                    SlotKind::Scalar => {
+                        params.dims[3] = 0;
+                        Ok(push_s("op_edge_mask", params, Some(src.pool_idx), None, None, None, pool, dispatches))
+                    }
+                }
+            }
             "kuwahara" => {
                 let src_id = node.get_ref("src").ok_or("kuwahara requires src")?;
                 let src = *slots.get(src_id).ok_or("kuwahara missing src")?;

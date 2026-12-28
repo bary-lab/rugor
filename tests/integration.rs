@@ -2960,7 +2960,7 @@ fn test_cli_bench_per_node_profiler_json_and_text() {
 
 #[test]
 fn test_22_presets_slate_shingles_and_rain_concrete_cpu_gpu_parity() {
-    assert_eq!(PRESETS.len(), 22, "expected 22 flagship AAA presets");
+    assert!(PRESETS.len() >= 22, "expected >= 22 flagship AAA presets");
 
     for id in ["slate_roof_shingles", "rain_streaked_concrete"] {
         let p = find_preset(id).unwrap_or_else(|| panic!("preset '{id}' must exist"));
@@ -2993,7 +2993,7 @@ fn test_22_presets_slate_shingles_and_rain_concrete_cpu_gpu_parity() {
 
 #[test]
 fn test_68ops_knurling_caustics_parity_and_cli_tile_check_contact_sheet() {
-    assert_eq!(rugor::dsl::all_op_specs().len(), 68);
+    assert!(rugor::dsl::all_op_specs().len() >= 68);
 
     // 1. knurling (diamond + straight) + caustics CPU↔GPU parity
     let dsl = r#"material "cnc_knurled_caustic_lens_68" {
@@ -3084,4 +3084,109 @@ fn test_68ops_knurling_caustics_parity_and_cli_tile_check_contact_sheet() {
     assert_eq!((cs_dec.width, cs_dec.height), (196, 130));
 
     let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_70ops_crystal_facets_and_edge_mask_cpu_gpu_parity() {
+    assert_eq!(rugor::dsl::all_op_specs().len(), 70);
+
+    let dsl = r#"material "hammered_crystal_70ops" {
+  res: 128
+  normal_format: opengl
+  seed: 70
+
+  facets = crystal_facets(scale=7, jitter=0.85, tilt=0.65, seed=19)
+  seams_s = edge_mask(src=facets, width=1.5, threshold=0.06, softness=0.08, invert=0)
+  col_base = color_ramp(src=facets, stops=[0.0:#584a70, 0.5:#7d689e, 1.0:#b29cd4])
+  seams_c = edge_mask(src=col_base, width=1.5, threshold=0.06, softness=0.08, invert=0)
+
+  height = blend(a=facets, b=seams_s, mode=sub, opacity=0.14)
+  edge_col = color(#dcd2ec)
+  albedo = blend(a=col_base, b=edge_col, mask=seams_c, mode=mix, opacity=0.45)
+  normal = height_to_normal(src=height, strength=3.4, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.025, directions=8, steps=6, strength=1.05)
+  roughness = levels(src=seams_s, in_low=0.0, in_high=1.0, out_low=0.22, out_high=0.65)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#;
+    let g = parse_rgm(dsl).unwrap();
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).unwrap();
+    let rep = audit_pbr_maps(&cpu);
+    assert_eq!(rep.score, 100, "70ops CPU audit failed: {:?}", rep.issues);
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).unwrap();
+        let n = cpu.height.data.len() as f32;
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        let r_mae = cpu.roughness.data.iter().zip(gpu.roughness.data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        let a_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / n;
+        assert!(h_mae < 0.015, "crystal_facets CPU/GPU height drift: {h_mae:.5}");
+        assert!(r_mae < 0.015, "edge_mask scalar CPU/GPU drift: {r_mae:.5}");
+        assert!(a_mae < 0.015, "edge_mask color CPU/GPU drift: {a_mae:.5}");
+    }
+}
+
+#[test]
+fn test_preset_23_knurled_anodized_titanium_cpu_gpu_parity() {
+    assert_eq!(PRESETS.len(), 23);
+    let p = find_preset("knurled_anodized_titanium").expect("preset 23 must exist");
+    let g = parse_rgm(p.dsl).unwrap();
+    assert!(g.estimated_tokens() < 550, "preset 23 tokens too high: {}", g.estimated_tokens());
+
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).unwrap();
+    let cpu_rep = audit_pbr_maps(&cpu);
+    assert_eq!(cpu_rep.score, 100, "knurled_anodized_titanium CPU audit failed: {:?}", cpu_rep.issues);
+    assert!(cpu.anisotropy.is_some());
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).unwrap();
+        let gpu_rep = audit_pbr_maps(&gpu);
+        assert_eq!(gpu_rep.score, 100, "knurled_anodized_titanium GPU audit failed: {:?}", gpu_rep.issues);
+        let n = cpu.height.data.len() as f32;
+        let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / n;
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        let r_mae = cpu.roughness.data.iter().zip(gpu.roughness.data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        let an_mae = cpu.anisotropy.as_ref().unwrap().data.iter()
+            .zip(gpu.anisotropy.as_ref().unwrap().data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        assert!(alb_mae < 0.015, "preset 23 albedo drift: {alb_mae:.5}");
+        assert!(h_mae < 0.015, "preset 23 height drift: {h_mae:.5}");
+        assert!(r_mae < 0.015, "preset 23 roughness drift: {r_mae:.5}");
+        assert!(an_mae < 0.015, "preset 23 anisotropy drift: {an_mae:.5}");
+    }
+}
+
+#[test]
+fn test_cli_ops_lists_all_70_ops_and_23_presets() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let ops_out = std::process::Command::new(bin).args(["ops"]).output().expect("rugor ops");
+    assert!(ops_out.status.success());
+    let ops_lines: Vec<&str> = std::str::from_utf8(&ops_out.stdout).unwrap().lines().collect();
+    assert_eq!(ops_lines.len(), 70, "CLI `rugor ops` must list exact 70 ops");
+    assert!(ops_lines.iter().any(|l| l.starts_with("crystal_facets")));
+    assert!(ops_lines.iter().any(|l| l.starts_with("edge_mask")));
+
+    let pre_out = std::process::Command::new(bin).args(["presets"]).output().expect("rugor presets");
+    assert!(pre_out.status.success());
+    let pre_txt = String::from_utf8_lossy(&pre_out.stdout);
+    assert!(pre_txt.contains("knurled_anodized_titanium"));
+    assert!(pre_txt.contains("slate_roof_shingles"));
+    assert!(pre_txt.contains("rain_streaked_concrete"));
 }

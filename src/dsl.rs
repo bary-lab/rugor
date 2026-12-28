@@ -609,6 +609,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "scales"
             | "knurling"
             | "caustics"
+            | "crystal_facets"
             | "weave"
             | "fabric_weave"
             | "wood_grain"
@@ -632,6 +633,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "delight"
             | "slope_blur"
             | "edge_detect"
+            | "edge_mask"
             | "flood_fill_random"
             | "flood_fill_gradient"
             | "flood_fill_bbox"
@@ -682,6 +684,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("scales", "generator", "cols(2..64), rows(2..64), overlap(0..0.8), bevel(0.02..0.8), jitter(0..0.45), out(height|id), seed (overlapping periodic shingles/scales)"),
         ("knurling", "generator", "cells_x(2..128), cells_y(2..128), mode(diamond|straight), flat_top(0..0.85), bevel(0.02..0.95) (CNC machined knurling)"),
         ("caustics", "generator", "scale(2..32), sharpness(0.8..16), distortion(0..1), octaves(1..4), seed (periodic refractive caustics network)"),
+        ("crystal_facets", "generator", "scale(2..64), jitter(0..1), tilt(0..1.5), seed (Voronoi planar facets for hammered metal & crystals)"),
         ("weave", "generator", "pattern(plain|twill|twill_3_1|satin|basket), threads_x/warp_count, threads_y/weft_count, width/thread_width, arch/crimp, twist, gap"),
         ("fabric_weave", "generator", "pattern(plain|twill|twill_3_1|satin|basket), warp_count, weft_count, thread_width, crimp, twist, gap, out(height|warp_mask|weft_mask|crevice)"),
         ("wood_grain", "generator", "rings(2..64), distortion(0..1), knots(0..8), fiber_scale(4..96), seed (periodic annual-ring wood grain)"),
@@ -705,6 +708,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("delight", "filter", "src, radius, strength (high-pass photo shadow/highlight delighting)"),
         ("slope_blur", "filter", "src, slope, intensity, samples, mode(min|max|blur)"),
         ("edge_detect", "filter", "src, width, strength, roundness, mode(sobel|laplacian|morph)"),
+        ("edge_mask", "filter", "src(Scalar|Color), width(0.5..8 px), threshold(0.001..0.99), softness(0.002..0.5), invert(0|1) (Scharr seam/edge mask)"),
         ("flood_fill_random", "filter", "src, threshold, min, max, seed (periodic torus island random ID)"),
         ("flood_fill_gradient", "filter", "src, threshold, angle, angle_var, min, max, seed (per-island random slope)"),
         ("flood_fill_bbox", "filter", "src, threshold, mode(radial|box|u|v), invert (per-island center/bbox mask)"),
@@ -1989,7 +1993,9 @@ mod tests {
         assert!(is_known_op("scales"));
         assert!(is_known_op("knurling"));
         assert!(is_known_op("caustics"));
-        assert_eq!(all_op_specs().len(), 68);
+        assert!(is_known_op("crystal_facets"));
+        assert!(is_known_op("edge_mask"));
+        assert_eq!(all_op_specs().len(), 70);
 
         let g1 = parse_rgm(MINIMAL_VALID).unwrap();
         let mut g2 = g1.clone();
@@ -2021,7 +2027,7 @@ mod tests {
         let g = parse_rgm(dsl).unwrap();
         let g2 = parse_rgm(&g.to_dsl()).unwrap();
         assert_eq!(g2.nodes.len(), g.nodes.len());
-        assert_eq!(all_op_specs().len(), 68);
+        assert_eq!(all_op_specs().len(), 70);
     }
 
     #[test]
@@ -2095,5 +2101,16 @@ mod tests {
         let h_node = opt.node("h").unwrap();
         assert_eq!(h_node.get_ref("a"), Some("inv1"));
         assert_eq!(h_node.get_ref("b"), Some("inv1"));
+    }
+
+    #[test]
+    fn test_dsl_70_ops_milestone_registry() {
+        let specs = all_op_specs();
+        assert_eq!(specs.len(), 70);
+        let mut names = std::collections::HashSet::new();
+        for &(op, _, _) in specs {
+            assert!(is_known_op(op), "op '{op}' missing from is_known_op");
+            assert!(names.insert(op), "duplicate op '{op}' in all_op_specs");
+        }
     }
 }

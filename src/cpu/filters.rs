@@ -663,6 +663,87 @@ pub fn edge_detect(
     })
 }
 
+/// Controllable-Width Scharr Edge / Seam Detector (`edge_mask`, Scalar & Color).
+/// Evaluates torus-periodic 3x3 Scharr gradient magnitude at configurable pixel `width` (0.5..8 px)
+/// with smooth threshold & optional inversion, accurately detecting edges even on isoluminant Color ID maps.
+pub fn edge_mask(
+    src: &NodeBuf,
+    width_px: f32,
+    threshold: f32,
+    softness: f32,
+    invert: bool,
+) -> ScalarBuf {
+    let r_px = width_px.clamp(0.5, 8.0);
+    let thr = threshold.clamp(0.001, 0.99);
+    let soft = softness.clamp(0.002, 0.5);
+    let lo = (thr - soft * 0.5).max(0.0);
+    let hi = (lo + soft.max(1e-4)).min(1.0);
+    let inv_span = 1.0 / (hi - lo).max(1e-5);
+
+    let finish = |mag: f32| -> f32 {
+        let t = ((mag - lo) * inv_span).clamp(0.0, 1.0);
+        let m = t * t * (3.0 - 2.0 * t);
+        if invert { 1.0 - m } else { m }
+    };
+
+    match src {
+        NodeBuf::Scalar(s) => {
+            let inv_w = 1.0 / s.width.max(1) as f32;
+            let inv_h = 1.0 / s.height.max(1) as f32;
+            let du = r_px * inv_w;
+            let dv = r_px * inv_h;
+            parallel_rows_scalar(s.width, s.height, |x, y| {
+                let u = x as f32 * inv_w;
+                let v = y as f32 * inv_h;
+                let tl = s.sample_bilinear(u - du, v - dv);
+                let t = s.sample_bilinear(u, v - dv);
+                let tr = s.sample_bilinear(u + du, v - dv);
+                let l = s.sample_bilinear(u - du, v);
+                let ri = s.sample_bilinear(u + du, v);
+                let bl = s.sample_bilinear(u - du, v + dv);
+                let b = s.sample_bilinear(u, v + dv);
+                let br = s.sample_bilinear(u + du, v + dv);
+                let gx = (3.0 * tr + 10.0 * ri + 3.0 * br - 3.0 * tl - 10.0 * l - 3.0 * bl) * (1.0 / 32.0);
+                let gy = (3.0 * bl + 10.0 * b + 3.0 * br - 3.0 * tl - 10.0 * t - 3.0 * tr) * (1.0 / 32.0);
+                finish((gx * gx + gy * gy).sqrt())
+            })
+        }
+        NodeBuf::Color(c) => {
+            let inv_w = 1.0 / c.width.max(1) as f32;
+            let inv_h = 1.0 / c.height.max(1) as f32;
+            let du = r_px * inv_w;
+            let dv = r_px * inv_h;
+            parallel_rows_scalar(c.width, c.height, |x, y| {
+                let u = x as f32 * inv_w;
+                let v = y as f32 * inv_h;
+                let tl = c.sample_bilinear(u - du, v - dv);
+                let t = c.sample_bilinear(u, v - dv);
+                let tr = c.sample_bilinear(u + du, v - dv);
+                let l = c.sample_bilinear(u - du, v);
+                let ri = c.sample_bilinear(u + du, v);
+                let bl = c.sample_bilinear(u - du, v + dv);
+                let b = c.sample_bilinear(u, v + dv);
+                let br = c.sample_bilinear(u + du, v + dv);
+                let mut m2 = 0.0f32;
+                for ch in 0..3 {
+                    let gx = (3.0 * tr[ch] + 10.0 * ri[ch] + 3.0 * br[ch]
+                        - 3.0 * tl[ch]
+                        - 10.0 * l[ch]
+                        - 3.0 * bl[ch])
+                        * (1.0 / 32.0);
+                    let gy = (3.0 * bl[ch] + 10.0 * b[ch] + 3.0 * br[ch]
+                        - 3.0 * tl[ch]
+                        - 10.0 * t[ch]
+                        - 3.0 * tr[ch])
+                        * (1.0 / 32.0);
+                    m2 += gx * gx + gy * gy;
+                }
+                finish(m2.sqrt())
+            })
+        }
+    }
+}
+
 /// Height-to-Normal using exact periodic Sobel or Scharr 3x3 derivative filters.
 /// Supports both OpenGL (+Y up) and DirectX (-Y up). Guaranteed unit-length with nz > 0!
 pub fn height_to_normal(
@@ -4012,5 +4093,42 @@ mod tests {
         let spread = flow_warp(&NodeBuf::Scalar(src), &hill, 0.10, 6, 0.0).as_scalar();
         assert!(spread.get_wrap(36, 20) > 0.15, "downhill flow must carry paint off hill crest");
         assert!(spread.data.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+    }
+
+    #[test]
+    fn test_edge_mask_step_width_invert_scalar_and_color() {
+        let (w, h) = (64u32, 64u32);
+        // Sharp scalar step square [16..48]
+        let mut sq = ScalarBuf::new(w, h, 0.0);
+        for y in 16..48 {
+            for x in 16..48 {
+                sq.data[(y * w + x) as usize] = 1.0;
+            }
+        }
+        let e_thin = edge_mask(&NodeBuf::Scalar(sq.clone()), 1.0, 0.12, 0.05, false);
+        let e_wide = edge_mask(&NodeBuf::Scalar(sq.clone()), 3.0, 0.12, 0.05, false);
+        let e_inv = edge_mask(&NodeBuf::Scalar(sq), 1.0, 0.12, 0.05, true);
+
+        // Edge hits border x=16, misses flat interior (32,32) and flat exterior (4,4)
+        assert!(e_thin.get_wrap(16, 32) > 0.85, "edge_mask must trigger on step border");
+        assert!(e_thin.get_wrap(32, 32) < 0.02, "flat interior must be 0");
+        assert!(e_thin.get_wrap(4, 4) < 0.02, "flat exterior must be 0");
+        assert!((e_thin.get_wrap(16, 32) + e_inv.get_wrap(16, 32) - 1.0).abs() < 1e-5, "invert must be exact 1-m");
+
+        // Wider radius monotonically widens detected edge coverage
+        let sum_thin: f32 = e_thin.data.iter().sum();
+        let sum_wide: f32 = e_wide.data.iter().sum();
+        assert!(sum_wide > sum_thin * 1.8, "wider width must thicken edge line: wide={sum_wide} vs thin={sum_thin}");
+
+        // Color input (red vs green isoluminant split at x=32) must still trigger cleanly!
+        let mut col = ColorBuf::new(w, h, [0.8, 0.2, 0.2, 1.0]);
+        for y in 0..h {
+            for x in 32..w {
+                col.data[(y * w + x) as usize] = [0.2, 0.8, 0.2, 1.0];
+            }
+        }
+        let e_col = edge_mask(&NodeBuf::Color(col), 1.5, 0.12, 0.05, false);
+        assert!(e_col.get_wrap(32, 32) > 0.85, "color edge_mask must detect RGB boundary");
+        assert!(e_col.get_wrap(16, 32) < 0.02, "flat color interior must be 0");
     }
 }

@@ -9,8 +9,8 @@ use crate::cpu::noise::{
     FbmMode, VoronoiMode,
 };
 use crate::cpu::patterns::{
-    eval_aniso_scratch, eval_caustics, eval_cracks, eval_fabric_weave, eval_gabor_noise,
-    eval_gradient, eval_knurling, eval_marble_veins, eval_reaction_diffusion, eval_scales_shingles,
+    eval_aniso_scratch, eval_caustics, eval_cracks, eval_crystal_facets, eval_fabric_weave,
+    eval_gabor_noise, eval_gradient, eval_knurling, eval_marble_veins, eval_reaction_diffusion, eval_scales_shingles,
     eval_scratches, eval_shape, eval_shape_splatter, eval_splatter, eval_spline_stroke,
     eval_tile_gen, eval_weave, eval_wood_grain, ScratchMode, SplatterBlend,
     SplatterParams, SplatterPattern, TileOutput, TileParams, TilePattern, WeavePattern,
@@ -534,6 +534,14 @@ fn eval_node(
                 eval_caustics(u, v, scale, sharpness, distortion, octaves, seed)
             })))
         }
+        "crystal_facets" => {
+            let scale = node.get_f32("scale", 8.0);
+            let jitter = node.get_f32("jitter", 0.85);
+            let tilt = node.get_f32("tilt", 0.6);
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_crystal_facets(u, v, scale, jitter, tilt, seed)
+            })))
+        }
         "edge_detect" => {
             let src = req_scalar(node, "src", bufs)?;
             let width_f = node.get_f32("width", 0.008);
@@ -542,6 +550,17 @@ fn eval_node(
             let mode = node.get_str("mode", "sobel");
             Ok(NodeBuf::Scalar(filters::edge_detect(
                 &src, width_f, strength, roundness, mode,
+            )))
+        }
+        "edge_mask" => {
+            let src = req_node(node, "src", bufs)?;
+            let width_px = node.get_f32("width", 1.5);
+            let threshold = node.get_f32("threshold", 0.08);
+            let softness = node.get_f32("softness", 0.1);
+            let inv = node.get_f32("invert", 0.0) > 0.5
+                || node.get_str("invert", "false").eq_ignore_ascii_case("true");
+            Ok(NodeBuf::Scalar(filters::edge_mask(
+                src, width_px, threshold, softness, inv,
             )))
         }
         "flood_fill_random" | "flood_fill_gradient" | "flood_fill_bbox" => {

@@ -1878,6 +1878,67 @@ pub fn eval_caustics(
     (sum / wsum.max(1e-5)).clamp(0.0, 1.0)
 }
 
+/// Periodic Voronoi Crystal Facets / Hammered Metal Heightfield (`crystal_facets`).
+/// Assigns each toroidal Voronoi cell a deterministic random base elevation and tilted linear
+/// plane gradient `(gx, gy)`, producing crisp polyhedral crystal facets, hammered copper dimples,
+/// and chiseled granite planes with 100% 4-way periodicity.
+#[inline]
+pub fn eval_crystal_facets(
+    u: f32,
+    v: f32,
+    scale: f32,
+    jitter: f32,
+    tilt: f32,
+    seed: u32,
+) -> f32 {
+    let uu = u.rem_euclid(1.0);
+    let vv = v.rem_euclid(1.0);
+    let n = scale.clamp(2.0, 64.0).round() as i32;
+    let jit = jitter.clamp(0.0, 1.0);
+    let tlt = tilt.clamp(0.0, 1.5);
+
+    let gx = uu * n as f32;
+    let gy = vv * n as f32;
+    let cx = gx.floor() as i32;
+    let cy = gy.floor() as i32;
+    let fx = gx - cx as f32;
+    let fy = gy - cy as f32;
+
+    let mut best_d2 = 1e9f32;
+    let mut best_dx = 0.0f32;
+    let mut best_dy = 0.0f32;
+    let mut best_h0 = 0u32;
+
+    for oy in -1..=1 {
+        for ox in -1..=1 {
+            let nx = (cx + ox).rem_euclid(n);
+            let ny = (cy + oy).rem_euclid(n);
+            let h0 = hash2(nx, ny, seed);
+            let h1 = hash_u32(h0.wrapping_add(0x9e37_79b9));
+            let px = ox as f32 + 0.5 + (hash_f32(h0) - 0.5) * jit;
+            let py = oy as f32 + 0.5 + (hash_f32(h1) - 0.5) * jit;
+            let dx = fx - px;
+            let dy = fy - py;
+            let d2 = dx * dx + dy * dy;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_dx = dx;
+                best_dy = dy;
+                best_h0 = h0;
+            }
+        }
+    }
+
+    let h2 = hash_u32(best_h0.wrapping_add(0x85eb_ca6b));
+    let h3 = hash_u32(h2.wrapping_add(0xc2b2_ae35));
+    let h4 = hash_u32(h3.wrapping_add(0x27d4_eb2f));
+    let base_h = 0.28 + 0.44 * hash_f32(h2);
+    let ang = hash_f32(h3) * TAU;
+    let slope = (0.3 + 0.7 * hash_f32(h4)) * tlt * 0.65;
+    let (sa, ca) = ang.sin_cos();
+    (base_h + (best_dx * ca + best_dy * sa) * slope).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2445,5 +2506,34 @@ mod tests {
         }
         assert!(sum_sharp < sum_soft * 0.55, "higher sharpness must focus filaments narrower: {sum_sharp} vs {sum_soft}");
         assert!(max_sharp > 0.70, "caustic ridges must preserve luminous peaks: {max_sharp}");
+    }
+
+    #[test]
+    fn test_crystal_facets_planar_gradient_tilt_and_periodic() {
+        for i in 0..32 {
+            let t = (i as f32 + 0.5) / 32.0;
+            let u0 = eval_crystal_facets(0.0, t, 8.0, 0.85, 0.6, 42);
+            let u1 = eval_crystal_facets(1.0, t, 8.0, 0.85, 0.6, 42);
+            let v0 = eval_crystal_facets(t, 0.0, 8.0, 0.85, 0.6, 42);
+            let v1 = eval_crystal_facets(t, 1.0, 8.0, 0.85, 0.6, 42);
+            assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+            assert!((u0 - u1).abs() < 1e-5, "crystal_facets u seam: {u0} vs {u1}");
+            assert!((v0 - v1).abs() < 1e-5, "crystal_facets v seam: {v0} vs {v1}");
+        }
+        // With jitter=0 and tilt=0.8, inside cell (0,0) center (0.5/4, 0.5/4), height is strictly planar:
+        // second finite difference h(c-d) - 2*h(c) + h(c+d) == 0!
+        let c = 0.5 / 4.0;
+        let d = 0.02;
+        let hm = eval_crystal_facets(c - d, c, 4.0, 0.0, 0.8, 17);
+        let h0 = eval_crystal_facets(c, c, 4.0, 0.0, 0.8, 17);
+        let hp = eval_crystal_facets(c + d, c, 4.0, 0.0, 0.8, 17);
+        assert!(
+            ((hm + hp) * 0.5 - h0).abs() < 1e-4,
+            "interior of crystal facet must be strictly planar: {hm}, {h0}, {hp}"
+        );
+        // Increasing tilt must visibly tilt facets away from flat cell elevation
+        let h_flat = eval_crystal_facets(c + d, c + d, 4.0, 0.0, 0.0, 17);
+        let h_tilt = eval_crystal_facets(c + d, c + d, 4.0, 0.0, 1.0, 17);
+        assert!((h_tilt - h_flat).abs() > 0.01, "tilt must incline crystal facet plane");
     }
 }

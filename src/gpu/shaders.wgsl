@@ -3021,3 +3021,110 @@ fn op_caustics(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     out_s[gid.y * P.dims.x + gid.x] = clamp(sum / max(wsum, 1e-5), 0.0, 1.0);
 }
+
+// ---------- Periodic Voronoi Crystal Facets / Hammered Metal (crystal_facets) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_crystal_facets(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let uu = fract1((f32(gid.x) + 0.5) / f32(P.dims.x));
+    let vv = fract1((f32(gid.y) + 0.5) / f32(P.dims.y));
+    let n = i32(round(clamp(P.p0.x, 2.0, 64.0)));
+    let jit = clamp(P.p0.y, 0.0, 1.0);
+    let tlt = clamp(P.p0.z, 0.0, 1.5);
+    let seed = P.dims.z;
+
+    let gx = uu * f32(n);
+    let gy = vv * f32(n);
+    let cx = i32(floor(gx));
+    let cy = i32(floor(gy));
+    let fx = gx - f32(cx);
+    let fy = gy - f32(cy);
+
+    var best_d2 = 1e9;
+    var best_dx = 0.0;
+    var best_dy = 0.0;
+    var best_h0 = 0u;
+
+    for (var oy = -1; oy <= 1; oy = oy + 1) {
+        for (var ox = -1; ox <= 1; ox = ox + 1) {
+            let nx = rem_i32(cx + ox, n);
+            let ny = rem_i32(cy + oy, n);
+            let h0 = hash2(nx, ny, seed);
+            let h1 = hash_u32(h0 + 0x9e3779b9u);
+            let px = f32(ox) + 0.5 + (hash_f32(h0) - 0.5) * jit;
+            let py = f32(oy) + 0.5 + (hash_f32(h1) - 0.5) * jit;
+            let dx = fx - px;
+            let dy = fy - py;
+            let d2 = dx * dx + dy * dy;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_dx = dx;
+                best_dy = dy;
+                best_h0 = h0;
+            }
+        }
+    }
+
+    let h2 = hash_u32(best_h0 + 0x85ebca6bu);
+    let h3 = hash_u32(h2 + 0xc2b2ae35u);
+    let h4 = hash_u32(h3 + 0x27d4eb2fu);
+    let base_h = 0.28 + 0.44 * hash_f32(h2);
+    let ang = hash_f32(h3) * TAU;
+    let slope = (0.3 + 0.7 * hash_f32(h4)) * tlt * 0.65;
+    out_s[gid.y * P.dims.x + gid.x] = clamp(base_h + (best_dx * cos(ang) + best_dy * sin(ang)) * slope, 0.0, 1.0);
+}
+
+// ---------- Controllable-Width Scharr Edge / Seam Mask (edge_mask) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_edge_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let is_col = P.dims.w == 1u;
+    let inv = P.u_extra.x == 1u;
+    let r_px = clamp(P.p0.x, 0.5, 8.0);
+    let thr = clamp(P.p0.y, 0.001, 0.99);
+    let soft = clamp(P.p0.z, 0.002, 0.5);
+    let lo = max(thr - soft * 0.5, 0.0);
+    let hi = min(lo + max(soft, 1e-4), 1.0);
+    let inv_span = 1.0 / max(hi - lo, 1e-5);
+
+    let inv_w = 1.0 / f32(P.dims.x);
+    let inv_h = 1.0 / f32(P.dims.y);
+    let u = f32(gid.x) * inv_w;
+    let v = f32(gid.y) * inv_h;
+    let du = r_px * inv_w;
+    let dv = r_px * inv_h;
+
+    var mag = 0.0;
+    if (is_col) {
+        let tl = c0_bilerp(u - du, v - dv).xyz;
+        let t = c0_bilerp(u, v - dv).xyz;
+        let tr = c0_bilerp(u + du, v - dv).xyz;
+        let l = c0_bilerp(u - du, v).xyz;
+        let ri = c0_bilerp(u + du, v).xyz;
+        let bl = c0_bilerp(u - du, v + dv).xyz;
+        let b = c0_bilerp(u, v + dv).xyz;
+        let br = c0_bilerp(u + du, v + dv).xyz;
+        let gx = (3.0 * tr + 10.0 * ri + 3.0 * br - 3.0 * tl - 10.0 * l - 3.0 * bl) * (1.0 / 32.0);
+        let gy = (3.0 * bl + 10.0 * b + 3.0 * br - 3.0 * tl - 10.0 * t - 3.0 * tr) * (1.0 / 32.0);
+        mag = sqrt(dot(gx, gx) + dot(gy, gy));
+    } else {
+        let tl = s0_bilerp(u - du, v - dv);
+        let t = s0_bilerp(u, v - dv);
+        let tr = s0_bilerp(u + du, v - dv);
+        let l = s0_bilerp(u - du, v);
+        let ri = s0_bilerp(u + du, v);
+        let bl = s0_bilerp(u - du, v + dv);
+        let b = s0_bilerp(u, v + dv);
+        let br = s0_bilerp(u + du, v + dv);
+        let gx = (3.0 * tr + 10.0 * ri + 3.0 * br - 3.0 * tl - 10.0 * l - 3.0 * bl) * (1.0 / 32.0);
+        let gy = (3.0 * bl + 10.0 * b + 3.0 * br - 3.0 * tl - 10.0 * t - 3.0 * tr) * (1.0 / 32.0);
+        mag = sqrt(gx * gx + gy * gy);
+    }
+
+    let tt = clamp((mag - lo) * inv_span, 0.0, 1.0);
+    let m = tt * tt * (3.0 - 2.0 * tt);
+    out_s[idx] = select(m, 1.0 - m, inv);
+}
