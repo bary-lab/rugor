@@ -2863,6 +2863,144 @@ pub fn eval_lathe_spin(
     (base * (1.0 - r_amt * 0.45) + sunburst * (r_amt * 0.45)).clamp(0.0, 1.0)
 }
 
+/// Chesterfield diamond-tufted leather upholstery (`tufted_leather`):
+/// Uses exact rotated lattice coordinates `du = gx + gy`, `dv = gx - gy` (strictly periodic for
+/// any integer `cols, rows`), sculpting plump pillow domes, pinched diagonal pleat creases, and
+/// recessed tufted leather buttons at diamond corners.
+#[inline]
+pub fn eval_tufted_leather(
+    u: f32,
+    v: f32,
+    cols: u32,
+    rows: u32,
+    puff: f32,
+    crease: f32,
+    button: f32,
+) -> f32 {
+    let c = cols.clamp(2, 32) as f32;
+    let r = rows.clamp(2, 32) as f32;
+    let pf = puff.clamp(0.1, 1.5);
+    let cr = crease.clamp(0.0, 1.0);
+    let btn_r = button.clamp(0.04, 0.30);
+
+    let gx = u.rem_euclid(1.0) * c;
+    let gy = v.rem_euclid(1.0) * r;
+    let fu = (gx + gy).rem_euclid(1.0) - 0.5;
+    let fv = (gx - gy).rem_euclid(1.0) - 0.5;
+
+    let dome_base = ((std::f32::consts::PI * fu).cos() * (std::f32::consts::PI * fv).cos()).max(0.0);
+    let dome_exp = (1.15 - 0.62 * pf).clamp(0.22, 1.2);
+    let dome = dome_base.powf(dome_exp);
+
+    let bx = 0.5 - fu.abs();
+    let by = 0.5 - fv.abs();
+    let d_crease = bx.min(by);
+    let fold = (-d_crease * 18.0).exp() * cr * 0.40;
+    let pinch = (d_crease * 36.0).sin() * (-d_crease * 14.0).exp() * cr * 0.05;
+
+    let r_btn = (bx * bx + by * by).sqrt();
+    let well_s = (btn_r * 1.85).max(0.05);
+    let well = (-(r_btn / well_s).powi(2)).exp() * 0.34;
+    let cushion = (0.18 + 0.80 * dome - fold + pinch - well).clamp(0.04, 1.0);
+
+    let btn_m = 1.0 - smoothstep(btn_r * 0.80, btn_r, r_btn);
+    let q = (r_btn / btn_r).clamp(0.0, 1.0);
+    let cap = 0.24 + 0.44 * (1.0 - q * q).max(0.0).sqrt();
+    (cushion * (1.0 - btn_m) + cap * btn_m).clamp(0.0, 1.0)
+}
+
+/// Periodic woven rattan / bamboo cane lattice (`rattan_weave`):
+/// Snaps lattice count to a multiple of `2 * over` so sinusoidal over/under cane arches wrap
+/// seamlessly across all 4 edges with rounded strip bevels and open inter-cane gaps.
+#[inline]
+pub fn eval_rattan_weave(u: f32, v: f32, scale: u32, strip: f32, bevel: f32, over: u32) -> f32 {
+    let ov = over.clamp(1, 4) as i32;
+    let period = 2 * ov;
+    let n = ((scale.clamp(2, 64) as i32 / period).max(1)) * period;
+    let half_w = 0.5 * strip.clamp(0.25, 0.95);
+    let bev = bevel.clamp(0.02, 0.50);
+
+    let gx = u.rem_euclid(1.0) * n as f32;
+    let gy = v.rem_euclid(1.0) * n as f32;
+    let ix = gx.floor() as i32;
+    let iy = gy.floor() as i32;
+    let fx = gx - ix as f32 - 0.5;
+    let fy = gy - iy as f32 - 0.5;
+
+    let cane_profile = |dist: f32| -> f32 {
+        let q = dist.abs() / half_w;
+        if q >= 1.0 {
+            return 0.0;
+        }
+        let edge = 1.0 - smoothstep(1.0 - bev, 1.0, q);
+        let crown = (1.0 - 0.65 * q * q).max(0.0).sqrt();
+        let rib = 0.95 + 0.05 * (q * 6.0 * std::f32::consts::PI).cos();
+        edge * crown * rib
+    };
+
+    let t_warp = ((gy + ix as f32) / ov as f32) * std::f32::consts::PI;
+    let t_weft = ((gx + iy as f32) / ov as f32) * std::f32::consts::PI;
+    let h_warp = cane_profile(fx) * (0.62 + 0.38 * t_warp.sin());
+    let h_weft = cane_profile(fy) * (0.62 - 0.38 * t_weft.sin());
+    h_warp.max(h_weft).clamp(0.0, 1.0)
+}
+
+/// Moroccan / Moorish 8-pointed star & cross Zellige geometric mosaic (`zellige`):
+/// Exact gap-free plane tessellation formed by union of 0-deg and 45-deg squares (`a = 0.5/sqrt(2)`)
+/// paired with enclosed cruciform corner tiles. `out_mode`: `0 = height`, `1 = id`, `2 = mask` (`1` star, `0` cross).
+#[inline]
+pub fn eval_zellige(
+    u: f32,
+    v: f32,
+    scale: u32,
+    grout: f32,
+    bevel: f32,
+    out_mode: u32,
+    seed: u32,
+) -> f32 {
+    let sc = scale.clamp(2, 32) as i32;
+    let g = grout.clamp(0.0, 0.35);
+    let b = bevel.clamp(0.01, 0.45);
+    let a = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+
+    let gx = u.rem_euclid(1.0) * sc as f32;
+    let gy = v.rem_euclid(1.0) * sc as f32;
+    let ix = gx.floor() as i32;
+    let iy = gy.floor() as i32;
+    let fx = gx - ix as f32 - 0.5;
+    let fy = gy - iy as f32 - 0.5;
+
+    let ax = fx.abs();
+    let ay = fy.abs();
+    let d_sq0 = ax.max(ay) - a;
+    let d_sq45 = (ax + ay) * std::f32::consts::FRAC_1_SQRT_2 - a;
+    let d_star = d_sq0.min(d_sq45);
+    let is_star = d_star <= 0.0;
+
+    if out_mode == 2 {
+        return if is_star { 1.0 } else { 0.0 };
+    }
+
+    let h0 = if is_star {
+        let wx = ix.rem_euclid(sc);
+        let wy = iy.rem_euclid(sc);
+        hash2(wx * 2, wy * 2, seed)
+    } else {
+        let cx = (ix + i32::from(fx >= 0.0)).rem_euclid(sc);
+        let cy = (iy + i32::from(fy >= 0.0)).rem_euclid(sc);
+        hash2(cx * 2 + 1, cy * 2 + 1, seed.wrapping_add(0x517c_c1b7))
+    };
+
+    if out_mode == 1 {
+        return hash_f32(h0);
+    }
+
+    let norm_dist = (d_star.abs() / (0.5 - a)).clamp(0.0, 1.0);
+    let prof = smoothstep(g, g + b, norm_dist);
+    let rand_h = 0.88 + 0.12 * hash_f32(hash_u32(h0.wrapping_add(0x9e37_79b9)));
+    (prof * rand_h).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3794,5 +3932,92 @@ mod tests {
             ls_max = ls_max.max(u0);
         }
         assert!(ls_max - ls_min > 0.35, "lathe_spin must produce strong groove contrast");
+    }
+
+    #[test]
+    fn test_tufted_leather_periodic_cushion_crease_and_button() {
+        for i in 0..32 {
+            let t = (i as f32 + 0.5) / 32.0;
+            let u0 = eval_tufted_leather(0.0, t, 5, 6, 0.8, 0.35, 0.14);
+            let u1 = eval_tufted_leather(1.0, t, 5, 6, 0.8, 0.35, 0.14);
+            let v0 = eval_tufted_leather(t, 0.0, 5, 6, 0.8, 0.35, 0.14);
+            let v1 = eval_tufted_leather(t, 1.0, 5, 6, 0.8, 0.35, 0.14);
+            assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+            assert!((u0 - u1).abs() < 1e-5, "tufted_leather u seam: {u0} vs {u1}");
+            assert!((v0 - v1).abs() < 1e-5, "tufted_leather v seam: {v0} vs {v1}");
+        }
+        // Cushion center (du=0.5, dv=0.5 -> u=0.5/c, v=0) must be taller than crease & button well
+        let cushion_peak = eval_tufted_leather(0.5 / 4.0, 0.0, 4, 4, 0.85, 0.35, 0.14);
+        let button_cap = eval_tufted_leather(0.0, 0.0, 4, 4, 0.85, 0.35, 0.14);
+        let button_well = eval_tufted_leather(0.04, 0.0, 4, 4, 0.85, 0.35, 0.14);
+        assert!(cushion_peak > 0.90, "cushion peak should be plump: {cushion_peak}");
+        assert!(button_cap > button_well + 0.15, "button cap ({button_cap}) must sit above recessed well ({button_well})");
+    }
+
+    #[test]
+    fn test_rattan_weave_periodic_over_under_and_strip_gaps() {
+        for over in 1..=3u32 {
+            for i in 0..32 {
+                let t = (i as f32 + 0.5) / 32.0;
+                let u0 = eval_rattan_weave(0.0, t, 8, 0.65, 0.2, over);
+                let u1 = eval_rattan_weave(1.0, t, 8, 0.65, 0.2, over);
+                let v0 = eval_rattan_weave(t, 0.0, 8, 0.65, 0.2, over);
+                let v1 = eval_rattan_weave(t, 1.0, 8, 0.65, 0.2, over);
+                assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+                assert!((u0 - u1).abs() < 1e-5, "rattan_weave(over={over}) u seam");
+                assert!((v0 - v1).abs() < 1e-5, "rattan_weave(over={over}) v seam");
+            }
+        }
+        // Narrower strip leaves open weave air gaps (height == 0.0) while canes peak > 0.85
+        let mut zeros = 0usize;
+        let mut peaks = 0usize;
+        for y in 0..64 {
+            for x in 0..64 {
+                let h = eval_rattan_weave((x as f32 + 0.5) / 64.0, (y as f32 + 0.5) / 64.0, 8, 0.62, 0.2, 2);
+                if h < 1e-4 {
+                    zeros += 1;
+                } else if h > 0.85 {
+                    peaks += 1;
+                }
+            }
+        }
+        assert!(zeros > 200 && peaks > 200, "rattan_weave needs both open weave gaps ({zeros}) and arched peaks ({peaks})");
+    }
+
+    #[test]
+    fn test_zellige_periodic_star_cross_mask_id_and_height() {
+        for out_mode in 0..=2u32 {
+            for i in 0..32 {
+                let t = (i as f32 + 0.5) / 32.0;
+                let u0 = eval_zellige(0.0, t, 4, 0.05, 0.12, out_mode, 42);
+                let u1 = eval_zellige(1.0, t, 4, 0.05, 0.12, out_mode, 42);
+                let v0 = eval_zellige(t, 0.0, 4, 0.05, 0.12, out_mode, 42);
+                let v1 = eval_zellige(t, 1.0, 4, 0.05, 0.12, out_mode, 42);
+                assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+                assert!((u0 - u1).abs() < 1e-5, "zellige(out={out_mode}) u seam");
+                assert!((v0 - v1).abs() < 1e-5, "zellige(out={out_mode}) v seam");
+            }
+        }
+        // Verify star/cross mask coverage (~58% stars, ~42% crosses) and cross corner ID consistency
+        let mut stars = 0usize;
+        let total = 64 * 64;
+        for y in 0..64 {
+            for x in 0..64 {
+                let m = eval_zellige((x as f32 + 0.5) / 64.0, (y as f32 + 0.5) / 64.0, 4, 0.05, 0.12, 2, 42);
+                if m > 0.5 {
+                    stars += 1;
+                }
+            }
+        }
+        let ratio = stars as f32 / total as f32;
+        assert!((0.48..=0.68).contains(&ratio), "zellige star/cross balance out of range: {ratio:.3}");
+        // Cross centered at corner (0.25, 0.25) for scale=4 must share identical ID across all 4 quadrants!
+        let id_ne = eval_zellige(0.25 + 0.01, 0.25 + 0.01, 4, 0.05, 0.12, 1, 42);
+        let id_nw = eval_zellige(0.25 - 0.01, 0.25 + 0.01, 4, 0.05, 0.12, 1, 42);
+        let id_se = eval_zellige(0.25 + 0.01, 0.25 - 0.01, 4, 0.05, 0.12, 1, 42);
+        let id_sw = eval_zellige(0.25 - 0.01, 0.25 - 0.01, 4, 0.05, 0.12, 1, 42);
+        assert_eq!(id_ne, id_nw);
+        assert_eq!(id_ne, id_se);
+        assert_eq!(id_ne, id_sw);
     }
 }

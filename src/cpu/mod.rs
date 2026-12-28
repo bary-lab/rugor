@@ -650,6 +650,38 @@ fn eval_node(
                 patterns::eval_lathe_spin(u, v, tiles, rings, noise, radial, seed)
             })))
         }
+        "tufted_leather" => {
+            let cols = node.get_u32("cols", 6);
+            let rows = node.get_u32("rows", 6);
+            let puff = node.get_f32("puff", 0.8);
+            let crease = node.get_f32("crease", 0.35);
+            let button = node.get_f32("button", 0.14);
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                patterns::eval_tufted_leather(u, v, cols, rows, puff, crease, button)
+            })))
+        }
+        "rattan_weave" => {
+            let scale = node.get_u32("scale", 8);
+            let strip = node.get_f32("strip", 0.65);
+            let bevel = node.get_f32("bevel", 0.2);
+            let over = node.get_u32("over", 2);
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                patterns::eval_rattan_weave(u, v, scale, strip, bevel, over)
+            })))
+        }
+        "zellige" => {
+            let scale = node.get_u32("scale", 4);
+            let grout = node.get_f32("grout", 0.05);
+            let bevel = node.get_f32("bevel", 0.12);
+            let out_mode: u32 = match node.get_str("out", "height").to_ascii_lowercase().as_str() {
+                "id" => 1,
+                "mask" | "star" => 2,
+                _ => 0,
+            };
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                patterns::eval_zellige(u, v, scale, grout, bevel, out_mode, seed)
+            })))
+        }
         "ripple" => {
             let sources = node.get_u32("sources", 4);
             let freq = node.get_f32("freq", 8.0);
@@ -936,6 +968,12 @@ fn eval_node(
             Ok(NodeBuf::Scalar(filters::levels(
                 &src, in_lo, in_hi, gamma, out_lo, out_hi,
             )))
+        }
+        "auto_levels" => {
+            let src = req_node(node, "src", bufs)?;
+            let low_clip = node.get_f32("low_clip", 0.0);
+            let high_clip = node.get_f32("high_clip", 1.0);
+            Ok(filters::auto_levels(src, low_clip, high_clip))
         }
         "curve" => {
             let src = req_scalar(node, "src", bufs)?;

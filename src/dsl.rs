@@ -611,6 +611,9 @@ pub fn is_known_op(op: &str) -> bool {
             | "chainmail"
             | "fan_cobble"
             | "lathe_spin"
+            | "tufted_leather"
+            | "rattan_weave"
+            | "zellige"
             | "knurling"
             | "caustics"
             | "crystal_facets"
@@ -651,6 +654,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "histogram_scan"
             | "histogram_range"
             | "levels"
+            | "auto_levels"
             | "curve"
             | "quantize"
             | "posterize_smooth"
@@ -712,6 +716,9 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("chainmail", "generator", "cols(2..48), rows(2..48), wire(0.06..0.3), tilt(0.05..0.85), out(height|mask) (3D Z-sorted European 4-in-1 chainmail rings)"),
         ("fan_cobble", "generator", "scale(2..24), rings(2..8), stones(3..16), grout(0..0.35), bevel(0.01..0.45), out(height|id), seed (European peacock-tail fan cobblestone)"),
         ("lathe_spin", "generator", "tiles(1..16), rings(4..256), noise(0..1), radial(0..1), seed (CNC concentric lathe grooves & sunburst spin)"),
+        ("tufted_leather", "generator", "cols(2..32), rows(2..32), puff(0.1..1.5), crease(0..1), button(0.04..0.3) (Chesterfield diamond-tufted quilted leather)"),
+        ("rattan_weave", "generator", "scale(2..64), strip(0.25..0.95), bevel(0.02..0.5), over(1..4) (periodic over-under woven rattan/bamboo cane)"),
+        ("zellige", "generator", "scale(2..32), grout(0..0.35), bevel(0.01..0.45), out(height|id|mask), seed (Moroccan 8-pointed star & cross zellige tile mosaic)"),
         ("hex_tile", "generator", "scale(2..64), grout(0..0.35), bevel(0.01..0.5), out(height|id|dist), seed (exact periodic hexagonal honeycomb tiles)"),
         ("tri_tile", "generator", "scale(2..64), grout(0..0.35), bevel(0.01..0.5), out(height|id|dist), seed (exact periodic equilateral triangular mosaic)"),
         ("knurling", "generator", "cells_x(2..128), cells_y(2..128), mode(diamond|straight), flat_top(0..0.85), bevel(0.02..0.95) (CNC machined knurling)"),
@@ -752,6 +759,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("histogram_scan", "filter", "src, position, contrast, invert"),
         ("histogram_range", "filter", "src, range, position"),
         ("levels", "filter", "src, in_low, in_high, gamma, out_low, out_high"),
+        ("auto_levels", "filter", "src(Scalar|Color), low_clip(0..0.49), high_clip(0.51..1) (automatic dynamic-range normalization to [0,1])"),
         ("curve", "filter", "src, points([(x:y,...)] cubic Hermite)"),
         ("quantize", "filter", "src, steps(2..256), dither(0..1 Bayer 4x4), softness(0..1)"),
         ("posterize_smooth", "filter", "src(Scalar|Color), levels(2..64), softness(0..0.5) (anti-aliased Hermite stepped bands)"),
@@ -2141,7 +2149,7 @@ mod tests {
     #[test]
     fn test_dsl_70_ops_milestone_registry() {
         let specs = all_op_specs();
-        assert_eq!(specs.len(), 96);
+        assert_eq!(specs.len(), 100);
         let mut names = std::collections::HashSet::new();
         for &(op, _, _) in specs {
             assert!(is_known_op(op), "op '{op}' missing from is_known_op");
@@ -2152,7 +2160,7 @@ mod tests {
     #[test]
     fn test_all_30_presets_parse_valid_dag_zero_dead_nodes_and_unique_ids() {
         let mut ids = std::collections::HashSet::new();
-        assert_eq!(crate::presets::PRESETS.len(), 37);
+        assert_eq!(crate::presets::PRESETS.len(), 40);
         for p in crate::presets::PRESETS {
             assert!(ids.insert(p.id), "duplicate preset id '{}'", p.id);
             let g = parse_rgm(p.dsl).unwrap_or_else(|e| panic!("preset '{}' parse failed: {e}", p.id));

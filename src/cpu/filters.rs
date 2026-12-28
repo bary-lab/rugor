@@ -3994,6 +3994,122 @@ pub fn tonemap(src: &NodeBuf, mode: &str, exposure: f32, contrast: f32) -> NodeB
     }
 }
 
+/// Automatic dynamic-range normalization (`auto_levels`):
+/// Stretches a Scalar or Color buffer's `[low_clip, high_clip]` quantile range cleanly onto
+/// `[0.0, 1.0]` with full division-by-zero protection for flat/constant inputs.
+pub fn auto_levels(src: &NodeBuf, low_clip: f32, high_clip: f32) -> NodeBuf {
+    let lo_q = low_clip.clamp(0.0, 0.49);
+    let hi_q = high_clip.clamp(0.51, 1.0);
+    let exact_minmax = lo_q <= 1e-6 && hi_q >= 1.0 - 1e-6;
+
+    let compute_bounds = |vals: &[f32]| -> (f32, f32) {
+        let mut mn = f32::INFINITY;
+        let mut mx = f32::NEG_INFINITY;
+        for &v in vals {
+            if v.is_finite() {
+                if v < mn {
+                    mn = v;
+                }
+                if v > mx {
+                    mx = v;
+                }
+            }
+        }
+        if !mn.is_finite() || !mx.is_finite() || (mx - mn) <= 1e-6 {
+            return (mn, mx);
+        }
+        if exact_minmax {
+            return (mn, mx);
+        }
+        const BINS: usize = 1024;
+        let mut hist = [0u32; BINS];
+        let inv_span = (BINS - 1) as f32 / (mx - mn);
+        let mut total = 0u32;
+        for &v in vals {
+            if v.is_finite() {
+                let b = (((v - mn) * inv_span).round() as usize).min(BINS - 1);
+                hist[b] += 1;
+                total += 1;
+            }
+        }
+        if total == 0 {
+            return (mn, mx);
+        }
+        let lo_target = (lo_q * total as f32).floor() as u32;
+        let hi_target = ((hi_q * total as f32).ceil() as u32).max(1);
+        let mut acc = 0u32;
+        let mut lo_bin = 0usize;
+        let mut hi_bin = BINS - 1;
+        let mut got_lo = false;
+        for (i, &c) in hist.iter().enumerate() {
+            acc += c;
+            if !got_lo && acc > lo_target {
+                lo_bin = i;
+                got_lo = true;
+            }
+            if acc >= hi_target {
+                hi_bin = i;
+                break;
+            }
+        }
+        let lo_v = mn + (lo_bin as f32 / (BINS - 1) as f32) * (mx - mn);
+        let hi_v = mn + (hi_bin as f32 / (BINS - 1) as f32) * (mx - mn);
+        (lo_v, hi_v)
+    };
+
+    match src {
+        NodeBuf::Scalar(s) => {
+            let (lo, hi) = compute_bounds(&s.data);
+            let span = hi - lo;
+            let data = if !lo.is_finite() || !hi.is_finite() || span <= 1e-6 {
+                s.data.iter().map(|&v| v.clamp(0.0, 1.0)).collect()
+            } else {
+                let inv = 1.0 / span;
+                s.data.iter().map(|&v| ((v - lo) * inv).clamp(0.0, 1.0)).collect()
+            };
+            NodeBuf::Scalar(ScalarBuf {
+                width: s.width,
+                height: s.height,
+                data,
+            })
+        }
+        NodeBuf::Color(c) => {
+            let mut rgb = Vec::with_capacity(c.data.len() * 3);
+            for p in &c.data {
+                rgb.push(p[0]);
+                rgb.push(p[1]);
+                rgb.push(p[2]);
+            }
+            let (lo, hi) = compute_bounds(&rgb);
+            let span = hi - lo;
+            let data = if !lo.is_finite() || !hi.is_finite() || span <= 1e-6 {
+                c.data
+                    .iter()
+                    .map(|p| [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0), p[2].clamp(0.0, 1.0), 1.0])
+                    .collect()
+            } else {
+                let inv = 1.0 / span;
+                c.data
+                    .iter()
+                    .map(|p| {
+                        [
+                            ((p[0] - lo) * inv).clamp(0.0, 1.0),
+                            ((p[1] - lo) * inv).clamp(0.0, 1.0),
+                            ((p[2] - lo) * inv).clamp(0.0, 1.0),
+                            1.0,
+                        ]
+                    })
+                    .collect()
+            };
+            NodeBuf::Color(ColorBuf {
+                width: c.width,
+                height: c.height,
+                data,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5432,5 +5548,50 @@ mod tests {
             _ => unreachable!(),
         };
         assert!(tc.data.iter().all(|p| p[0].is_finite() && (0.0..=1.0).contains(&p[0])));
+    }
+
+    #[test]
+    fn test_auto_levels_scalar_color_clipping_and_flat_zero_div_safety() {
+        // 1. Narrow scalar range [0.35..0.65] -> exact full [0.0..1.0] stretch
+        let mut s = ScalarBuf::new(32, 32, 0.35);
+        for i in 0..s.data.len() {
+            s.data[i] = 0.35 + 0.30 * (i as f32 / (s.data.len() - 1) as f32);
+        }
+        let stretched = match auto_levels(&NodeBuf::Scalar(s.clone()), 0.0, 1.0) {
+            NodeBuf::Scalar(b) => b,
+            _ => unreachable!(),
+        };
+        let (mn, mx, _, _) = stretched.min_max_mean_std();
+        assert!(mn < 1e-5 && (mx - 1.0).abs() < 1e-5, "auto_levels must reach [0,1]: {mn}..{mx}");
+
+        // 2. Quantile clipping clamps tails cleanly
+        let clipped = match auto_levels(&NodeBuf::Scalar(s), 0.1, 0.9) {
+            NodeBuf::Scalar(b) => b,
+            _ => unreachable!(),
+        };
+        assert_eq!(clipped.data[0], 0.0);
+        assert_eq!(clipped.data[clipped.data.len() - 1], 1.0);
+        assert!(clipped.data[50] == 0.0 && clipped.data[clipped.data.len() - 50] == 1.0);
+
+        // 3. Flat constant buffer -> zero division-by-zero safety (no NaN/Inf, preserves value)
+        let flat = ScalarBuf::new(16, 16, 0.42);
+        let flat_out = match auto_levels(&NodeBuf::Scalar(flat), 0.0, 1.0) {
+            NodeBuf::Scalar(b) => b,
+            _ => unreachable!(),
+        };
+        assert!(flat_out.data.iter().all(|&v| v.is_finite() && (v - 0.42).abs() < 1e-5));
+
+        // 4. Color buffer preserves hue ratio while stretching dynamic range to [0, 1]
+        let mut cb = ColorBuf::new(16, 16, [0.3, 0.4, 0.5, 1.0]);
+        for i in 0..cb.data.len() {
+            let t = i as f32 / (cb.data.len() - 1) as f32;
+            cb.data[i] = [0.25 + 0.2 * t, 0.30 + 0.25 * t, 0.35 + 0.30 * t, 1.0];
+        }
+        let c_out = match auto_levels(&NodeBuf::Color(cb), 0.0, 1.0) {
+            NodeBuf::Color(b) => b,
+            _ => unreachable!(),
+        };
+        assert!(c_out.data[0][0] < 1e-5 && (c_out.data[c_out.data.len() - 1][2] - 1.0).abs() < 1e-5);
+        assert!(c_out.data.iter().all(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite()));
     }
 }

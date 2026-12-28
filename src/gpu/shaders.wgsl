@@ -4455,3 +4455,130 @@ fn op_lathe_spin(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sunburst = 0.5 + 0.5 * ((lx * lx - ly * ly) / (d2 + 1e-4));
     out_s[idx] = clamp(base * (1.0 - r_amt * 0.45) + sunburst * (r_amt * 0.45), 0.0, 1.0);
 }
+
+// ---------- Chesterfield Diamond-Tufted Leather (tufted_leather) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_tufted_leather(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let c = f32(clamp(P.u_extra.x, 2u, 32u));
+    let r = f32(clamp(P.u_extra.y, 2u, 32u));
+    let pf = clamp(P.p0.x, 0.1, 1.5);
+    let cr = clamp(P.p0.y, 0.0, 1.0);
+    let btn_r = clamp(P.p0.z, 0.04, 0.30);
+
+    let gx = ((f32(gid.x) + 0.5) / f32(P.dims.x)) * c;
+    let gy = ((f32(gid.y) + 0.5) / f32(P.dims.y)) * r;
+    let fu = fract1(gx + gy) - 0.5;
+    let fv = fract1(gx - gy) - 0.5;
+
+    let dome_base = max(cos(PI * fu) * cos(PI * fv), 0.0);
+    let dome_exp = clamp(1.15 - 0.62 * pf, 0.22, 1.2);
+    let dome = pow(dome_base, dome_exp);
+
+    let bx = 0.5 - abs(fu);
+    let by = 0.5 - abs(fv);
+    let d_crease = min(bx, by);
+    let fold = exp(-d_crease * 18.0) * cr * 0.40;
+    let pinch = sin(d_crease * 36.0) * exp(-d_crease * 14.0) * cr * 0.05;
+
+    let r_btn = sqrt(bx * bx + by * by);
+    let well_s = max(btn_r * 1.85, 0.05);
+    let well = exp(-(r_btn / well_s) * (r_btn / well_s)) * 0.34;
+    let cushion = clamp(0.18 + 0.80 * dome - fold + pinch - well, 0.04, 1.0);
+
+    let btn_m = 1.0 - smoothstep(btn_r * 0.80, btn_r, r_btn);
+    let q = clamp(r_btn / btn_r, 0.0, 1.0);
+    let cap = 0.24 + 0.44 * sqrt(max(1.0 - q * q, 0.0));
+    out_s[idx] = clamp(cushion * (1.0 - btn_m) + cap * btn_m, 0.0, 1.0);
+}
+
+// ---------- Periodic Woven Rattan / Bamboo Cane Lattice (rattan_weave) ----------
+
+fn rattan_cane_prof(dist: f32, half_w: f32, bev: f32) -> f32 {
+    let q = abs(dist) / half_w;
+    if (q >= 1.0) { return 0.0; }
+    let edge = 1.0 - smoothstep(1.0 - bev, 1.0, q);
+    let crown = sqrt(max(1.0 - 0.65 * q * q, 0.0));
+    let rib = 0.95 + 0.05 * cos(q * 6.0 * PI);
+    return edge * crown * rib;
+}
+
+@compute @workgroup_size(16, 16)
+fn op_rattan_weave(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let ov = i32(clamp(P.u_extra.y, 1u, 4u));
+    let period = 2 * ov;
+    let n = max(i32(clamp(P.u_extra.x, 2u, 64u)) / period, 1) * period;
+    let half_w = 0.5 * clamp(P.p0.x, 0.25, 0.95);
+    let bev = clamp(P.p0.y, 0.02, 0.50);
+
+    let gx = ((f32(gid.x) + 0.5) / f32(P.dims.x)) * f32(n);
+    let gy = ((f32(gid.y) + 0.5) / f32(P.dims.y)) * f32(n);
+    let ix = i32(floor(gx));
+    let iy = i32(floor(gy));
+    let fx = gx - f32(ix) - 0.5;
+    let fy = gy - f32(iy) - 0.5;
+
+    let t_warp = ((gy + f32(ix)) / f32(ov)) * PI;
+    let t_weft = ((gx + f32(iy)) / f32(ov)) * PI;
+    let h_warp = rattan_cane_prof(fx, half_w, bev) * (0.62 + 0.38 * sin(t_warp));
+    let h_weft = rattan_cane_prof(fy, half_w, bev) * (0.62 - 0.38 * sin(t_weft));
+    out_s[idx] = clamp(max(h_warp, h_weft), 0.0, 1.0);
+}
+
+// ---------- Moroccan 8-Pointed Star & Cross Zellige Mosaic (zellige) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_zellige(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let sc = i32(clamp(P.u_extra.x, 2u, 32u));
+    let out_mode = P.u_extra.y;
+    let g = clamp(P.p0.x, 0.0, 0.35);
+    let b = clamp(P.p0.y, 0.01, 0.45);
+    let seed = P.dims.z;
+    let inv_sq2 = 0.70710678;
+    let a = 0.5 * inv_sq2;
+
+    let gx = ((f32(gid.x) + 0.5) / f32(P.dims.x)) * f32(sc);
+    let gy = ((f32(gid.y) + 0.5) / f32(P.dims.y)) * f32(sc);
+    let ix = i32(floor(gx));
+    let iy = i32(floor(gy));
+    let fx = gx - f32(ix) - 0.5;
+    let fy = gy - f32(iy) - 0.5;
+
+    let ax = abs(fx);
+    let ay = abs(fy);
+    let d_sq0 = max(ax, ay) - a;
+    let d_sq45 = (ax + ay) * inv_sq2 - a;
+    let d_star = min(d_sq0, d_sq45);
+    let is_star = d_star <= 0.0;
+
+    if (out_mode == 2u) {
+        out_s[idx] = select(0.0, 1.0, is_star);
+        return;
+    }
+
+    var h0: u32 = 0u;
+    if (is_star) {
+        let wx = ((ix % sc) + sc) % sc;
+        let wy = ((iy % sc) + sc) % sc;
+        h0 = hash2(wx * 2, wy * 2, seed);
+    } else {
+        let cx = ((ix + select(0, 1, fx >= 0.0)) % sc + sc) % sc;
+        let cy = ((iy + select(0, 1, fy >= 0.0)) % sc + sc) % sc;
+        h0 = hash2(cx * 2 + 1, cy * 2 + 1, seed + 0x517cc1b7u);
+    }
+    if (out_mode == 1u) {
+        out_s[idx] = hash_f32(h0);
+        return;
+    }
+
+    let norm_dist = clamp(abs(d_star) / (0.5 - a), 0.0, 1.0);
+    let prof = smoothstep(g, g + b, norm_dist);
+    let rand_h = 0.88 + 0.12 * hash_f32(hash_u32(h0 + 0x9e3779b9u));
+    out_s[idx] = clamp(prof * rand_h, 0.0, 1.0);
+}

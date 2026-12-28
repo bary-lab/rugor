@@ -299,6 +299,12 @@ mod inner {
             connect_8: bool,
             kind: FloodFillOpKind,
         },
+        AutoLevels {
+            src: NodeSlot,
+            dst: NodeSlot,
+            low_clip: f32,
+            high_clip: f32,
+        },
     }
 
     impl GpuStep {
@@ -882,6 +888,102 @@ mod inner {
                     let out_bytes = f32_slice_to_le_bytes(&result.data);
                     ctx.queue.write_buffer(&s_bufs[*dst_s], 0, &out_bytes);
                     ff_cache.retain(|&(src_i, _, _), _| src_i != *dst_s);
+                }
+                GpuStep::AutoLevels {
+                    src,
+                    dst,
+                    low_clip,
+                    high_clip,
+                } => {
+                    let n_px = (w as usize) * (h as usize);
+                    match (src.kind, dst.kind) {
+                        (SlotKind::Scalar, SlotKind::Scalar) => {
+                            encoder.copy_buffer_to_buffer(
+                                &s_bufs[src.pool_idx],
+                                0,
+                                st_hgt,
+                                0,
+                                s_bytes,
+                            );
+                            ctx.queue.submit(std::iter::once(encoder.finish()));
+                            encoder = ctx.device.create_command_encoder(
+                                &wgpu::CommandEncoderDescriptor {
+                                    label: Some("rugor-dag-seg"),
+                                },
+                            );
+                            has_pending_dispatches = false;
+
+                            let sl = st_hgt.slice(..);
+                            sl.map_async(wgpu::MapMode::Read, |_| {});
+                            ctx.device
+                                .poll(wgpu::PollType::wait_indefinitely())
+                                .map_err(|e| format!("gpu auto_levels poll failed: {e}"))?;
+                            let view = sl
+                                .get_mapped_range()
+                                .map_err(|e| format!("gpu auto_levels map failed: {e}"))?;
+                            let host_s = le_bytes_to_f32_vec(&view, n_px);
+                            drop(view);
+                            st_hgt.unmap();
+
+                            let res = crate::cpu::filters::auto_levels(
+                                &crate::image::NodeBuf::Scalar(ScalarBuf {
+                                    width: w,
+                                    height: h,
+                                    data: host_s,
+                                }),
+                                *low_clip,
+                                *high_clip,
+                            );
+                            if let crate::image::NodeBuf::Scalar(sb) = res {
+                                let out_bytes = f32_slice_to_le_bytes(&sb.data);
+                                ctx.queue.write_buffer(&s_bufs[dst.pool_idx], 0, &out_bytes);
+                                ff_cache.retain(|&(src_i, _, _), _| src_i != dst.pool_idx);
+                            }
+                        }
+                        (SlotKind::Color, SlotKind::Color) => {
+                            encoder.copy_buffer_to_buffer(
+                                &c_bufs[src.pool_idx],
+                                0,
+                                st_alb,
+                                0,
+                                c_bytes,
+                            );
+                            ctx.queue.submit(std::iter::once(encoder.finish()));
+                            encoder = ctx.device.create_command_encoder(
+                                &wgpu::CommandEncoderDescriptor {
+                                    label: Some("rugor-dag-seg"),
+                                },
+                            );
+                            has_pending_dispatches = false;
+
+                            let sl = st_alb.slice(..);
+                            sl.map_async(wgpu::MapMode::Read, |_| {});
+                            ctx.device
+                                .poll(wgpu::PollType::wait_indefinitely())
+                                .map_err(|e| format!("gpu auto_levels color poll failed: {e}"))?;
+                            let view = sl
+                                .get_mapped_range()
+                                .map_err(|e| format!("gpu auto_levels color map failed: {e}"))?;
+                            let host_c = unpack_f16_rgba_fast(&view, n_px);
+                            drop(view);
+                            st_alb.unmap();
+
+                            let res = crate::cpu::filters::auto_levels(
+                                &crate::image::NodeBuf::Color(ColorBuf {
+                                    width: w,
+                                    height: h,
+                                    data: host_c,
+                                }),
+                                *low_clip,
+                                *high_clip,
+                            );
+                            if let crate::image::NodeBuf::Color(cb) = res {
+                                let packed = pack_f16_rgba(&cb.data);
+                                ctx.queue.write_buffer(&c_bufs[dst.pool_idx], 0, &packed);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -3386,6 +3488,47 @@ mod inner {
                 params.p0[1] = node.get_f32("noise", 0.3);
                 params.p0[2] = node.get_f32("radial", 0.2);
                 Ok(push_s("op_lathe_spin", params, None, None, None, None, pool, dispatches))
+            }
+            "tufted_leather" => {
+                params.u_extra[0] = node.get_u32("cols", 6);
+                params.u_extra[1] = node.get_u32("rows", 6);
+                params.p0[0] = node.get_f32("puff", 0.8);
+                params.p0[1] = node.get_f32("crease", 0.35);
+                params.p0[2] = node.get_f32("button", 0.14);
+                Ok(push_s("op_tufted_leather", params, None, None, None, None, pool, dispatches))
+            }
+            "rattan_weave" => {
+                params.u_extra[0] = node.get_u32("scale", 8);
+                params.u_extra[1] = node.get_u32("over", 2);
+                params.p0[0] = node.get_f32("strip", 0.65);
+                params.p0[1] = node.get_f32("bevel", 0.2);
+                Ok(push_s("op_rattan_weave", params, None, None, None, None, pool, dispatches))
+            }
+            "zellige" => {
+                params.u_extra[0] = node.get_u32("scale", 4);
+                params.u_extra[1] = match node.get_str("out", "height").to_ascii_lowercase().as_str() {
+                    "id" => 1,
+                    "mask" | "star" => 2,
+                    _ => 0,
+                };
+                params.p0[0] = node.get_f32("grout", 0.05);
+                params.p0[1] = node.get_f32("bevel", 0.12);
+                Ok(push_s("op_zellige", params, None, None, None, None, pool, dispatches))
+            }
+            "auto_levels" => {
+                let src_id = node.get_ref("src").ok_or("auto_levels requires src")?;
+                let src = *slots.get(src_id).ok_or("auto_levels missing src")?;
+                let dst = match src.kind {
+                    SlotKind::Scalar => NodeSlot { kind: SlotKind::Scalar, pool_idx: pool.alloc_s() },
+                    SlotKind::Color => NodeSlot { kind: SlotKind::Color, pool_idx: pool.alloc_c() },
+                };
+                dispatches.push(GpuStep::AutoLevels {
+                    src,
+                    dst,
+                    low_clip: node.get_f32("low_clip", 0.0),
+                    high_clip: node.get_f32("high_clip", 1.0),
+                });
+                Ok(dst)
             }
             "dust_accumulate" => {
                 let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;

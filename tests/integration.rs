@@ -4800,15 +4800,15 @@ material "pcb_cyber_panel_93ops" {
 #[test]
 fn test_96ops_and_37_presets_milestone_catalog() {
     let specs = rugor::dsl::all_op_specs();
-    assert_eq!(specs.len(), 96, "v1.4.36 must expose exact 96 periodic procedural ops");
-    assert_eq!(PRESETS.len(), 37, "v1.4.36 must ship exact 37 flagship AAA presets");
+    assert!(specs.len() >= 96, "v1.4.36+ must expose >= 96 periodic procedural ops");
+    assert!(PRESETS.len() >= 37, "v1.4.36+ must ship >= 37 flagship AAA presets");
     for required in ["chainmail", "fan_cobble", "lathe_spin"] {
         assert!(specs.iter().any(|&(op, _, _)| op == required));
     }
     let bin = env!("CARGO_BIN_EXE_rugor");
     let out = std::process::Command::new(bin).arg("ops").output().expect("run rugor ops");
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).count(), 96);
+    assert!(String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).count() >= 96);
 }
 
 #[test]
@@ -4940,5 +4940,222 @@ fn test_preset_37_cyber_pcb_motherboard_cpu_gpu_parity() {
             .sum::<f32>() / cpu.albedo.data.len() as f32;
         assert!(h_mae < 0.015, "preset #37 height MAE={h_mae:.5}");
         assert!(alb_mae < 0.015, "preset #37 albedo MAE={alb_mae:.5}");
+    }
+}
+
+#[test]
+fn test_100ops_and_40_presets_historic_milestone_catalog() {
+    let specs = rugor::dsl::all_op_specs();
+    assert_eq!(specs.len(), 100, "v1.4.37 must expose EXACT 100 periodic procedural ops");
+    assert_eq!(PRESETS.len(), 40, "v1.4.37 must ship EXACT 40 flagship AAA presets");
+    for required in ["tufted_leather", "rattan_weave", "zellige", "auto_levels"] {
+        assert!(specs.iter().any(|&(op, _, _)| op == required), "missing op {required}");
+    }
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let ops_out = std::process::Command::new(bin).arg("ops").output().expect("run rugor ops");
+    assert!(ops_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ops_out.stdout)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .count(),
+        100,
+        "CLI `rugor ops` must print exact 100 ops"
+    );
+    let pre_out = std::process::Command::new(bin).arg("presets").output().expect("run rugor presets");
+    assert!(pre_out.status.success());
+    let pre_txt = String::from_utf8_lossy(&pre_out.stdout);
+    for id in [
+        "medieval_chainmail_armor",
+        "european_fan_cobble",
+        "moroccan_zellige_mosaic",
+    ] {
+        assert!(pre_txt.contains(id), "CLI `rugor presets` missing {id}");
+    }
+}
+
+#[test]
+fn test_100ops_tufted_leather_and_auto_levels_cpu_gpu_parity() {
+    let dsl = r#"
+material "chesterfield_tufted_100ops" {
+  res: 128
+  seed: 371
+
+  tuft = tufted_leather(cols=6, rows=6, puff=0.8, crease=0.35, button=0.14)
+  narrow = levels(src=tuft, in_low=0.0, in_high=1.0, out_low=0.30, out_high=0.70)
+  height = auto_levels(src=narrow, low_clip=0.0, high_clip=1.0)
+  raw_col = color_ramp(src=height, stops=[0:#3e2418, 0.5:#5c3524, 1:#7d4a34])
+  albedo_hi = auto_levels(src=raw_col, low_clip=0.02, high_clip=0.98)
+  albedo = blend(a=raw_col, b=albedo_hi, mode=mix, opacity=0.35)
+  normal = height_to_normal(src=height, strength=3.0, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.025, directions=8, steps=5, strength=1.1)
+  roughness = levels(src=height, in_low=0.0, in_high=1.0, out_low=0.62, out_high=0.28)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#;
+    let g = parse_rgm(dsl).expect("parse 100ops tufted_leather");
+    let g_rt = parse_rgm(&g.to_dsl()).expect("roundtrip 100ops tufted_leather");
+    let cpu = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu 100ops tufted_leather");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(audit.passed && audit.score == 100, "100ops tufted audit: {}/100 {:?}", audit.score, audit.issues);
+    let (hmin, hmax, _, _) = cpu.height.min_max_mean_std();
+    assert!(hmin < 0.01 && hmax > 0.99, "auto_levels must normalize height to [0,1]: {hmin}..{hmax}");
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g_rt, Some(128), EvalBackend::Gpu).expect("gpu 100ops tufted_leather");
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "100ops tufted_leather+auto_levels height MAE={h_mae:.5}");
+        assert!(alb_mae < 0.015, "100ops auto_levels(Color) albedo MAE={alb_mae:.5}");
+    }
+}
+
+#[test]
+fn test_100ops_rattan_weave_and_zellige_cpu_gpu_parity() {
+    let dsl = r#"
+material "rattan_zellige_100ops" {
+  res: 128
+  seed: 372
+
+  rat = rattan_weave(scale=8, strip=0.65, bevel=0.2, over=2)
+  zel_h = zellige(scale=4, grout=0.05, bevel=0.12, out=height, seed=42)
+  zel_id = zellige(scale=4, grout=0.05, bevel=0.12, out=id, seed=42)
+  zel_m = zellige(scale=4, grout=0.05, bevel=0.12, out=mask, seed=42)
+  height = blend(a=zel_h, b=rat, mask=zel_m, mode=mix, opacity=0.45)
+  c_star = color_ramp(src=zel_id, stops=[0:#2d658c, 1:#4798a8])
+  c_cross = color_ramp(src=rat, stops=[0:#6b5234, 1:#b89464])
+  albedo = blend(a=c_cross, b=c_star, mask=zel_m, mode=mix)
+  normal = height_to_normal(src=height, strength=3.0, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.025, directions=8, steps=5, strength=1.05)
+  roughness = levels(src=zel_m, in_low=0.0, in_high=1.0, out_low=0.68, out_high=0.24)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#;
+    let g = parse_rgm(dsl).expect("parse 100ops rattan_zellige");
+    let g_rt = parse_rgm(&g.to_dsl()).expect("roundtrip 100ops rattan_zellige");
+    let cpu = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu 100ops rattan_zellige");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(audit.passed && audit.score == 100, "100ops rattan+zellige audit: {}/100 {:?}", audit.score, audit.issues);
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g_rt, Some(128), EvalBackend::Gpu).expect("gpu 100ops rattan_zellige");
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "100ops rattan+zellige height MAE={h_mae:.5}");
+        assert!(alb_mae < 0.015, "100ops rattan+zellige albedo MAE={alb_mae:.5}");
+    }
+}
+
+#[test]
+fn test_preset_38_medieval_chainmail_armor_cpu_gpu_parity() {
+    let p = find_preset("medieval_chainmail_armor").expect("preset #38 missing");
+    let g = parse_rgm(p.dsl).expect("parse preset #38");
+    assert!(g.estimated_tokens() < 550, "preset #38 tokens={}", g.estimated_tokens());
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).expect("cpu preset #38");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(audit.passed && audit.score == 100, "preset #38 CPU audit: {}/100 {:?}", audit.score, audit.issues);
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).expect("gpu preset #38");
+        let g_audit = audit_pbr_maps(&gpu);
+        assert!(g_audit.passed && g_audit.score == 100, "preset #38 GPU audit: {}/100 {:?}", g_audit.score, g_audit.issues);
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "preset #38 height MAE={h_mae:.5}");
+        assert!(alb_mae < 0.015, "preset #38 albedo MAE={alb_mae:.5}");
+    }
+}
+
+#[test]
+fn test_preset_39_european_fan_cobble_cpu_gpu_parity() {
+    let p = find_preset("european_fan_cobble").expect("preset #39 missing");
+    let g = parse_rgm(p.dsl).expect("parse preset #39");
+    assert!(g.estimated_tokens() < 550, "preset #39 tokens={}", g.estimated_tokens());
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).expect("cpu preset #39");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(audit.passed && audit.score == 100, "preset #39 CPU audit: {}/100 {:?}", audit.score, audit.issues);
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).expect("gpu preset #39");
+        let g_audit = audit_pbr_maps(&gpu);
+        assert!(g_audit.passed && g_audit.score == 100, "preset #39 GPU audit: {}/100 {:?}", g_audit.score, g_audit.issues);
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "preset #39 height MAE={h_mae:.5}");
+        assert!(alb_mae < 0.015, "preset #39 albedo MAE={alb_mae:.5}");
+    }
+}
+
+#[test]
+fn test_preset_40_moroccan_zellige_mosaic_cpu_gpu_parity() {
+    let p = find_preset("moroccan_zellige_mosaic").expect("preset #40 missing");
+    let g = parse_rgm(p.dsl).expect("parse preset #40");
+    assert!(g.estimated_tokens() < 550, "preset #40 tokens={}", g.estimated_tokens());
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).expect("cpu preset #40");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(audit.passed && audit.score == 100, "preset #40 CPU audit: {}/100 {:?}", audit.score, audit.issues);
+    assert!(cpu.clearcoat.is_some());
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).expect("gpu preset #40");
+        let g_audit = audit_pbr_maps(&gpu);
+        assert!(g_audit.passed && g_audit.score == 100, "preset #40 GPU audit: {}/100 {:?}", g_audit.score, g_audit.issues);
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "preset #40 height MAE={h_mae:.5}");
+        assert!(alb_mae < 0.015, "preset #40 albedo MAE={alb_mae:.5}");
+    }
+}
+
+#[test]
+fn test_all_40_presets_catalog_integrity_and_fast_smoke_eval() {
+    assert_eq!(PRESETS.len(), 40);
+    let mut seen = std::collections::HashSet::new();
+    for p in PRESETS {
+        assert!(seen.insert(p.id), "duplicate preset {}", p.id);
+        assert!(!p.category.is_empty() && !p.summary.is_empty());
+        let g = parse_rgm(p.dsl).unwrap_or_else(|e| panic!("preset {} parse failed: {e}", p.id));
+        let stats = g.inspect_stats(None).unwrap_or_else(|e| panic!("preset {} inspect failed: {e}", p.id));
+        assert_eq!(stats.dead_nodes, 0, "preset {} has dead nodes", p.id);
+        assert!(stats.estimated_tokens < 700, "preset {} tokens={}", p.id, stats.estimated_tokens);
+    }
+    // Smoke-verify all 3 new milestone presets via wasm_api zero-I/O JSON pipeline
+    for id in ["medieval_chainmail_armor", "european_fan_cobble", "moroccan_zellige_mosaic"] {
+        let p = find_preset(id).unwrap();
+        let json = rugor::wasm_api::synthesize_and_audit_json(p.dsl, 64).expect("wasm_api eval");
+        assert!(json.contains("\"score\": 100") || json.contains("\"score\":100"), "preset {id} wasm_api audit failed: {json}");
     }
 }

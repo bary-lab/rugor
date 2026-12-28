@@ -1455,6 +1455,118 @@ clearcoat: clearcoat
 }
 "#,
     },
+    PresetInfo {
+        id: "medieval_chainmail_armor",
+        category: "metal",
+        summary: "Battle-worn European 4-in-1 riveted steel chainmail uniting 3D Z-sorted chainmail(height|mask), auto_levels contrast normalization, brushed steel micro-scratches, and oxidized crevice grime.",
+        dsl: r#"material "medieval_chainmail_armor" {
+res: 1024
+normal_format: opengl
+seed: 3837
+cm_h = chainmail(cols=10, rows=10, wire=0.18, tilt=0.35, out=height)
+cm_m = chainmail(cols=10, rows=10, wire=0.18, tilt=0.35, out=mask)
+cm_n = auto_levels(src=cm_h, low_clip=0.0, high_clip=1.0)
+brush = aniso_scratch(mode=linear, scale=36, angle=25, density=0.55, length=0.65, depth=0.35, seed=38)
+rust_n = fbm(mode=simplex, scale=10, octaves=4, gain=0.55, seed=91)
+height = blend(a=cm_n, b=brush, mode=overlay, opacity=0.08)
+steel_col = color_ramp(src=brush, stops=[0.0:#bcc2ca, 0.5:#cdd3db, 1.0:#dfe5ec])
+crevice_col = color_ramp(src=rust_n, stops=[0.0:#4a372a, 0.5:#634835, 1.0:#7a5942])
+albedo = blend(a=crevice_col, b=steel_col, mask=cm_m, mode=mix)
+normal = height_to_normal(src=height, strength=3.4, kernel=scharr)
+ao = height_to_ao(src=height, radius=0.025, directions=10, steps=6, strength=1.15)
+r_steel = levels(src=brush, in_low=0.0, in_high=1.0, out_low=0.36, out_high=0.22)
+r_grime = constant(0.78)
+roughness = blend(a=r_grime, b=r_steel, mask=cm_m, mode=mix)
+ring_core = histogram_scan(src=cm_m, position=0.72, contrast=0.88)
+metallic = levels(src=ring_core, in_low=0.0, in_high=1.0, out_low=0.0, out_high=0.92)
+output {
+albedo: albedo
+normal: normal
+roughness: roughness
+metallic: metallic
+height: height
+ao: ao
+}
+}
+"#,
+    },
+    PresetInfo {
+        id: "european_fan_cobble",
+        category: "stone",
+        summary: "Historic European piazza peacock-tail porphyry cobblestone paving uniting fan_cobble(height|id), auto_levels relief, sandy lime mortar seams, and directional dust_accumulate crevice moss.",
+        dsl: r#"material "european_fan_cobble" {
+res: 1024
+normal_format: opengl
+seed: 3937
+fc_h = fan_cobble(scale=4, rings=4, stones=7, grout=0.06, bevel=0.12, out=height, seed=39)
+fc_id = fan_cobble(scale=4, rings=4, stones=7, grout=0.06, bevel=0.12, out=id, seed=39)
+grain = fbm(mode=simplex, scale=22, octaves=4, gain=0.55, seed=71)
+h_raw = blend(a=fc_h, b=grain, mode=overlay, opacity=0.12)
+height = auto_levels(src=h_raw, low_clip=0.0, high_clip=1.0)
+grout_m = histogram_scan(src=fc_h, position=0.16, contrast=0.85, invert=1)
+dust_m = dust_accumulate(src=height, azimuth=90, tilt=0.5, contrast=1.8, crevice_bias=0.6)
+stone_col = color_ramp(src=fc_id, stops=[0.0:#5c544e, 0.45:#786f67, 0.8:#91877d, 1.0:#a69c90])
+mortar_col = color(#6d655b)
+moss_col = color(#5d6c4d)
+paving = blend(a=stone_col, b=mortar_col, mask=grout_m, mode=mix)
+albedo = blend(a=paving, b=moss_col, mask=dust_m, mode=mix, opacity=0.22)
+normal = height_to_normal(src=height, strength=3.4, kernel=scharr)
+ao = height_to_ao(src=height, radius=0.03, directions=10, steps=6, strength=1.15)
+r_stone = levels(src=grain, in_low=0.0, in_high=1.0, out_low=0.58, out_high=0.44)
+r_mortar = constant(0.88)
+roughness = blend(a=r_stone, b=r_mortar, mask=grout_m, mode=mix)
+metallic = constant(0.0)
+output {
+albedo: albedo
+normal: normal
+roughness: roughness
+metallic: metallic
+height: height
+ao: ao
+}
+}
+"#,
+    },
+    PresetInfo {
+        id: "moroccan_zellige_mosaic",
+        category: "ceramic",
+        summary: "Hand-chiseled Moroccan Moorish 8-pointed star & cross zellige tile mosaic uniting zellige(height|id|mask), cobalt-turquoise & ivory tin glazes, sandy lime grout, and mirror ceramic clearcoat.",
+        dsl: r#"material "moroccan_zellige_mosaic" {
+res: 1024
+normal_format: opengl
+seed: 4037
+zel_h = zellige(scale=4, grout=0.05, bevel=0.12, out=height, seed=40)
+zel_id = zellige(scale=4, grout=0.05, bevel=0.12, out=id, seed=40)
+zel_m = zellige(scale=4, grout=0.05, bevel=0.12, out=mask, seed=40)
+glaze_w = fbm(mode=simplex, scale=14, octaves=3, gain=0.5, seed=82)
+height = blend(a=zel_h, b=glaze_w, mode=overlay, opacity=0.06)
+grout_m = histogram_scan(src=zel_h, position=0.18, contrast=0.85, invert=1)
+star_col = color_ramp(src=zel_id, stops=[0.0:#265b8c, 0.5:#2b7598, 1.0:#3594a0])
+cross_col = color_ramp(src=zel_id, stops=[0.0:#b6ae9e, 0.5:#c6bfb0, 1.0:#d4cdc0])
+tile_col = blend(a=cross_col, b=star_col, mask=zel_m, mode=mix)
+mortar_col = color(#7c756b)
+albedo = blend(a=tile_col, b=mortar_col, mask=grout_m, mode=mix)
+normal = height_to_normal(src=height, strength=3.2, kernel=scharr)
+ao = height_to_ao(src=height, radius=0.025, directions=10, steps=6, strength=1.1)
+r_tile = levels(src=glaze_w, in_low=0.0, in_high=1.0, out_low=0.24, out_high=0.14)
+r_grout = constant(0.86)
+roughness = blend(a=r_tile, b=r_grout, mask=grout_m, mode=mix)
+metallic = constant(0.0)
+cc_tile = constant(0.92)
+cc_grout = constant(0.06)
+clearcoat = blend(a=cc_tile, b=cc_grout, mask=grout_m, mode=mix)
+output {
+albedo: albedo
+normal: normal
+roughness: roughness
+metallic: metallic
+height: height
+ao: ao
+clearcoat: clearcoat
+}
+}
+"#,
+    },
 ];
 
 pub fn find_preset(name: &str) -> Option<&'static PresetInfo> {

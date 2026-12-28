@@ -1,0 +1,32 @@
+material "medieval_chainmail_armor" {
+  res: 1024
+  normal_format: opengl
+  seed: 3837
+
+  cm_h = chainmail(cols=10, rows=10, wire=0.18, tilt=0.35, out=height)
+  cm_m = chainmail(cols=10, rows=10, wire=0.18, tilt=0.35, out=mask)
+  cm_n = auto_levels(src=cm_h, low_clip=0.0, high_clip=1.0)
+  brush = aniso_scratch(mode=linear, scale=36, angle=25, density=0.55, length=0.65, depth=0.35, seed=38)
+  rust_n = fbm(mode=simplex, scale=10, octaves=4, gain=0.55, seed=91)
+  height = blend(a=cm_n, b=brush, mode=overlay, opacity=0.08)
+
+  steel_col = color_ramp(src=brush, stops=[0.0:#bcc2ca, 0.5:#cdd3db, 1.0:#dfe5ec])
+  crevice_col = color_ramp(src=rust_n, stops=[0.0:#4a372a, 0.5:#634835, 1.0:#7a5942])
+  albedo = blend(a=crevice_col, b=steel_col, mask=cm_m, mode=mix)
+  normal = height_to_normal(src=height, strength=3.4, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.025, directions=10, steps=6, strength=1.15)
+  r_steel = levels(src=brush, in_low=0.0, in_high=1.0, out_low=0.36, out_high=0.22)
+  r_grime = constant(0.78)
+  roughness = blend(a=r_grime, b=r_steel, mask=cm_m, mode=mix)
+  ring_core = histogram_scan(src=cm_m, position=0.72, contrast=0.88)
+  metallic = levels(src=ring_core, in_low=0.0, in_high=1.0, out_low=0.0, out_high=0.92)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
