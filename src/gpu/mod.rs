@@ -2330,6 +2330,18 @@ mod inner {
                 ];
                 Ok(push_s("op_shape_splatter", params, None, None, None, None, pool, dispatches))
             }
+            "scales" => {
+                params.u_extra[0] = node.get_u32("cols", 8).clamp(2, 64);
+                params.u_extra[1] = node.get_u32("rows", 8).clamp(2, 64);
+                params.u_extra[2] = u32::from(node.get_str("out", "height").eq_ignore_ascii_case("id"));
+                params.p0 = [
+                    node.get_f32("overlap", 0.35),
+                    node.get_f32("bevel", 0.25),
+                    node.get_f32("jitter", 0.1),
+                    0.0,
+                ];
+                Ok(push_s("op_scales", params, None, None, None, None, pool, dispatches))
+            }
             "kuwahara" => {
                 let src_id = node.get_ref("src").ok_or("kuwahara requires src")?;
                 let src = *slots.get(src_id).ok_or("kuwahara missing src")?;
@@ -2693,6 +2705,49 @@ mod inner {
                 ];
                 let out = push_c("op_color_balance", params, None, None, None, Some(src_c), None, pool, dispatches);
                 if let Some(t) = tmp_c { pool.free_c(t); }
+                Ok(out)
+            }
+            "flow_warp" => {
+                let src_id = node.get_ref("src").ok_or("flow_warp requires src")?;
+                let src = *slots.get(src_id).ok_or("flow_warp missing src")?;
+                let (guide_s, tmp_g) = get_scalar_input(node, "guide", slots, pool, dispatches, w, h)?;
+                params.u_extra[0] = node.get_u32("steps", 4).clamp(1, 16);
+                params.p0 = [
+                    node.get_f32("strength", 0.04),
+                    node.get_f32("gravity", 0.5),
+                    0.0,
+                    0.0,
+                ];
+                let out = match src.kind {
+                    SlotKind::Color => {
+                        params.dims[3] = 1;
+                        push_c(
+                            "op_flow_warp",
+                            params,
+                            None,
+                            Some(guide_s),
+                            None,
+                            Some(src.pool_idx),
+                            None,
+                            pool,
+                            dispatches,
+                        )
+                    }
+                    SlotKind::Scalar => {
+                        params.dims[3] = 0;
+                        push_s(
+                            "op_flow_warp",
+                            params,
+                            Some(src.pool_idx),
+                            Some(guide_s),
+                            None,
+                            None,
+                            pool,
+                            dispatches,
+                        )
+                    }
+                };
+                if let Some(t) = tmp_g { pool.free_s(t); }
                 Ok(out)
             }
             "transform" => {

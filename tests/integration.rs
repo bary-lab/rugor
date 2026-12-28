@@ -2545,7 +2545,7 @@ fn test_cli_from_image_tileable_variance_preserving_seam_heal() {
 
 #[test]
 fn test_64ops_shape_splatter_color_balance_and_calacatta_preset_cpu_gpu_parity() {
-    assert_eq!(rugor::dsl::all_op_specs().len(), 64);
+    assert!(rugor::dsl::all_op_specs().len() >= 64);
 
     // 1. shape_splatter (pebble + add/max) + color_balance (preserve_luma=0/1) CPU↔GPU parity
     let dsl = r#"material "terrazzo_splatter_64" {
@@ -2694,5 +2694,157 @@ fn test_20_presets_milestone_terrazzo_and_corrugated_iron_cpu_gpu_parity() {
             assert!(r_mae < 0.015, "{id} roughness CPU/GPU drift: {r_mae:.5}");
             assert!(m_mae < 0.015, "{id} metallic CPU/GPU drift: {m_mae:.5}");
         }
+    }
+}
+
+#[test]
+fn test_dne_bit_exact_and_cli_graph_mermaid_dot() {
+    let dsl_with_dead = r#"material "dead_branch_demo" {
+  res: 128
+  normal_format: opengl
+  seed: 18
+
+  base_h = fbm(mode=simplex, scale=6, octaves=4, gain=0.55)
+  unused_noise = voronoi(scale=8, mode=f1)
+  unused_warp = invert(src=unused_noise)
+  unused_color = color_ramp(src=unused_warp, stops=[0.0:#222222, 1.0:#eeeeee])
+
+  albedo = color_ramp(src=base_h, stops=[0.0:#4a443e, 1.0:#b8aa98])
+  normal = height_to_normal(src=base_h, strength=3.0, kernel=scharr)
+  ao = height_to_ao(src=base_h, radius=0.025, directions=8, steps=6, strength=1.0)
+  roughness = levels(src=base_h, in_low=0.0, in_high=1.0, out_low=0.75, out_high=0.35)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: base_h
+    ao: ao
+  }
+}
+"#;
+    let raw_g = parse_rgm(dsl_with_dead).unwrap();
+    let (opt_g, rep) = rugor::dsl::optimize_graph_dne(&raw_g).unwrap();
+    assert_eq!(rep.before_nodes, 9);
+    assert_eq!(rep.after_nodes, 6);
+    assert_eq!(rep.removed_nodes.len(), 3);
+
+    // Bit-exact per-pixel equivalence across ALL PBR channels after DNE!
+    let m_raw = evaluate(&raw_g, Some(128), EvalBackend::Cpu).unwrap();
+    let m_opt = evaluate(&opt_g, Some(128), EvalBackend::Cpu).unwrap();
+    assert_eq!(m_raw.albedo.data, m_opt.albedo.data);
+    assert_eq!(m_raw.normal.data, m_opt.normal.data);
+    assert_eq!(m_raw.roughness.data, m_opt.roughness.data);
+    assert_eq!(m_raw.metallic.data, m_opt.metallic.data);
+    assert_eq!(m_raw.height.data, m_opt.height.data);
+    assert_eq!(m_raw.ao.data, m_opt.ao.data);
+
+    // CLI `rugor graph --format mermaid|dot` & `rugor inspect --json` dead_nodes check
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp_dir = std::env::temp_dir().join(format!("rugor_graph_v1418_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let rgm_path = tmp_dir.join("dead_branch.rgm");
+    fs::write(&rgm_path, dsl_with_dead).unwrap();
+
+    let insp = std::process::Command::new(bin)
+        .args(["inspect", "-i", rgm_path.to_str().unwrap(), "--static", "--json"])
+        .output()
+        .expect("run rugor inspect");
+    assert!(insp.status.success());
+    let insp_j = parse_json(&String::from_utf8_lossy(&insp.stdout)).unwrap();
+    assert_eq!(insp_j.get("dead_nodes").unwrap().as_u64(), Some(3));
+
+    let mmd_out = tmp_dir.join("dag.mmd");
+    let st1 = std::process::Command::new(bin)
+        .args([
+            "graph",
+            "-i",
+            rgm_path.to_str().unwrap(),
+            "--format",
+            "mermaid",
+            "-o",
+            mmd_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run rugor graph mermaid");
+    assert!(st1.status.success());
+    let mmd = fs::read_to_string(&mmd_out).unwrap();
+    assert!(mmd.starts_with("flowchart LR\n"));
+    assert!(mmd.contains("[DEAD]"));
+    assert!(mmd.contains("==>|albedo| PBR_OUTPUT"));
+
+    let st2 = std::process::Command::new(bin)
+        .args([
+            "graph",
+            "-i",
+            rgm_path.to_str().unwrap(),
+            "--format",
+            "dot",
+            "--dne",
+        ])
+        .output()
+        .expect("run rugor graph dot --dne");
+    assert!(st2.status.success());
+    let dot = String::from_utf8_lossy(&st2.stdout);
+    assert!(dot.starts_with("digraph \"dead_branch_demo\" {\n"));
+    assert!(!dot.contains("unused_noise"));
+    assert!(dot.contains("-> \"PBR_OUTPUT\" [label=\"height\""));
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_66ops_flow_warp_and_scales_cpu_gpu_parity() {
+    assert_eq!(rugor::dsl::all_op_specs().len(), 66);
+
+    let dsl = r#"material "rain_streaked_slate_shingles_66" {
+  res: 128
+  normal_format: opengl
+  seed: 66
+
+  shingles = scales(cols=6, rows=8, overlap=0.35, bevel=0.22, jitter=0.1, out=height, seed=11)
+  shingle_id = scales(cols=6, rows=8, overlap=0.35, bevel=0.22, jitter=0.1, out=id, seed=11)
+  stains_raw = fbm(mode=simplex, scale=8, octaves=4, gain=0.55, seed=29)
+  stains = flow_warp(src=stains_raw, guide=shingles, strength=0.05, steps=5, gravity=0.7)
+
+  height = blend(a=shingles, b=stains, mode=overlay, opacity=0.14)
+  raw_col = color_ramp(src=shingle_id, stops=[0.0:#4a5058, 0.5:#5c646d, 1.0:#737b84])
+  albedo = flow_warp(src=raw_col, guide=shingles, strength=0.03, steps=4, gravity=0.6)
+  normal = height_to_normal(src=height, strength=3.4, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.028, directions=8, steps=6, strength=1.1)
+  roughness = levels(src=stains, in_low=0.0, in_high=1.0, out_low=0.78, out_high=0.36)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#;
+    let g = parse_rgm(dsl).unwrap();
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).unwrap();
+    let rep = audit_pbr_maps(&cpu);
+    assert_eq!(rep.score, 100, "shingles 66ops CPU audit failed: {:?}", rep.issues);
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).unwrap();
+        let n = cpu.height.data.len() as f32;
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        let r_mae = cpu.roughness.data.iter().zip(gpu.roughness.data.iter())
+            .map(|(a, b)| (a - b).abs()).sum::<f32>() / n;
+        let a_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / n;
+        assert!(h_mae < 0.015, "scales CPU/GPU height drift: {h_mae:.5}");
+        assert!(r_mae < 0.015, "flow_warp scalar CPU/GPU drift: {r_mae:.5}");
+        assert!(a_mae < 0.015, "flow_warp color CPU/GPU drift: {a_mae:.5}");
     }
 }

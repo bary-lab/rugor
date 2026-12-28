@@ -3022,6 +3022,91 @@ pub fn color_balance(
     })
 }
 
+/// Downhill + Gravity Semi-Lagrangian Flow Advection (`flow_warp`).
+/// Advects `src` (Scalar or Color) along the torus-periodic downhill gradient of `guide`
+/// combined with vertical `gravity`, accumulating multi-step streaks for rain stains,
+/// rust drips below rivets, and lava/erosion flow trails.
+pub fn flow_warp(
+    src: &NodeBuf,
+    guide: &ScalarBuf,
+    strength: f32,
+    steps: u32,
+    gravity: f32,
+) -> NodeBuf {
+    let st = strength.clamp(0.0, 0.25);
+    let n_steps = steps.clamp(1, 16);
+    let grav = gravity.clamp(-2.0, 2.0);
+    let step_len = st / n_steps as f32;
+    let eps = 0.005f32;
+    let inv_2eps = 1.0 / (2.0 * eps);
+
+    let advect_step = |cu: &mut f32, cv: &mut f32| {
+        let gx = (guide.sample_bilinear(*cu + eps, *cv) - guide.sample_bilinear(*cu - eps, *cv))
+            * inv_2eps;
+        let gy = (guide.sample_bilinear(*cu, *cv + eps) - guide.sample_bilinear(*cu, *cv - eps))
+            * inv_2eps;
+        let mut vx = gx;
+        let mut vy = gy - grav;
+        let mag = (vx * vx + vy * vy).sqrt();
+        if mag > 1.0 {
+            vx /= mag;
+            vy /= mag;
+        }
+        *cu = (*cu + vx * step_len).rem_euclid(1.0);
+        *cv = (*cv + vy * step_len).rem_euclid(1.0);
+    };
+
+    match src {
+        NodeBuf::Scalar(s) => {
+            let inv_w = 1.0 / s.width.max(1) as f32;
+            let inv_h = 1.0 / s.height.max(1) as f32;
+            NodeBuf::Scalar(parallel_rows_scalar(s.width, s.height, |x, y| {
+                let mut cu = x as f32 * inv_w;
+                let mut cv = y as f32 * inv_h;
+                let mut sum = s.sample_bilinear(cu, cv);
+                let mut wsum = 1.0f32;
+                let mut w_cur = 1.0f32;
+                for _ in 0..n_steps {
+                    advect_step(&mut cu, &mut cv);
+                    w_cur *= 0.78;
+                    sum += s.sample_bilinear(cu, cv) * w_cur;
+                    wsum += w_cur;
+                }
+                (sum / wsum).clamp(0.0, 1.0)
+            }))
+        }
+        NodeBuf::Color(c) => {
+            let inv_w = 1.0 / c.width.max(1) as f32;
+            let inv_h = 1.0 / c.height.max(1) as f32;
+            NodeBuf::Color(parallel_rows_color(c.width, c.height, |x, y| {
+                let mut cu = x as f32 * inv_w;
+                let mut cv = y as f32 * inv_h;
+                let p0 = c.sample_bilinear(cu, cv);
+                let mut sr = p0[0];
+                let mut sg = p0[1];
+                let mut sb = p0[2];
+                let mut wsum = 1.0f32;
+                let mut w_cur = 1.0f32;
+                for _ in 0..n_steps {
+                    advect_step(&mut cu, &mut cv);
+                    w_cur *= 0.78;
+                    let p = c.sample_bilinear(cu, cv);
+                    sr += p[0] * w_cur;
+                    sg += p[1] * w_cur;
+                    sb += p[2] * w_cur;
+                    wsum += w_cur;
+                }
+                [
+                    (sr / wsum).clamp(0.0, 1.0),
+                    (sg / wsum).clamp(0.0, 1.0),
+                    (sb / wsum).clamp(0.0, 1.0),
+                    1.0,
+                ]
+            }))
+        }
+    }
+}
+
 /// Photo Delighting filter: removes uneven low-frequency cast shadows and specular hotspots
 /// via two-scale high-pass illumination ratio while preserving global albedo brightness.
 pub fn delight(src: &NodeBuf, radius: f32, strength: f32) -> NodeBuf {
@@ -3894,5 +3979,38 @@ mod tests {
         let pl = color_balance(&img, [0.0; 3], [0.25, -0.05, -0.10], [0.0; 3], true);
         let l_mid = 0.2126 * pl.data[1][0] + 0.7152 * pl.data[1][1] + 0.0722 * pl.data[1][2];
         assert!((l_mid - 0.50).abs() < 0.01, "preserve_luma midtone luma drifted: {l_mid}");
+    }
+
+    #[test]
+    fn test_flow_warp_gravity_and_downhill_advection_direction() {
+        let (w, h) = (64u32, 64u32);
+        // Bright spot at (32, 20)
+        let mut src = ScalarBuf::new(w, h, 0.0);
+        for y in 18..=22 {
+            for x in 30..=34 {
+                src.data[(y * w + x) as usize] = 1.0;
+            }
+        }
+        // 1. Flat guide + positive gravity=1.0 -> streaks DOWNWARD (+y: y=24 > y=16)
+        let flat = ScalarBuf::new(w, h, 0.5);
+        let drip = flow_warp(&NodeBuf::Scalar(src.clone()), &flat, 0.12, 6, 1.0).as_scalar();
+        let below = drip.get_wrap(32, 25);
+        let above = drip.get_wrap(32, 15);
+        assert!(
+            below > above + 0.25,
+            "positive gravity must streak stain downward: below={below:.4} vs above={above:.4}"
+        );
+
+        // 2. Smooth periodic hill peaking at x=32 -> zero gravity pushes stain symmetrically downhill left/right
+        let mut hill = ScalarBuf::new(w, h, 0.0);
+        for y in 0..h {
+            for x in 0..w {
+                let u = x as f32 / w as f32;
+                hill.data[(y * w + x) as usize] = 0.5 + 0.5 * ((u - 0.5) * std::f32::consts::TAU).cos();
+            }
+        }
+        let spread = flow_warp(&NodeBuf::Scalar(src), &hill, 0.10, 6, 0.0).as_scalar();
+        assert!(spread.get_wrap(36, 20) > 0.15, "downhill flow must carry paint off hill crest");
+        assert!(spread.data.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
     }
 }

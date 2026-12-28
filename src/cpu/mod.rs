@@ -10,8 +10,9 @@ use crate::cpu::noise::{
 };
 use crate::cpu::patterns::{
     eval_aniso_scratch, eval_cracks, eval_fabric_weave, eval_gabor_noise, eval_gradient,
-    eval_marble_veins, eval_reaction_diffusion, eval_scratches, eval_shape, eval_shape_splatter,
-    eval_splatter, eval_spline_stroke, eval_tile_gen, eval_weave, eval_wood_grain, ScratchMode, SplatterBlend,
+    eval_marble_veins, eval_reaction_diffusion, eval_scales_shingles, eval_scratches, eval_shape,
+    eval_shape_splatter, eval_splatter, eval_spline_stroke, eval_tile_gen, eval_weave,
+    eval_wood_grain, ScratchMode, SplatterBlend,
     SplatterParams, SplatterPattern, TileOutput, TileParams, TilePattern, WeavePattern,
 };
 use crate::dsl::{ArgVal, MaterialGraph, NodeDef};
@@ -374,6 +375,17 @@ fn eval_node(
             let softness = node.get_f32("softness", 0.15);
             Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
                 eval_shape_splatter(u, v, count, radius, scale_var, shape, blend, softness, seed)
+            })))
+        }
+        "scales" => {
+            let cols = node.get_u32("cols", 8);
+            let rows = node.get_u32("rows", 8);
+            let overlap = node.get_f32("overlap", 0.35);
+            let bevel = node.get_f32("bevel", 0.25);
+            let jitter = node.get_f32("jitter", 0.1);
+            let out_id = node.get_str("out", "height").eq_ignore_ascii_case("id");
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                eval_scales_shingles(u, v, cols, rows, overlap, bevel, jitter, out_id, seed)
             })))
         }
         "edge_detect" => {
@@ -744,6 +756,14 @@ fn eval_node(
                 [hr, hg, hb],
                 preserve_luma,
             )))
+        }
+        "flow_warp" => {
+            let src = req_node(node, "src", bufs)?;
+            let guide = req_scalar(node, "guide", bufs)?;
+            let strength = node.get_f32("strength", 0.04);
+            let steps = node.get_u32("steps", 4);
+            let gravity = node.get_f32("gravity", 0.5);
+            Ok(filters::flow_warp(src, &guide, strength, steps, gravity))
         }
         "transform" => {
             let src = req_node(node, "src", bufs)?;

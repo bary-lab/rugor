@@ -3,7 +3,10 @@
 //! without requiring filesystem access or threads.
 
 use crate::audit::{analyze_pbr_histograms, audit_pbr_maps, diff_pbr_maps};
-use crate::dsl::{diff_graphs, parse_rgm};
+use crate::dsl::{
+    diff_graphs, export_graph_dot as dsl_export_graph_dot,
+    export_graph_mermaid as dsl_export_graph_mermaid, optimize_graph_dne, parse_rgm,
+};
 use crate::export::{encode_normal_buf_png, encode_normal_png, encode_packed_png, glb, mtlx, png, usd, PackFormat};
 use crate::image::{f32_to_u16, f32_to_u8, linear_to_srgb, NormalFormat};
 use crate::json::JsonValue;
@@ -62,6 +65,7 @@ pub fn inspect_dsl_json(dsl: &str, res_override: Option<u32>) -> Result<String, 
         ("seed", JsonValue::u(stats.seed as usize)),
         ("total_nodes", JsonValue::u(stats.total_nodes)),
         ("live_nodes", JsonValue::u(stats.live_nodes)),
+        ("dead_nodes", JsonValue::u(stats.dead_nodes)),
         ("dag_depth", JsonValue::u(stats.dag_depth)),
         ("estimated_tokens", JsonValue::u(stats.estimated_tokens)),
         (
@@ -288,6 +292,35 @@ pub fn export_usda_string(dsl: &str, res: u32) -> Result<String, String> {
     Ok(usd::encode_usda(&maps, "png"))
 }
 
+/// Export a `.rgm` material DAG as a Mermaid `flowchart LR` diagram string in memory.
+pub fn export_graph_mermaid(dsl: &str) -> Result<String, String> {
+    let graph = parse_rgm(dsl)?;
+    dsl_export_graph_mermaid(&graph)
+}
+
+/// Export a `.rgm` material DAG as a Graphviz DOT (`digraph`) diagram string in memory.
+pub fn export_graph_dot(dsl: &str) -> Result<String, String> {
+    let graph = parse_rgm(dsl)?;
+    dsl_export_graph_dot(&graph)
+}
+
+/// Run Dead-Node Elimination (`optimize_graph_dne`) on a `.rgm` DSL in memory and return JSON
+/// containing `before_nodes`, `after_nodes`, `removed_nodes`, and the pruned `dsl`.
+pub fn optimize_dsl_dne_json(dsl: &str) -> Result<String, String> {
+    let graph = parse_rgm(dsl)?;
+    let (opt, rep) = optimize_graph_dne(&graph)?;
+    let obj = JsonValue::obj(vec![
+        ("before_nodes", JsonValue::u(rep.before_nodes)),
+        ("after_nodes", JsonValue::u(rep.after_nodes)),
+        (
+            "removed_nodes",
+            JsonValue::arr(rep.removed_nodes.into_iter().map(JsonValue::s).collect()),
+        ),
+        ("dsl", JsonValue::s(opt.to_dsl())),
+    ]);
+    Ok(obj.to_json_pretty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,5 +395,13 @@ mod tests {
         assert!(usda.contains("inputs:clearcoat.connect"));
         assert!(usda.contains("float inputs:clearcoatRoughness = 0.08"));
         assert!(usda.contains("inputs:subsurface.connect"));
+
+        let mmd = export_graph_mermaid(dsl).unwrap();
+        assert!(mmd.starts_with("flowchart LR\n"));
+        assert!(mmd.contains("==>|albedo| PBR_OUTPUT"));
+        let dot = export_graph_dot(dsl).unwrap();
+        assert!(dot.starts_with("digraph "));
+        let dne = parse_json(&optimize_dsl_dne_json(dsl).unwrap()).unwrap();
+        assert_eq!(dne.get("before_nodes").unwrap().as_u64(), dne.get("after_nodes").unwrap().as_u64());
     }
 }

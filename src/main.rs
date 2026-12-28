@@ -2,7 +2,10 @@
 //! Rugor CLI — Zero-dependency command-line interface & MCP server for procedural 4K PBR synthesis.
 
 use rugor::audit::{analyze_pbr_histograms, audit_pbr_maps, autofix_graph, diff_pbr_maps};
-use rugor::dsl::{all_op_specs, diff_graphs, parse_res_spec, parse_rgm, MaterialGraph};
+use rugor::dsl::{
+    all_op_specs, diff_graphs, export_graph_dot, export_graph_mermaid, optimize_graph_dne,
+    parse_res_spec, parse_rgm, MaterialGraph,
+};
 use rugor::export::{export_pbr_maps, sanitize_name, ExportOptions, PackTarget};
 use rugor::image::NormalFormat;
 use rugor::photo::{photo_to_pbr, PhotoToPbrOptions};
@@ -27,7 +30,8 @@ COMMANDS:
   generate    Evaluate .rgm or --preset and export PBR maps (alias: build; PNG/EXR/ORM/RMA/MaskMap/.glb/.mtlx/.usda)
   from-image  Convert ANY PNG photo into seamless 4K PBR maps + .glb/.mtlx/.html (Deliot-Heitz + delight)
   eval        Run deterministic PBR physics & seamless-MSE audit (with optional --autofix)
-  inspect     Static DAG diagnostics (depth, op histogram, tokens, channels, est. CPU/GPU RAM)
+  inspect     Static DAG diagnostics (depth, live/dead nodes, op histogram, tokens, channels, est. RAM)
+  graph       Export material DAG flowchart as Mermaid or Graphviz DOT (`--format mermaid|dot [--dne]`)
   diff        Semantic .rgm graph diff + optional --res N visual PSNR/MAE & PBR score delta
   preview     Render Cook-Torrance GGX raytraced studio material ball + 2x2 tiled & contact sheets
   patch       Semantically patch parameters (<node>.<param>=<val>) in a .rgm graph
@@ -185,6 +189,31 @@ fn run() -> Result<(), String> {
             print!("{}", graph.to_dsl());
             Ok(())
         }
+        "graph" => {
+            let mut graph = load_graph(rest)?;
+            if has_flag(rest, "--dne") {
+                let (opt, _rep) = optimize_graph_dne(&graph)?;
+                graph = opt;
+            }
+            let fmt = flag_val(rest, "-f", "--format").unwrap_or_else(|| "mermaid".to_string());
+            let diagram = match fmt.to_ascii_lowercase().as_str() {
+                "mermaid" | "mmd" => export_graph_mermaid(&graph)?,
+                "dot" | "graphviz" => export_graph_dot(&graph)?,
+                other => {
+                    return Err(format!(
+                        "unknown --format '{other}' (expected mermaid|dot)"
+                    ))
+                }
+            };
+            if let Some(out_path) = flag_val(rest, "-o", "--out") {
+                fs::write(&out_path, &diagram)
+                    .map_err(|e| format!("write '{out_path}' failed: {e}"))?;
+                println!("Wrote {fmt} DAG diagram -> {out_path}");
+            } else {
+                print!("{diagram}");
+            }
+            Ok(())
+        }
         "inspect" => {
             let graph = load_graph(rest)?;
             let dims = parse_dims_flags(rest, &graph)?;
@@ -221,6 +250,7 @@ fn run() -> Result<(), String> {
                     ("seed", rugor::json::JsonValue::u(stats.seed as usize)),
                     ("total_nodes", rugor::json::JsonValue::u(stats.total_nodes)),
                     ("live_nodes", rugor::json::JsonValue::u(stats.live_nodes)),
+                    ("dead_nodes", rugor::json::JsonValue::u(stats.dead_nodes)),
                     ("dag_depth", rugor::json::JsonValue::u(stats.dag_depth)),
                     ("estimated_tokens", rugor::json::JsonValue::u(stats.estimated_tokens)),
                     (
@@ -244,8 +274,8 @@ fn run() -> Result<(), String> {
                     stats.material, stats.width, stats.height, stats.normal_format, stats.seed
                 );
                 println!(
-                    "  Nodes: {} total ({} live) | DAG Depth: {} | Est. Tokens: ~{}",
-                    stats.total_nodes, stats.live_nodes, stats.dag_depth, stats.estimated_tokens
+                    "  Nodes: {} total ({} live, {} dead) | DAG Depth: {} | Est. Tokens: ~{}",
+                    stats.total_nodes, stats.live_nodes, stats.dead_nodes, stats.dag_depth, stats.estimated_tokens
                 );
                 println!("  Channels ({}): {}", stats.channels.len(), stats.channels.join(", "));
                 println!(

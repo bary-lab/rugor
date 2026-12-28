@@ -163,6 +163,7 @@ impl NodeDef {
                     | "gradient"
                     | "ha"
                     | "hb"
+                    | "guide"
             ) && let ArgVal::Ident(id) = v
             {
                 refs.push(id.as_str());
@@ -555,6 +556,7 @@ impl MaterialGraph {
             seed: self.seed,
             total_nodes: self.nodes.len(),
             live_nodes: live.len(),
+            dead_nodes: self.nodes.len().saturating_sub(live.len()),
             dag_depth: max_depth,
             estimated_tokens: self.estimated_tokens(),
             channels,
@@ -574,6 +576,7 @@ pub struct GraphStats {
     pub seed: u32,
     pub total_nodes: usize,
     pub live_nodes: usize,
+    pub dead_nodes: usize,
     pub dag_depth: usize,
     pub estimated_tokens: usize,
     pub channels: Vec<String>,
@@ -603,6 +606,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "gabor_noise"
             | "voronoi"
             | "tile_gen"
+            | "scales"
             | "weave"
             | "fabric_weave"
             | "wood_grain"
@@ -619,6 +623,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "image_input"
             | "dir_warp"
             | "multi_dir_warp"
+            | "flow_warp"
             | "dir_blur"
             | "stochastic_tile"
             | "tile_heal"
@@ -672,6 +677,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("gabor_noise", "generator", "freq(2..64), angle(deg), anisotropy(0..0.96), density(1..8), seed (SIGGRAPH band-limited Gabor noise)"),
         ("voronoi", "generator", "scale, scale_x, scale_y, jitter, mode(f1|f2|f2_f1|cracks|cell_id|smooth_f1), metric(euclidean|manhattan|chebyshev), seed"),
         ("tile_gen", "generator", "pattern(brick|herringbone|hex|scales|grid), tiles_x, tiles_y, mortar, bevel, offset, rand_height, rand_rot, rand_scale, damage, out(height|id|mask), seed"),
+        ("scales", "generator", "cols(2..64), rows(2..64), overlap(0..0.8), bevel(0.02..0.8), jitter(0..0.45), out(height|id), seed (overlapping periodic shingles/scales)"),
         ("weave", "generator", "pattern(plain|twill|twill_3_1|satin|basket), threads_x/warp_count, threads_y/weft_count, width/thread_width, arch/crimp, twist, gap"),
         ("fabric_weave", "generator", "pattern(plain|twill|twill_3_1|satin|basket), warp_count, weft_count, thread_width, crimp, twist, gap, out(height|warp_mask|weft_mask|crevice)"),
         ("wood_grain", "generator", "rings(2..64), distortion(0..1), knots(0..8), fiber_scale(4..96), seed (periodic annual-ring wood grain)"),
@@ -688,6 +694,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("image_input", "generator", "path(\"file.png\"), mode(luma|rgb), colorspace(srgb|linear)"),
         ("dir_warp", "filter", "src, warp_map, intensity, angle"),
         ("multi_dir_warp", "filter", "src, warp_map, intensity, directions, angle, mode(avg|min|max|chain)"),
+        ("flow_warp", "filter", "src, guide, strength(0..0.25), steps(1..16), gravity(-2..2) (downhill + gravity semi-Lagrangian advection)"),
         ("dir_blur", "filter", "src, angle(deg), length(0.001..0.25), samples(3..64), kernel(gaussian|box)"),
         ("stochastic_tile", "filter", "src, scale, rot_jitter, blend, seed (Deliot-Heitz hex stochastic tiling)"),
         ("tile_heal", "filter", "src, blend(0.05..0.48), mode(diamond|hex), seed (variance-preserving seamless tiling healer)"),
@@ -1389,6 +1396,190 @@ pub fn diff_graphs(old: &MaterialGraph, new: &MaterialGraph) -> GraphDiff {
     }
 }
 
+/// Summary of Dead-Node Elimination (`optimize_graph_dne`).
+#[derive(Debug, Clone)]
+pub struct DneReport {
+    pub before_nodes: usize,
+    pub after_nodes: usize,
+    pub removed_nodes: Vec<String>,
+}
+
+/// Prune all unreachable dead nodes from a `MaterialGraph` while preserving exact stable
+/// topological order and bit-exact per-pixel output equivalence across all PBR channels.
+pub fn optimize_graph_dne(graph: &MaterialGraph) -> Result<(MaterialGraph, DneReport), String> {
+    let _ = graph.topo_order()?;
+    let live = graph.live_nodes();
+    let before_nodes = graph.nodes.len();
+    let mut kept = Vec::with_capacity(live.len());
+    let mut removed_nodes = Vec::new();
+    for node in &graph.nodes {
+        if live.contains(&node.id) {
+            kept.push(node.clone());
+        } else {
+            removed_nodes.push(node.id.clone());
+        }
+    }
+    let after_nodes = kept.len();
+    let mut optimized = graph.clone();
+    optimized.nodes = kept;
+    Ok((
+        optimized,
+        DneReport {
+            before_nodes,
+            after_nodes,
+            removed_nodes,
+        },
+    ))
+}
+
+fn op_category(op: &str) -> &'static str {
+    all_op_specs()
+        .iter()
+        .find(|&&(name, _, _)| name == op)
+        .map(|&(_, cat, _)| cat)
+        .unwrap_or("node")
+}
+
+fn input_port_edges(node: &NodeDef) -> Vec<(&str, &str)> {
+    let mut edges = Vec::new();
+    for (k, v) in &node.args {
+        if matches!(
+            k.as_str(),
+            "src"
+                | "a"
+                | "b"
+                | "mask"
+                | "slope"
+                | "warp_map"
+                | "height"
+                | "ao"
+                | "curv"
+                | "normal"
+                | "base"
+                | "detail"
+                | "gradient"
+                | "ha"
+                | "hb"
+                | "guide"
+        ) && let ArgVal::Ident(id) = v
+        {
+            edges.push((k.as_str(), id.as_str()));
+        }
+    }
+    edges
+}
+
+fn output_channel_pairs(graph: &MaterialGraph) -> Vec<(&'static str, &str)> {
+    let mut pairs = vec![
+        ("albedo", graph.output.albedo.as_str()),
+        ("normal", graph.output.normal.as_str()),
+        ("roughness", graph.output.roughness.as_str()),
+        ("metallic", graph.output.metallic.as_str()),
+        ("height", graph.output.height.as_str()),
+        ("ao", graph.output.ao.as_str()),
+    ];
+    if let Some(ref em) = graph.output.emissive {
+        pairs.push(("emissive", em.as_str()));
+    }
+    if let Some(ref cc) = graph.output.clearcoat {
+        pairs.push(("clearcoat", cc.as_str()));
+    }
+    if let Some(ref bn) = graph.output.bent_normal {
+        pairs.push(("bent_normal", bn.as_str()));
+    }
+    if let Some(ref an) = graph.output.anisotropy {
+        pairs.push(("anisotropy", an.as_str()));
+    }
+    if let Some(ref sss) = graph.output.subsurface {
+        pairs.push(("subsurface", sss.as_str()));
+    }
+    pairs
+}
+
+/// Export a `MaterialGraph` DAG as a clean Mermaid `flowchart LR` diagram with op categories,
+/// port labels, dead-node annotations, and PBR output channel bindings.
+pub fn export_graph_mermaid(graph: &MaterialGraph) -> Result<String, String> {
+    let order = graph.topo_order()?;
+    let live = graph.live_nodes();
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(out, "flowchart LR");
+    let _ = writeln!(
+        out,
+        "  %% Rugor Material DAG: {} ({}x{}, {} nodes, {} dead)",
+        graph.name,
+        graph.width,
+        graph.height,
+        graph.nodes.len(),
+        graph.nodes.len().saturating_sub(live.len())
+    );
+    for &idx in &order {
+        let n = &graph.nodes[idx];
+        let cat = op_category(&n.op);
+        let dead_tag = if live.contains(&n.id) { "" } else { " [DEAD]" };
+        let _ = writeln!(
+            out,
+            "  n_{}[\"{}: {} ({}){}\"]",
+            n.id, n.id, n.op, cat, dead_tag
+        );
+    }
+    let _ = writeln!(out, "  PBR_OUTPUT([\"PBR Output: {}\"])", graph.name);
+    for &idx in &order {
+        let n = &graph.nodes[idx];
+        for (port, dep) in input_port_edges(n) {
+            let _ = writeln!(out, "  n_{} -->|{}| n_{}", dep, port, n.id);
+        }
+    }
+    for (ch, target) in output_channel_pairs(graph) {
+        let _ = writeln!(out, "  n_{} ==>|{}| PBR_OUTPUT", target, ch);
+    }
+    Ok(out)
+}
+
+/// Export a `MaterialGraph` DAG as a Graphviz DOT (`digraph`) diagram with op categories,
+/// port labels, dead-node styling, and PBR output channel bindings.
+pub fn export_graph_dot(graph: &MaterialGraph) -> Result<String, String> {
+    let order = graph.topo_order()?;
+    let live = graph.live_nodes();
+    let mut out = String::with_capacity(2048);
+    let safe_name = graph.name.replace('"', "\\\"");
+    let _ = writeln!(out, "digraph \"{safe_name}\" {{");
+    let _ = writeln!(out, "  rankdir=LR;");
+    let _ = writeln!(out, "  node [shape=box, style=rounded, fontname=\"Helvetica\"];");
+    for &idx in &order {
+        let n = &graph.nodes[idx];
+        let cat = op_category(&n.op);
+        let extra = if live.contains(&n.id) {
+            ""
+        } else {
+            ", style=\"rounded,dashed\", color=gray"
+        };
+        let _ = writeln!(
+            out,
+            "  \"{}\" [label=\"{}\\n{} [{}]\"{}];",
+            n.id, n.id, n.op, cat, extra
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  \"PBR_OUTPUT\" [shape=doubleoctagon, label=\"PBR Output\\n{safe_name}\"];"
+    );
+    for &idx in &order {
+        let n = &graph.nodes[idx];
+        for (port, dep) in input_port_edges(n) {
+            let _ = writeln!(out, "  \"{}\" -> \"{}\" [label=\"{}\"];", dep, n.id, port);
+        }
+    }
+    for (ch, target) in output_channel_pairs(graph) {
+        let _ = writeln!(
+            out,
+            "  \"{}\" -> \"PBR_OUTPUT\" [label=\"{}\", penwidth=2.0];",
+            target, ch
+        );
+    }
+    out.push_str("}\n");
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1585,7 +1776,9 @@ mod tests {
         assert!(is_known_op("marble_veins"));
         assert!(is_known_op("shape_splatter"));
         assert!(is_known_op("color_balance"));
-        assert_eq!(all_op_specs().len(), 64);
+        assert!(is_known_op("flow_warp"));
+        assert!(is_known_op("scales"));
+        assert_eq!(all_op_specs().len(), 66);
 
         let g1 = parse_rgm(MINIMAL_VALID).unwrap();
         let mut g2 = g1.clone();
@@ -1617,6 +1810,46 @@ mod tests {
         let g = parse_rgm(dsl).unwrap();
         let g2 = parse_rgm(&g.to_dsl()).unwrap();
         assert_eq!(g2.nodes.len(), g.nodes.len());
-        assert_eq!(all_op_specs().len(), 64);
+        assert_eq!(all_op_specs().len(), 66);
+    }
+
+    #[test]
+    fn test_dne_prunes_dead_nodes_and_graph_mermaid_dot_exports() {
+        let dsl = r#"material "dne_viz_mat" {
+  res: 64
+  seed: 7
+  h = fbm(mode=simplex, scale=4, octaves=3)
+  dead_a = perlin(scale=8)
+  dead_b = invert(src=dead_a)
+  n = height_to_normal(src=h, strength=2.5)
+  ao = height_to_ao(src=h, radius=0.02, directions=6, steps=4)
+  alb = color_ramp(src=h, stops=[0.0:#4a4a4a, 1.0:#b8b8b8])
+  r = constant(0.5)
+  m = constant(0.0)
+  output { albedo: alb  normal: n  roughness: r  metallic: m  height: h  ao: ao }
+}"#;
+        let g = parse_rgm(dsl).unwrap();
+        let stats = g.inspect_stats(None).unwrap();
+        assert_eq!(stats.total_nodes, 8);
+        assert_eq!(stats.live_nodes, 6);
+        assert_eq!(stats.dead_nodes, 2);
+
+        let (opt, rep) = optimize_graph_dne(&g).unwrap();
+        assert_eq!(rep.before_nodes, 8);
+        assert_eq!(rep.after_nodes, 6);
+        assert_eq!(rep.removed_nodes, vec!["dead_a".to_string(), "dead_b".to_string()]);
+        assert_eq!(opt.inspect_stats(None).unwrap().dead_nodes, 0);
+
+        let mmd = export_graph_mermaid(&g).unwrap();
+        assert!(mmd.starts_with("flowchart LR\n"));
+        assert!(mmd.contains("[DEAD]"));
+        assert!(mmd.contains("-->|src|"));
+        assert!(mmd.contains("==>|albedo| PBR_OUTPUT"));
+
+        let dot = export_graph_dot(&opt).unwrap();
+        assert!(dot.starts_with("digraph \"dne_viz_mat\" {\n"));
+        assert!(dot.trim_end().ends_with('}'));
+        assert!(!dot.contains("dead_a"));
+        assert!(dot.contains("-> \"PBR_OUTPUT\" [label=\"normal\""));
     }
 }

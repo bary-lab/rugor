@@ -2798,3 +2798,127 @@ fn op_color_balance(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     out_c[idx] = pack_rgba(vec4<f32>(res, 1.0));
 }
+
+// ---------- Downhill + Gravity Semi-Lagrangian Flow Advection (flow_warp) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_flow_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let is_col = P.dims.w == 1u;
+    let st = clamp(P.p0.x, 0.0, 0.25);
+    let grav = clamp(P.p0.y, -2.0, 2.0);
+    let n_steps = clamp(P.u_extra.x, 1u, 16u);
+    let step_len = st / f32(n_steps);
+    let eps = 0.005;
+    let inv_2eps = 1.0 / (2.0 * eps);
+
+    var cu = f32(gid.x) / f32(P.dims.x);
+    var cv = f32(gid.y) / f32(P.dims.y);
+    var wsum = 1.0;
+    var w_cur = 1.0;
+
+    if (is_col) {
+        var acc = c0_bilerp(cu, cv).xyz;
+        for (var s = 0u; s < n_steps; s = s + 1u) {
+            let gx = (s1_bilerp(cu + eps, cv) - s1_bilerp(cu - eps, cv)) * inv_2eps;
+            let gy = (s1_bilerp(cu, cv + eps) - s1_bilerp(cu, cv - eps)) * inv_2eps;
+            var vx = gx;
+            var vy = gy - grav;
+            let mag = sqrt(vx * vx + vy * vy);
+            if (mag > 1.0) { vx /= mag; vy /= mag; }
+            cu = fract1(cu + vx * step_len);
+            cv = fract1(cv + vy * step_len);
+            w_cur *= 0.78;
+            acc += c0_bilerp(cu, cv).xyz * w_cur;
+            wsum += w_cur;
+        }
+        out_c[idx] = pack_rgba(vec4<f32>(clamp(acc / wsum, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+    } else {
+        var acc = s0_bilerp(cu, cv);
+        for (var s = 0u; s < n_steps; s = s + 1u) {
+            let gx = (s1_bilerp(cu + eps, cv) - s1_bilerp(cu - eps, cv)) * inv_2eps;
+            let gy = (s1_bilerp(cu, cv + eps) - s1_bilerp(cu, cv - eps)) * inv_2eps;
+            var vx = gx;
+            var vy = gy - grav;
+            let mag = sqrt(vx * vx + vy * vy);
+            if (mag > 1.0) { vx /= mag; vy /= mag; }
+            cu = fract1(cu + vx * step_len);
+            cv = fract1(cv + vy * step_len);
+            w_cur *= 0.78;
+            acc += s0_bilerp(cu, cv) * w_cur;
+            wsum += w_cur;
+        }
+        out_s[idx] = clamp(acc / wsum, 0.0, 1.0);
+    }
+}
+
+// ---------- Seamless Periodic Overlapping Shingles / Scales Generator (scales) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_scales(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let uu = fract1((f32(gid.x) + 0.5) / f32(P.dims.x));
+    let vv = fract1((f32(gid.y) + 0.5) / f32(P.dims.y));
+    let nx = i32(clamp(P.u_extra.x, 2u, 64u));
+    let ny = i32((clamp(P.u_extra.y, 2u, 64u) + 1u) & (~1u));
+    let out_id = P.u_extra.z == 1u;
+    let ov = clamp(P.p0.x, 0.0, 0.8);
+    let bev = clamp(P.p0.y, 0.02, 0.8);
+    let jit = clamp(P.p0.z, 0.0, 0.45);
+    let seed = P.dims.z;
+
+    let gx = uu * f32(nx);
+    let gy = vv * f32(ny);
+    let cx = i32(floor(gx));
+    let cy = i32(floor(gy));
+    let hw = 0.5 + ov * 0.22;
+    let hh = 0.5 + ov * 0.85;
+
+    var best_layer = -1e9;
+    var best_h = 0.0;
+    var best_id = 0.0;
+
+    for (var oy = -2; oy <= 1; oy = oy + 1) {
+        let ry = cy + oy;
+        let ry_w = rem_i32(ry, ny);
+        let row_off = select(0.0, 0.5, (ry_w & 1) != 0);
+        for (var ox = -1; ox <= 1; ox = ox + 1) {
+            let rx = cx + ox;
+            let rx_w = rem_i32(rx, nx);
+            let h0 = hash2(rx_w, ry_w, seed);
+            let h1 = hash_u32(h0 + 0x9e3779b9u);
+            let h2 = hash_u32(h1 + 0x85ebca6bu);
+            let h3 = hash_u32(h2 + 0xc2b2ae35u);
+
+            let jx = (hash_f32(h0) - 0.5) * jit;
+            let jy = (hash_f32(h1) - 0.5) * jit * 0.65;
+            let center_x = f32(rx) + 0.5 + row_off + jx;
+            let center_y = f32(ry) + 0.5 + jy;
+
+            let px = (gx - center_x) / hw;
+            let py = (gy - center_y) / hh;
+
+            var sd = 0.0;
+            if (py >= 0.0) {
+                sd = sqrt(px * px + py * py) - 1.0;
+            } else {
+                sd = max(abs(px) - 1.0, -py - 1.0);
+            }
+
+            if (sd < 0.0) {
+                let layer_z = -f32(oy) + hash_f32(h3) * 0.05;
+                if (layer_z > best_layer) {
+                    best_layer = layer_z;
+                    let bev_m = smoothstep(0.0, bev, -sd);
+                    let tilt = 0.42 + 0.50 * clamp((py + 1.0) * 0.5, 0.0, 1.0);
+                    let rand_h = (hash_f32(h2) - 0.5) * 0.14;
+                    best_h = clamp((tilt + rand_h) * (0.30 + 0.70 * bev_m), 0.0, 1.0);
+                    best_id = hash_f32(hash_u32(h0 ^ 0x517cc1b7u));
+                }
+            }
+        }
+    }
+
+    out_s[gid.y * P.dims.x + gid.x] = select(best_h, best_id, out_id);
+}

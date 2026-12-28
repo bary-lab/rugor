@@ -1668,6 +1668,89 @@ pub fn eval_shape_splatter(
     acc.clamp(0.0, 1.0)
 }
 
+/// Seamless Periodic Overlapping Shingles / Scales / Roof Tiles Generator (`scales`).
+/// Evaluates staggered rows on a 2-torus with exact relative top-over-bottom depth occlusion
+/// (upper row overlaps lower row across all wrap boundaries, zero seam drift) and optional
+/// per-scale deterministic random ID output (`out_id = true`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_scales_shingles(
+    u: f32,
+    v: f32,
+    cols: u32,
+    rows: u32,
+    overlap: f32,
+    bevel: f32,
+    jitter: f32,
+    out_id: bool,
+    seed: u32,
+) -> f32 {
+    let uu = u.rem_euclid(1.0);
+    let vv = v.rem_euclid(1.0);
+    let nx = cols.clamp(2, 64) as i32;
+    // Force even row count so alternating half-column row stagger wraps 100% seamlessly!
+    let ny = ((rows.clamp(2, 64) + 1) & !1) as i32;
+    let ov = overlap.clamp(0.0, 0.8);
+    let bev = bevel.clamp(0.02, 0.8);
+    let jit = jitter.clamp(0.0, 0.45);
+
+    let gx = uu * nx as f32;
+    let gy = vv * ny as f32;
+    let cx = gx.floor() as i32;
+    let cy = gy.floor() as i32;
+
+    let hw = 0.5 + ov * 0.22;
+    let hh = 0.5 + ov * 0.85;
+
+    let mut best_layer = -1e9f32;
+    let mut best_h = 0.0f32;
+    let mut best_id = 0.0f32;
+
+    for oy in -2..=1 {
+        let ry = cy + oy;
+        let ry_w = ry.rem_euclid(ny);
+        let row_off = if (ry_w & 1) != 0 { 0.5 } else { 0.0 };
+        for ox in -1..=1 {
+            let rx = cx + ox;
+            let rx_w = rx.rem_euclid(nx);
+            let h0 = hash2(rx_w, ry_w, seed);
+            let h1 = hash_u32(h0.wrapping_add(0x9e37_79b9));
+            let h2 = hash_u32(h1.wrapping_add(0x85eb_ca6b));
+            let h3 = hash_u32(h2.wrapping_add(0xc2b2_ae35));
+
+            let jx = (hash_f32(h0) - 0.5) * jit;
+            let jy = (hash_f32(h1) - 0.5) * jit * 0.65;
+            let center_x = rx as f32 + 0.5 + row_off + jx;
+            let center_y = ry as f32 + 0.5 + jy;
+
+            let px = (gx - center_x) / hw;
+            let py = (gy - center_y) / hh;
+
+            // C1 continuous rounded-bottom shingle/scale SDF (arch below py=0, shank above)
+            let sd = if py >= 0.0 {
+                (px * px + py * py).sqrt() - 1.0
+            } else {
+                (px.abs() - 1.0).max(-py - 1.0)
+            };
+
+            if sd < 0.0 {
+                // Relative row depth: upper rows (smaller oy) cleanly occlude lower rows everywhere on torus!
+                let layer_z = -(oy as f32) + hash_f32(h3) * 0.05;
+                if layer_z > best_layer {
+                    best_layer = layer_z;
+                    let bev_m = smoothstep(0.0, bev, -sd);
+                    let tilt = 0.42 + 0.50 * ((py + 1.0) * 0.5).clamp(0.0, 1.0);
+                    let rand_h = (hash_f32(h2) - 0.5) * 0.14;
+                    best_h = ((tilt + rand_h) * (0.30 + 0.70 * bev_m)).clamp(0.0, 1.0);
+                    best_id = hash_f32(hash_u32(h0 ^ 0x517c_c1b7));
+                }
+            }
+        }
+    }
+
+    if out_id { best_id } else { best_h }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2145,5 +2228,29 @@ mod tests {
         }
         assert!(cov_hi > cov_lo * 2.0, "higher count must increase coverage: hi={cov_hi} vs lo={cov_lo}");
         assert!(sum_add > sum_max, "overlapping add blend must accumulate above max: add={sum_add} vs max={sum_max}");
+    }
+
+    #[test]
+    fn test_scales_periodic_overlap_occlusion_and_id() {
+        for out_id in [false, true] {
+            for i in 0..32 {
+                let t = (i as f32 + 0.5) / 32.0;
+                let u0 = eval_scales_shingles(0.0, t, 8, 7, 0.35, 0.25, 0.1, out_id, 42);
+                let u1 = eval_scales_shingles(1.0, t, 8, 7, 0.35, 0.25, 0.1, out_id, 42);
+                let v0 = eval_scales_shingles(t, 0.0, 8, 7, 0.35, 0.25, 0.1, out_id, 42);
+                let v1 = eval_scales_shingles(t, 1.0, 8, 7, 0.35, 0.25, 0.1, out_id, 42);
+                assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+                assert!((u0 - u1).abs() < 1e-5, "scales u seam: {u0} vs {u1}");
+                assert!((v0 - v1).abs() < 1e-5, "scales v seam: {v0} vs {v1}");
+            }
+        }
+
+        // Verify true top-over-bottom stepped depth drop at overlap lip (jitter=0, cols=4, rows=4)
+        let proud_lip = eval_scales_shingles(0.5 / 4.0, 1.15 / 4.0, 4, 4, 0.35, 0.15, 0.0, false, 42);
+        let tucked_below = eval_scales_shingles(0.5 / 4.0, 1.38 / 4.0, 4, 4, 0.35, 0.15, 0.0, false, 42);
+        assert!(
+            proud_lip > tucked_below + 0.15,
+            "upper scale bottom lip must sit proudly above tucked lower scale: lip={proud_lip:.4} vs below={tucked_below:.4}"
+        );
     }
 }
