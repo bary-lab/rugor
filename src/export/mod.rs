@@ -9,10 +9,15 @@ pub mod mtlx;
 pub mod png;
 pub mod usd;
 
-use crate::image::{f32_to_u16, f32_to_u8, linear_to_srgb, NormalFormat, PbrMaps};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::image::{f32_to_u16, f32_to_u8, linear_to_srgb, NormalFormat};
+use crate::image::PbrMaps;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::json::JsonValue;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +93,17 @@ pub struct ExportSummary {
 }
 
 /// Export all requested PBR channels in parallel across CPU threads!
+#[cfg(target_arch = "wasm32")]
+pub fn export_pbr_maps(
+    _maps: &PbrMaps,
+    _out_dir: &Path,
+    _opts: &ExportOptions,
+) -> Result<ExportSummary, String> {
+    Err("filesystem export_pbr_maps is unavailable on wasm32; use in-memory encoders (png/exr/glb/html/mtlx/usd)".to_string())
+}
+
+/// Export all requested PBR channels in parallel across CPU threads!
+#[cfg(not(target_arch = "wasm32"))]
 pub fn export_pbr_maps(
     maps: &PbrMaps,
     out_dir: &Path,

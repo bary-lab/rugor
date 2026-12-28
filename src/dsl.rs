@@ -630,6 +630,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "weathering"
             | "blend"
             | "color_ramp"
+            | "hsl_adjust"
             | "transform"
             | "invert"
             | "math"
@@ -679,6 +680,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("weathering", "pbr", "kind(moss|rust|water|dust), height, ao, curv, amount, seed"),
         ("blend", "composite", "a, b, mask, opacity, mode(mix|add|sub|mul|screen|overlay|min|max|height_blend|soft_light), contrast"),
         ("color_ramp", "color", "src, stops([pos:#RRGGBB,...]), hue_shift, sat, val"),
+        ("hsl_adjust", "color", "src, hue(-360..360), sat(0..3), light(-1..1), contrast(0..4), exposure(-4..4)"),
         ("transform", "filter", "src, offset_x, offset_y, tile_x, tile_y, rot_90"),
         ("invert", "math", "src"),
         ("math", "math", "a, b, op(add|sub|mul|div|pow|min|max|abs|clamp|smoothstep), value, min, max"),
@@ -1371,6 +1373,7 @@ mod tests {
         assert!(is_known_op("spline_stroke"));
         assert!(is_known_op("height_to_thickness"));
         assert!(is_known_op("normal_blend"));
-        assert_eq!(all_op_specs().len(), 44);
+        assert!(is_known_op("hsl_adjust"));
+        assert_eq!(all_op_specs().len(), 45);
     }
 }

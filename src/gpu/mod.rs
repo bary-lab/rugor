@@ -2098,6 +2098,38 @@ mod inner {
                 if let Some(t) = t0 { pool.free_s(t); }
                 Ok(out)
             }
+            "hsl_adjust" => {
+                let src_id = node.get_ref("src").ok_or("hsl_adjust requires src")?;
+                let src = *slots.get(src_id).ok_or("hsl_adjust missing src")?;
+                let (src_c, tmp_c) = match src.kind {
+                    SlotKind::Color => (src.pool_idx, None),
+                    SlotKind::Scalar => {
+                        let c = pool.alloc_c();
+                        dispatches.push(GpuStep::dispatch(DispatchSpec {
+                            entry: "op_scalar_to_color",
+                            params,
+                            in_s0: Some(src.pool_idx),
+                            in_s1: None,
+                            in_s2: None,
+                            in_c0: None,
+                            in_c1: None,
+                            out_s: None,
+                            out_c: Some(c),
+                        }));
+                        (c, Some(c))
+                    }
+                };
+                params.p0 = [
+                    node.get_f32("hue", 0.0),
+                    node.get_f32("sat", 1.0),
+                    node.get_f32("light", 0.0),
+                    node.get_f32("contrast", 1.0),
+                ];
+                params.p1[0] = node.get_f32("exposure", 0.0);
+                let out = push_c("op_hsl_adjust", params, None, None, None, Some(src_c), None, pool, dispatches);
+                if let Some(t) = tmp_c { pool.free_c(t); }
+                Ok(out)
+            }
             "transform" => {
                 let src_id = node.get_ref("src").ok_or("transform requires src")?;
                 let src = *slots.get(src_id).ok_or("transform missing src")?;

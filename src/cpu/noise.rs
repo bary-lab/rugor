@@ -401,30 +401,44 @@ where
     let mut data = vec![0.0f32; w * h];
     let inv_w = 1.0 / width as f32;
     let inv_h = 1.0 / height as f32;
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(h.max(1));
-    let rows_per_chunk = h.div_ceil(threads);
-
-    std::thread::scope(|scope| {
-        for (chunk_idx, slice) in data.chunks_mut(rows_per_chunk * w).enumerate() {
-            let y_start = chunk_idx * rows_per_chunk;
-            let f_ref = &f;
-            scope.spawn(move || {
-                let rows = slice.len() / w;
-                for local_y in 0..rows {
-                    let y = (y_start + local_y) as u32;
-                    let v = (y as f32 + 0.5) * inv_h;
-                    let row = &mut slice[local_y * w..(local_y + 1) * w];
-                    for x in 0..width {
-                        let u = (x as f32 + 0.5) * inv_w;
-                        row[x as usize] = f_ref(x, y, u, v);
-                    }
-                }
-            });
+    #[cfg(target_arch = "wasm32")]
+    {
+        for y in 0..height {
+            let v = (y as f32 + 0.5) * inv_h;
+            let row = &mut data[y as usize * w..(y as usize + 1) * w];
+            for (x_idx, dst) in row.iter_mut().enumerate() {
+                let u = (x_idx as f32 + 0.5) * inv_w;
+                *dst = f(x_idx as u32, y, u, v);
+            }
         }
-    });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(h.max(1));
+        let rows_per_chunk = h.div_ceil(threads);
+
+        std::thread::scope(|scope| {
+            for (chunk_idx, slice) in data.chunks_mut(rows_per_chunk * w).enumerate() {
+                let y_start = chunk_idx * rows_per_chunk;
+                let f_ref = &f;
+                scope.spawn(move || {
+                    let rows = slice.len() / w;
+                    for local_y in 0..rows {
+                        let y = (y_start + local_y) as u32;
+                        let v = (y as f32 + 0.5) * inv_h;
+                        let row = &mut slice[local_y * w..(local_y + 1) * w];
+                        for (x_idx, dst) in row.iter_mut().enumerate() {
+                            let u = (x_idx as f32 + 0.5) * inv_w;
+                            *dst = f_ref(x_idx as u32, y, u, v);
+                        }
+                    }
+                });
+            }
+        });
+    }
 
     ScalarBuf {
         width,

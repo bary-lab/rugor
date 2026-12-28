@@ -4,16 +4,18 @@
 >
 > **[English](./README.md)** | **简体中文**
 
-用 **2.21 MiB**（`wgpu` Metal/Vulkan/DX12 计算管线）/ **719 KB**（`lite` 零 GPU 多核 CPU SIMD）**100% 内存安全（`#![forbid(unsafe_code)]`）、生产零 panic** 纯 Rust 二进制，替代动辄数 GB、订阅制锁定的 Adobe Substance 3D Designer——既支持由紧凑 `.rgm` 节点图谱亚秒级合成 **4K/8K 多达 11 通道 PBR 贴图**（含 **16-bit 切线法线**、**RNM 法线重定向混合 `normal_blend`**、多随机种子 **`--variants`** 批量合成、`emissive`、`clearcoat`、`bent_normal`、`anisotropy` 与 `subsurface` 厚度），也支持通过 **`rugor from-image`** 将**任意非无缝 PNG 照片**一键提取为 100% 四方连续 PBR 材质，内置 **`rugor inspect`** 静态 DAG 诊断，原生导出 **OpenUSD `#usda 1.0`（`--usd`）**、**ASWF MaterialX v1.38 `.mtlx`（`--mtlx`）**、Unreal/Unity/Godot 多引擎打包（`--pack`）、零 CDN 交互式 HTML5 PBR 检视器（`--html`）、Khronos glTF 2.0 `.glb` 与精简 5 工具 MCP 服务器。
+用 **2.21 MiB**（`wgpu` Metal/Vulkan/DX12 计算管线）/ **719 KB**（`lite` 零 GPU 多核 CPU SIMD，支持 **`wasm32-unknown-unknown` 浏览器编译**）**100% 内存安全（`#![forbid(unsafe_code)]`）、生产零 panic** 纯 Rust 二进制，替代动辄数 GB、订阅制锁定的 Adobe Substance 3D Designer——既支持由紧凑 `.rgm` 节点图谱亚秒级合成 **4K/8K 多达 11 通道 PBR 贴图**（含 **HSL 调色 `hsl_adjust`**、**16-bit 切线法线**、**RNM 法线重定向混合 `normal_blend`**、多随机种子 **`--variants`** 批量合成、`emissive`、`clearcoat`、`bent_normal`、`anisotropy` 与 `subsurface` 厚度），也支持通过 **`rugor from-image`** 将**任意非无缝 PNG 照片**一键提取为 100% 四方连续 PBR 材质，内置 **`rugor inspect`** 静态 DAG 诊断，原生导出 **OpenUSD `#usda 1.0`（`--usd`）**、**ASWF MaterialX v1.38 `.mtlx`（`--mtlx`）**、Unreal/Unity/Godot 多引擎打包（`--pack`）、零 CDN 交互式 HTML5 PBR 检视器（`--html`）、Khronos glTF 2.0 `.glb` 与精简 5 工具 MCP 服务器。
 
 ---
 
-## 核心亮点与实测指标（`v1.4.2` — Apple M1，8 核 GPU / 8 核 CPU）
+## 核心亮点与实测指标（`v1.4.3` — Apple M1，8 核 GPU / 8 核 CPU）
 
-| 能力维度 | 目标预算 | **实测结果（`rugor v1.4.2`）** |
+| 能力维度 | 目标预算 | **实测结果（`rugor v1.4.3`）** |
 |---|---|---|
-| **`lite` 二进制（`release-lite`，零 GPU，多核 CPU SIMD）** | `<= 810 KB` | **`719 KB`**（`736,144 bytes`） |
-| **完整 GPU 二进制（`release-lite`，`wgpu 31` Metal/Vulkan/DX12）** | `<= 2.50 MiB` | **`2.21 MiB`**（`2,321,456 bytes`） |
+| **`lite` 二进制（`release-lite`，零 GPU，多核 CPU SIMD）** | `<= 820 KB` | **`719 KB`**（`736,176 bytes`） |
+| **完整 GPU 二进制（`release-lite`，`wgpu 31` Metal/Vulkan/DX12）** | `<= 2.52 MiB` | **`2.21 MiB`**（`2,321,472 bytes`） |
+| **浏览器 WebAssembly 库支持（`wasm32-unknown-unknown`）** | 零警告浏览器编译 | **`cargo check --lib --no-default-features --target wasm32-unknown-unknown` 全绿**（CI 验证，顺序 CPU 回退） |
+| **HSL 调色节点（`hsl_adjust`：色相/饱和度/亮度/对比度/曝光）** | CPU 与 WGSL GPU 对齐 | 精确 RGB↔HSL 调色（`< 0.015` MAE，单参数 AI 视效调色，无需重写十六进制色带） |
 | **100% 内存安全与生产零 Panic 加固** | 0 `unsafe` / 0 `.unwrap()` | **`#![forbid(unsafe_code)]`**（`0` 处 `unsafe`）+ **生产 `0` 处 `.unwrap()/.expect()`** + 8K GPU 显存上限保护 |
 | **重定向法线混合（`normal_blend`: RNM / UDN / Whiteout）** | CPU 与 WGSL GPU 对齐 | Barré-Brisebois & Hill 精确 RNM（`< 0.015` MAE，单位长度 `< 0.002`，严格保证 `+Z` 半球） |
 | **16-Bit 切线法线 PNG（`--normal-16bit`）与批量变体（`--variants N`）** | 消除镜面色阶断层 | 16-bit RGB PNG（量化误差 `< 1e-4`）+ 单次热态 GPU 批量输出 `variant_0..N` 与 `batch_manifest.json` |
@@ -25,9 +27,9 @@
 | **扩展 `anisotropy` PBR 通道 + 各向异性 GGX 光追** | 拉丝金属 / 碳纤维 | `output { anisotropy: ... }` 全链路打通 PNG/EXR/MaterialX/USD 及内置 Burley 各向异性 GGX 光追器 |
 | **Deliot & Heitz (2019) 六边形随机平铺 + `from-image` 照片转 PBR** | 任意 PNG → 满分 PBR | `stochastic_tile`（`seam_mse < 0.001`）+ `delight` + `rugor from-image` + MCP `image_path`（`100/100`） |
 | **ASWF MaterialX v1.38 `.mtlx` 导出（`--mtlx`）** | 影视 / USD 标准 | `<open_pbr_surface>` + `<standard_surface>` + `<displacement>` + `<tiledimage>`（含 `subsurface_weight` 与 `specular_roughness_anisotropy`） |
-| **过程化节点算子库（CPU↔GPU 数值一致性 `< 0.015` MAE）** | Substance 级 | **44 个 100% 四方连续节点**（含 `normal_blend`、`height_to_thickness`、`spline_stroke`、`stochastic_tile`、`delight`、`height_to_bent_normal`、`multi_dir_warp`、`flood_fill_*` 等） |
+| **过程化节点算子库（CPU↔GPU 数值一致性 `< 0.015` MAE）** | Substance 级 | **45 个 100% 四方连续节点**（含 `hsl_adjust`、`normal_blend`、`height_to_thickness`、`spline_stroke`、`stochastic_tile`、`delight`、`height_to_bent_normal`、`multi_dir_warp`、`flood_fill_*` 等） |
 | **声明式 `.rgm` DSL Token 占用** | `< 1,000` tokens | **11 套旗舰 AAA 预设均在 `202 – 627` tokens** |
-| **跨平台 CI 与自动化测试（零警告）** | 全平台加固 | **77/77 测试全绿**（63 项单元 + 14 项集成；Linux + macOS + Windows CI + 自动化 Release 二进制） |
+| **跨平台 CI 与自动化测试（零警告）** | 全平台加固 | **79/79 测试全绿**（64 项单元 + 15 项集成；Linux + macOS + Windows + `wasm32` CI + 自动化 Release 二进制） |
 | **MCP 协议集成** | 精简 5 工具 stdio | `rugor_describe`, `rugor_generate`（支持 DSL/预设/`image_path` 与 `usd`/`mtlx`/`html`/`normal_16bit`）, `rugor_eval`, `rugor_preview`, `rugor_patch` |
 
 ---
@@ -164,7 +166,7 @@ material "lacquered_carbon_emissive" {
 ```
 
 同时支持 LSP `Content-Length` 帧封装与 NDJSON JSON-RPC 2.0：
-1. `rugor_describe` — 查询全部 44 个过程化节点算子（含 `normal_blend`、`height_to_thickness`、`spline_stroke`、`stochastic_tile`、`delight`、`height_to_bent_normal`、`multi_dir_warp`、`flood_fill_*` 与 `image_input`）、参数规格、后端状态与 11 套 AAA 预设
+1. `rugor_describe` — 查询全部 45 个过程化节点算子（含 `hsl_adjust`、`normal_blend`、`height_to_thickness`、`spline_stroke`、`stochastic_tile`、`delight`、`height_to_bent_normal`、`multi_dir_warp`、`flood_fill_*` 与 `image_input`）、参数规格、后端状态与 11 套 AAA 预设
 2. `rugor_generate` — 支持由 `.rgm` DSL、内置预设或原始 PNG 照片（`image_path` 一键 Photo-to-PBR）生成正方形与非正方形多达 11 通道 PBR 贴图、OpenUSD `.usda`、MaterialX `.mtlx`、引擎打包（`pack`）、EXR/`.glb` 及 `--html` 检视器导出
 3. `rugor_eval` — 确定性无缝与 PBR 物理审计，支持 `autofix: true` 自动修复并返回补丁后的 `.rgm` DSL
 4. `rugor_preview` — 渲染 GGX 材质球（含清漆高光与自发光）、2×2 无缝平铺图与 6/8 通道联系表

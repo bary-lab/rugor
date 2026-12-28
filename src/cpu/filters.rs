@@ -23,27 +23,39 @@ where
     let w = width as usize;
     let h = height as usize;
     let mut data = vec![0.0f32; w * h];
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(h.max(1));
-    let chunk_rows = h.div_ceil(threads);
-    std::thread::scope(|s| {
-        for (ci, slice) in data.chunks_mut(chunk_rows * w).enumerate() {
-            let y0 = ci * chunk_rows;
-            let f_ref = &f;
-            s.spawn(move || {
-                let rows = slice.len() / w;
-                for ly in 0..rows {
-                    let y = (y0 + ly) as u32;
-                    let row = &mut slice[ly * w..(ly + 1) * w];
-                    for x in 0..width {
-                        row[x as usize] = f_ref(x, y);
-                    }
-                }
-            });
+    #[cfg(target_arch = "wasm32")]
+    {
+        for y in 0..height {
+            let row = &mut data[y as usize * w..(y as usize + 1) * w];
+            for (x_idx, dst) in row.iter_mut().enumerate() {
+                *dst = f(x_idx as u32, y);
+            }
         }
-    });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(h.max(1));
+        let chunk_rows = h.div_ceil(threads);
+        std::thread::scope(|s| {
+            for (ci, slice) in data.chunks_mut(chunk_rows * w).enumerate() {
+                let y0 = ci * chunk_rows;
+                let f_ref = &f;
+                s.spawn(move || {
+                    let rows = slice.len() / w;
+                    for ly in 0..rows {
+                        let y = (y0 + ly) as u32;
+                        let row = &mut slice[ly * w..(ly + 1) * w];
+                        for (x_idx, dst) in row.iter_mut().enumerate() {
+                            *dst = f_ref(x_idx as u32, y);
+                        }
+                    }
+                });
+            }
+        });
+    }
     ScalarBuf {
         width,
         height,
@@ -58,27 +70,39 @@ where
     let w = width as usize;
     let h = height as usize;
     let mut data = vec![[0.0f32; 4]; w * h];
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(h.max(1));
-    let chunk_rows = h.div_ceil(threads);
-    std::thread::scope(|s| {
-        for (ci, slice) in data.chunks_mut(chunk_rows * w).enumerate() {
-            let y0 = ci * chunk_rows;
-            let f_ref = &f;
-            s.spawn(move || {
-                let rows = slice.len() / w;
-                for ly in 0..rows {
-                    let y = (y0 + ly) as u32;
-                    let row = &mut slice[ly * w..(ly + 1) * w];
-                    for x in 0..width {
-                        row[x as usize] = f_ref(x, y);
-                    }
-                }
-            });
+    #[cfg(target_arch = "wasm32")]
+    {
+        for y in 0..height {
+            let row = &mut data[y as usize * w..(y as usize + 1) * w];
+            for (x_idx, dst) in row.iter_mut().enumerate() {
+                *dst = f(x_idx as u32, y);
+            }
         }
-    });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(h.max(1));
+        let chunk_rows = h.div_ceil(threads);
+        std::thread::scope(|s| {
+            for (ci, slice) in data.chunks_mut(chunk_rows * w).enumerate() {
+                let y0 = ci * chunk_rows;
+                let f_ref = &f;
+                s.spawn(move || {
+                    let rows = slice.len() / w;
+                    for ly in 0..rows {
+                        let y = (y0 + ly) as u32;
+                        let row = &mut slice[ly * w..(ly + 1) * w];
+                        for (x_idx, dst) in row.iter_mut().enumerate() {
+                            *dst = f_ref(x_idx as u32, y);
+                        }
+                    }
+                });
+            }
+        });
+    }
     ColorBuf {
         width,
         height,
@@ -1965,6 +1989,13 @@ pub fn load_image_input(
     width: u32,
     height: u32,
 ) -> Result<NodeBuf, String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (path, mode, linear, width, height);
+        return Err("image_input filesystem I/O is unavailable on wasm32".to_string());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     let raw_bytes =
         std::fs::read(path).map_err(|e| format!("image_input failed to read '{path}': {e}"))?;
     let dec = crate::export::png::decode_png(&raw_bytes)
@@ -2011,6 +2042,81 @@ pub fn load_image_input(
         });
         Ok(NodeBuf::Scalar(out))
     }
+    }
+}
+
+/// Exact RGB <-> HSL Color Grading filter: Hue rotation (degrees), Saturation multiplier,
+/// Lightness offset, Contrast (around 0.5), and Exposure (EV stops), strictly clamped to [0, 1].
+pub fn hsl_adjust(
+    src: &ColorBuf,
+    hue_deg: f32,
+    sat: f32,
+    light: f32,
+    contrast: f32,
+    exposure: f32,
+) -> ColorBuf {
+    let h_shift = hue_deg / 360.0;
+    let s_mul = sat.clamp(0.0, 3.0);
+    let l_off = light.clamp(-1.0, 1.0);
+    let con = contrast.clamp(0.0, 4.0);
+    let exp_mul = 2.0f32.powf(exposure.clamp(-4.0, 4.0));
+
+    parallel_rows_color(src.width, src.height, |x, y| {
+        let p = src.data[(y * src.width + x) as usize];
+        let r = p[0].clamp(0.0, 1.0);
+        let g = p[1].clamp(0.0, 1.0);
+        let b = p[2].clamp(0.0, 1.0);
+
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        let d = max_c - min_c;
+        let l = 0.5 * (max_c + min_c);
+
+        let s = if d < 1e-6 {
+            0.0
+        } else {
+            (d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-6)).clamp(0.0, 1.0)
+        };
+        let h = if d < 1e-6 {
+            0.0
+        } else if (max_c - r).abs() < 1e-6 {
+            ((g - b) / d).rem_euclid(6.0) / 6.0
+        } else if (max_c - g).abs() < 1e-6 {
+            ((b - r) / d + 2.0) / 6.0
+        } else {
+            ((r - g) / d + 4.0) / 6.0
+        };
+
+        let h2 = (h + h_shift).rem_euclid(1.0);
+        let s2 = (s * s_mul).clamp(0.0, 1.0);
+        let l2 = (l + l_off).clamp(0.0, 1.0);
+
+        let c = (1.0 - (2.0 * l2 - 1.0).abs()) * s2;
+        let hp = h2 * 6.0;
+        let x_v = c * (1.0 - (hp.rem_euclid(2.0) - 1.0).abs());
+        let m = l2 - 0.5 * c;
+        let (r1, g1, b1) = if hp < 1.0 {
+            (c, x_v, 0.0)
+        } else if hp < 2.0 {
+            (x_v, c, 0.0)
+        } else if hp < 3.0 {
+            (0.0, c, x_v)
+        } else if hp < 4.0 {
+            (0.0, x_v, c)
+        } else if hp < 5.0 {
+            (x_v, 0.0, c)
+        } else {
+            (c, 0.0, x_v)
+        };
+
+        let mut rr = ((r1 + m - 0.5) * con + 0.5) * exp_mul;
+        let mut gg = ((g1 + m - 0.5) * con + 0.5) * exp_mul;
+        let mut bb = ((b1 + m - 0.5) * con + 0.5) * exp_mul;
+        rr = rr.clamp(0.0, 1.0);
+        gg = gg.clamp(0.0, 1.0);
+        bb = bb.clamp(0.0, 1.0);
+        [rr, gg, bb, 1.0]
+    })
 }
 
 /// Deliot & Heitz (2019) Hex-Tile Stochastic Seamless Tiling with variance-preserving blending.
@@ -2564,5 +2670,31 @@ mod tests {
                 assert!(nx > 0.35 && ny > 0.35, "mode {mode} lost steep tilt: ({nx}, {ny}, {nz})");
             }
         }
+    }
+
+    #[test]
+    fn test_hsl_adjust_identity_hue_rotation_desat_and_bounds() {
+        let sample = ColorBuf::new(8, 8, [0.8, 0.2, 0.2, 1.0]);
+        // Identity: hue=0, sat=1, light=0, contrast=1, exposure=0
+        let id = hsl_adjust(&sample, 0.0, 1.0, 0.0, 1.0, 0.0);
+        assert!((id.data[0][0] - 0.8).abs() < 1e-4);
+        assert!((id.data[0][1] - 0.2).abs() < 1e-4);
+        assert!((id.data[0][2] - 0.2).abs() < 1e-4);
+
+        // +120 deg rotates red -> green; +240 deg rotates red -> blue
+        let g_rot = hsl_adjust(&sample, 120.0, 1.0, 0.0, 1.0, 0.0);
+        assert!(g_rot.data[0][1] > 0.79 && g_rot.data[0][0] < 0.21 && g_rot.data[0][2] < 0.21);
+        let b_rot = hsl_adjust(&sample, 240.0, 1.0, 0.0, 1.0, 0.0);
+        assert!(b_rot.data[0][2] > 0.79 && b_rot.data[0][0] < 0.21 && b_rot.data[0][1] < 0.21);
+
+        // Desaturation (sat=0) yields equal RGB grayscale equal to HSL lightness (0.5)
+        let gray = hsl_adjust(&sample, 0.0, 0.0, 0.0, 1.0, 0.0);
+        assert!((gray.data[0][0] - 0.5).abs() < 1e-4);
+        assert!((gray.data[0][0] - gray.data[0][1]).abs() < 1e-5);
+        assert!((gray.data[0][0] - gray.data[0][2]).abs() < 1e-5);
+
+        // Contrast & Exposure stay strictly bounded in [0, 1]
+        let hot = hsl_adjust(&sample, 30.0, 2.0, 0.3, 2.5, 2.0);
+        assert!(hot.data.iter().all(|p| (0.0..=1.0).contains(&p[0]) && (0.0..=1.0).contains(&p[1]) && (0.0..=1.0).contains(&p[2])));
     }
 }

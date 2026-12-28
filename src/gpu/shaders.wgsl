@@ -1716,3 +1716,56 @@ fn op_normal_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rn = normalize(r);
     out_c[idx] = pack_rgba(vec4<f32>(clamp(rn * 0.5 + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
 }
+
+// ---------- Exact RGB <-> HSL Color Grading (Hue / Sat / Light / Contrast / Exposure) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_hsl_adjust(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let p = clamp(unpack_rgba(in_c0[idx]).xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+    let h_shift = P.p0.x / 360.0;
+    let s_mul = clamp(P.p0.y, 0.0, 3.0);
+    let l_off = clamp(P.p0.z, -1.0, 1.0);
+    let con = clamp(P.p0.w, 0.0, 4.0);
+    let exp_mul = pow(2.0, clamp(P.p1.x, -4.0, 4.0));
+
+    let max_c = max(p.x, max(p.y, p.z));
+    let min_c = min(p.x, min(p.y, p.z));
+    let d = max_c - min_c;
+    let l = 0.5 * (max_c + min_c);
+
+    var s = 0.0;
+    var h = 0.0;
+    if (d >= 1e-6) {
+        s = clamp(d / max(1.0 - abs(2.0 * l - 1.0), 1e-6), 0.0, 1.0);
+        if (abs(max_c - p.x) < 1e-6) {
+            let raw_h = (p.y - p.z) / d;
+            h = (raw_h - 6.0 * floor(raw_h / 6.0)) / 6.0;
+        } else if (abs(max_c - p.y) < 1e-6) {
+            h = ((p.z - p.x) / d + 2.0) / 6.0;
+        } else {
+            h = ((p.x - p.y) / d + 4.0) / 6.0;
+        }
+    }
+
+    let h2 = fract1(h + h_shift);
+    let s2 = clamp(s * s_mul, 0.0, 1.0);
+    let l2 = clamp(l + l_off, 0.0, 1.0);
+
+    let c = (1.0 - abs(2.0 * l2 - 1.0)) * s2;
+    let hp = h2 * 6.0;
+    let hp_mod2 = hp - 2.0 * floor(hp / 2.0);
+    let xv = c * (1.0 - abs(hp_mod2 - 1.0));
+    let m = l2 - 0.5 * c;
+
+    var rgb1 = vec3<f32>(c, 0.0, xv);
+    if (hp < 1.0) { rgb1 = vec3<f32>(c, xv, 0.0); }
+    else if (hp < 2.0) { rgb1 = vec3<f32>(xv, c, 0.0); }
+    else if (hp < 3.0) { rgb1 = vec3<f32>(0.0, c, xv); }
+    else if (hp < 4.0) { rgb1 = vec3<f32>(0.0, xv, c); }
+    else if (hp < 5.0) { rgb1 = vec3<f32>(xv, 0.0, c); }
+
+    let graded = clamp(((rgb1 + vec3<f32>(m) - vec3<f32>(0.5)) * con + vec3<f32>(0.5)) * exp_mul, vec3<f32>(0.0), vec3<f32>(1.0));
+    out_c[idx] = pack_rgba(vec4<f32>(graded, 1.0));
+}

@@ -192,20 +192,11 @@ pub fn render_material_ball_png(maps: &PbrMaps, size: u32) -> Vec<u8> {
 
     let flip_y = maps.normal_format == NormalFormat::DirectX;
 
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(h.max(1));
-    let chunk_rows = h.div_ceil(threads);
-
-    std::thread::scope(|scope| {
-        for (ci, slice) in rgb.chunks_mut(chunk_rows * w * 3).enumerate() {
-            let y0 = ci * chunk_rows;
-            scope.spawn(move || {
-                let rows = slice.len() / (w * 3);
-                for ly in 0..rows {
-                    let py = y0 + ly;
-                    for px in 0..w {
+    let render_slice = |y0: usize, slice: &mut [u8]| {
+        let rows = slice.len() / (w * 3);
+        for ly in 0..rows {
+            let py = y0 + ly;
+            for px in 0..w {
                         // 2x2 stratified supersampling
                         let mut acc = V3(0.0, 0.0, 0.0);
                         for sy in 0..2 {
@@ -423,9 +414,27 @@ pub fn render_material_ball_png(maps: &PbrMaps, size: u32) -> Vec<u8> {
                         slice[off + 2] = f32_to_u8(linear_to_srgb(aces_filmic(avg.2)));
                     }
                 }
-            });
-        }
-    });
+    };
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        render_slice(0, &mut rgb);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(h.max(1));
+        let chunk_rows = h.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (ci, slice) in rgb.chunks_mut(chunk_rows * w * 3).enumerate() {
+                let y0 = ci * chunk_rows;
+                let rf = &render_slice;
+                scope.spawn(move || rf(y0, slice));
+            }
+        });
+    }
 
     encode_rgb8(size, size, &rgb)
 }

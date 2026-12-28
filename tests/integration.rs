@@ -1266,3 +1266,57 @@ fn test_normal_blend_rnm_16bit_normal_and_variants_cli() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_hsl_adjust_cpu_gpu_parity() {
+    let dsl = r#"material "hsl_graded_brick" {
+  res: 128
+  normal_format: opengl
+  seed: 19
+
+  h = tile_gen(pattern=brick, tiles_x=4, tiles_y=8, mortar=0.05, bevel=0.06, rand_height=0.2)
+  raw_col = color_ramp(src=h, stops=[0.0:#55382c, 0.5:#944632, 1.0:#c86442])
+  albedo = hsl_adjust(src=raw_col, hue=145, sat=0.85, light=0.04, contrast=1.12, exposure=0.1)
+  normal = height_to_normal(src=h, strength=3.0, kernel=scharr)
+  ao = height_to_ao(src=h, radius=0.03, directions=8, steps=6, strength=1.0)
+  roughness = levels(src=h, in_low=0.0, in_high=1.0, out_low=0.82, out_high=0.42)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: h
+    ao: ao
+  }
+}
+"#;
+
+    let g = parse_rgm(dsl).expect("parse hsl_graded_brick");
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).expect("cpu hsl eval");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(
+        audit.passed && audit.score == 100,
+        "hsl_adjust material audit failed: {}/100 {:?}",
+        audit.score,
+        audit.issues
+    );
+    // Warm brick hue shifted +145 deg -> green/teal dominates red channel!
+    let mean_r: f32 = cpu.albedo.data.iter().map(|p| p[0]).sum::<f32>() / cpu.albedo.data.len() as f32;
+    let mean_g: f32 = cpu.albedo.data.iter().map(|p| p[1]).sum::<f32>() / cpu.albedo.data.len() as f32;
+    assert!(mean_g > mean_r + 0.05, "hue +145 shift should make green exceed red: r={mean_r:.4}, g={mean_g:.4}");
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).expect("gpu hsl eval");
+        let alb_mae = cpu
+            .albedo
+            .data
+            .iter()
+            .zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>()
+            / cpu.albedo.data.len() as f32;
+        assert!(alb_mae < 0.015, "hsl_adjust CPU/GPU albedo drift: {alb_mae:.5}");
+    }
+}

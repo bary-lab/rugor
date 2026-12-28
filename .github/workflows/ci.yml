@@ -42,3 +42,8 @@ jobs:
           ls -lh target/release-lite/rugor*
           cargo build --profile release-lite --features gpu
           ls -lh target/release-lite/rugor*
+      - name: Check wasm32-unknown-unknown browser library build
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo check --lib --no-default-features --target wasm32-unknown-unknown

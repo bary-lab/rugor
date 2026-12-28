@@ -16,6 +16,7 @@ use crate::cpu::patterns::{
 use crate::dsl::{ArgVal, MaterialGraph, NodeDef};
 use crate::image::{ColorBuf, NodeBuf, NormalFormat, PbrMaps, ScalarBuf};
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 pub fn evaluate_cpu(graph: &MaterialGraph, res_override: Option<u32>) -> Result<PbrMaps, String> {
@@ -26,6 +27,7 @@ pub fn evaluate_cpu_dims(
     graph: &MaterialGraph,
     dims_override: Option<(u32, u32)>,
 ) -> Result<PbrMaps, String> {
+    #[cfg(not(target_arch = "wasm32"))]
     let t0 = Instant::now();
     let order = graph.topo_order()?;
     let (w, h) = dims_override.unwrap_or((graph.width, graph.height));
@@ -83,7 +85,10 @@ pub fn evaluate_cpu_dims(
         None => None,
     };
 
+    #[cfg(not(target_arch = "wasm32"))]
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    #[cfg(target_arch = "wasm32")]
+    let ms = 0.0;
     Ok(PbrMaps {
         name: graph.name.clone(),
         width: w,
@@ -523,6 +528,17 @@ fn eval_node(
             let val = node.get_f32("val", 1.0);
             Ok(NodeBuf::Color(filters::color_ramp(
                 &src, stops, h_shift, sat, val,
+            )))
+        }
+        "hsl_adjust" => {
+            let src = req_node(node, "src", bufs)?.as_color();
+            let hue = node.get_f32("hue", 0.0);
+            let sat = node.get_f32("sat", 1.0);
+            let light = node.get_f32("light", 0.0);
+            let contrast = node.get_f32("contrast", 1.0);
+            let exposure = node.get_f32("exposure", 0.0);
+            Ok(NodeBuf::Color(filters::hsl_adjust(
+                &src, hue, sat, light, contrast, exposure,
             )))
         }
         "transform" => {
