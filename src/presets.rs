@@ -1297,6 +1297,90 @@ subsurface: subsurface
 }
 "#,
     },
+    PresetInfo {
+        id: "cathedral_stained_glass",
+        category: "glass",
+        summary: "Gothic cathedral leaded stained glass uniting exact-width Voronoi stained_glass(height|id|lead), jewel-toned backlit emissive glow, pewter solder cames, and mirror clearcoat glaze.",
+        dsl: r#"material "cathedral_stained_glass" {
+res: 1024
+normal_format: opengl
+seed: 3434
+sg_h = stained_glass(scale=7, lead_width=0.05, bevel=0.12, jitter=0.82, out=height, seed=34)
+sg_id = stained_glass(scale=7, lead_width=0.05, bevel=0.12, jitter=0.82, out=id, seed=34)
+sg_lead = stained_glass(scale=7, lead_width=0.05, bevel=0.12, jitter=0.82, out=lead, seed=34)
+ripples = fbm(mode=simplex, scale=14, octaves=3, gain=0.5, seed=71)
+pane_h = blend(a=sg_h, b=ripples, mode=overlay, opacity=0.12)
+height = blend(a=pane_h, b=sg_lead, mode=max)
+jewel_col = color_ramp(src=sg_id, stops=[0.0:#2b589c, 0.25:#9e2a42, 0.5:#2b8262, 0.75:#cf962e, 1.0:#6b3b8c])
+lead_col = color(#3e4146)
+albedo = blend(a=jewel_col, b=lead_col, mask=sg_lead, mode=mix)
+em_mask = invert(src=sg_lead)
+em_raw = color_ramp(src=sg_id, stops=[0.0:#14387a, 0.25:#7d182d, 0.5:#146144, 0.75:#a66e14, 1.0:#4c206b])
+em_black = color(#000000)
+emissive = blend(a=em_black, b=em_raw, mask=em_mask, mode=mix, opacity=0.72)
+normal = height_to_normal(src=height, strength=3.0, kernel=scharr)
+ao = height_to_ao(src=height, radius=0.022, directions=10, steps=6, strength=1.1)
+r_glass = levels(src=ripples, in_low=0.0, in_high=1.0, out_low=0.18, out_high=0.08)
+r_lead = constant(0.56)
+roughness = blend(a=r_glass, b=r_lead, mask=sg_lead, mode=mix)
+metallic = levels(src=sg_lead, in_low=0.0, in_high=1.0, out_low=0.0, out_high=0.35)
+cc_glass = constant(0.94)
+cc_lead = constant(0.1)
+clearcoat = blend(a=cc_glass, b=cc_lead, mask=sg_lead, mode=mix)
+output {
+albedo: albedo
+normal: normal
+roughness: roughness
+metallic: metallic
+height: height
+ao: ao
+emissive: emissive
+clearcoat: clearcoat
+}
+}
+"#,
+    },
+    PresetInfo {
+        id: "riveted_aircraft_hull",
+        category: "metal",
+        summary: "Aerospace riveted aluminum fuselage skin uniting dome rivets array, brushed gabor_noise alloy panels, recessed panel seams, micro-scratches, gravity flow_warp hydraulic oil streaks, and anisotropy.",
+        dsl: r#"material "riveted_aircraft_hull" {
+res: 1024
+normal_format: opengl
+seed: 3534
+riv = rivets(cols=8, rows=8, radius=0.16, shape=dome, recess=0.08, stagger=0.0)
+panels = tile_gen(pattern=grid, tiles_x=2, tiles_y=2, mortar=0.015, bevel=0.02, rand_height=0.06, seed=35)
+brush = gabor_noise(freq=36, angle=0, anisotropy=0.82, density=4, seed=55)
+wear = scratches(count=56, length=0.22, width=0.003, angle=12, jitter=0.5, curvature=0.2, seed=82)
+h1 = blend(a=panels, b=riv, mode=overlay, opacity=0.72)
+h2 = blend(a=h1, b=brush, mode=overlay, opacity=0.08)
+height = blend(a=h2, b=wear, mode=sub, opacity=0.06)
+oil_seed = histogram_scan(src=riv, position=0.34, contrast=0.78, invert=1)
+oil_streaks = flow_warp(src=oil_seed, guide=height, strength=0.09, steps=8, gravity=1.25)
+alu_col = color_ramp(src=brush, stops=[0.0:#bcc4cc, 0.5:#ced6de, 1.0:#dfe6ec])
+oil_col = color(#5b564e)
+albedo = blend(a=alu_col, b=oil_col, mask=oil_streaks, mode=mix, opacity=0.38)
+normal = height_to_normal(src=height, strength=3.4, kernel=scharr)
+ao = height_to_ao(src=height, radius=0.022, directions=10, steps=6, strength=1.15)
+r_alu = levels(src=brush, in_low=0.0, in_high=1.0, out_low=0.36, out_high=0.22)
+r_oil = constant(0.68)
+roughness = blend(a=r_alu, b=r_oil, mask=oil_streaks, mode=mix, opacity=0.55)
+m_alu = constant(0.94)
+m_oil = constant(0.22)
+metallic = blend(a=m_alu, b=m_oil, mask=oil_streaks, mode=mix, opacity=0.62)
+anisotropy = levels(src=brush, in_low=0.0, in_high=1.0, out_low=0.45, out_high=0.82)
+output {
+albedo: albedo
+normal: normal
+roughness: roughness
+metallic: metallic
+height: height
+ao: ao
+anisotropy: anisotropy
+}
+}
+"#,
+    },
 ];
 
 pub fn find_preset(name: &str) -> Option<&'static PresetInfo> {

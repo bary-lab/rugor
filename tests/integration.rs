@@ -4484,15 +4484,15 @@ fn test_preset_32_industrial_diamond_steel_cpu_gpu_parity() {
 #[test]
 fn test_88ops_and_33_presets_milestone_catalog() {
     let specs = rugor::dsl::all_op_specs();
-    assert_eq!(specs.len(), 88, "v1.4.33 must expose exactly 88 periodic procedural ops");
-    assert_eq!(PRESETS.len(), 33, "v1.4.33 must ship exactly 33 flagship AAA presets");
+    assert!(specs.len() >= 88, "v1.4.33+ must expose >= 88 periodic procedural ops");
+    assert!(PRESETS.len() >= 33, "v1.4.33+ must ship >= 33 flagship AAA presets");
     for required in ["stained_glass", "crosshatch"] {
         assert!(specs.iter().any(|&(op, _, _)| op == required));
     }
     let bin = env!("CARGO_BIN_EXE_rugor");
     let out = std::process::Command::new(bin).arg("ops").output().expect("run rugor ops");
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).count(), 88);
+    assert!(String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).count() >= 88);
 }
 
 #[test]
@@ -4572,5 +4572,117 @@ fn test_preset_33_agate_banded_geode_cpu_gpu_parity() {
             .sum::<f32>() / cpu.albedo.data.len() as f32;
         assert!(h_mae < 0.015, "preset #33 height MAE={h_mae:.5}");
         assert!(alb_mae < 0.015, "preset #33 albedo MAE={alb_mae:.5}");
+    }
+}
+
+#[test]
+fn test_90ops_and_35_presets_double_milestone_catalog() {
+    let specs = rugor::dsl::all_op_specs();
+    assert_eq!(specs.len(), 90, "v1.4.34 must expose exact 90 periodic procedural ops milestone");
+    assert_eq!(PRESETS.len(), 35, "v1.4.34 must ship exact 35 flagship AAA presets milestone");
+    for required in ["rivets", "bilateral_blur"] {
+        assert!(specs.iter().any(|&(op, _, _)| op == required));
+    }
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let out = std::process::Command::new(bin).arg("ops").output().expect("run rugor ops");
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).count(), 90);
+}
+
+#[test]
+fn test_90ops_rivets_and_bilateral_blur_cpu_gpu_parity() {
+    let dsl = r#"
+material "bolted_bilateral_panel_90ops" {
+  res: 128
+  seed: 340
+
+  r_hex = rivets(cols=6, rows=6, radius=0.22, shape=hex, recess=0.10, stagger=0.5)
+  r_phi = rivets(cols=6, rows=6, radius=0.18, shape=phillips, recess=0.08, stagger=0.0)
+  grain = fbm(mode=simplex, scale=18, octaves=3, gain=0.5, seed=17)
+  h_noisy = blend(a=r_hex, b=grain, mode=overlay, opacity=0.14)
+  height = bilateral_blur(src=h_noisy, radius=3, sigma_spatial=2.0, sigma_range=0.15)
+  col_raw = color_ramp(src=r_phi, stops=[0:#4a5864, 0.5:#7c8c98, 1:#b4c0ca])
+  albedo = bilateral_blur(src=col_raw, radius=2, sigma_spatial=1.8, sigma_range=0.14)
+  normal = height_to_normal(src=height, strength=3.0, kernel=scharr)
+  ao = height_to_ao(src=height, radius=0.02, directions=8, steps=5, strength=1.0)
+  roughness = levels(src=height, in_low=0.05, in_high=0.95, out_low=0.62, out_high=0.28)
+  metallic = constant(0.0)
+
+  output {
+    albedo: albedo
+    normal: normal
+    roughness: roughness
+    metallic: metallic
+    height: height
+    ao: ao
+  }
+}
+"#;
+    let g = parse_rgm(dsl).expect("parse 90ops");
+    let g_rt = parse_rgm(&g.to_dsl()).expect("roundtrip 90ops");
+    let cpu = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu 90ops");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(audit.passed && audit.score == 100, "90ops audit failed: {}/100 {:?}", audit.score, audit.issues);
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g_rt, Some(128), EvalBackend::Gpu).expect("gpu 90ops");
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "90ops rivets+bilateral_blur height MAE={h_mae:.5}");
+        assert!(alb_mae < 0.015, "90ops bilateral_blur color MAE={alb_mae:.5}");
+    } else {
+        let cpu2 = evaluate(&g_rt, Some(128), EvalBackend::Cpu).expect("cpu determin 90ops");
+        assert_eq!(cpu.height.data, cpu2.height.data);
+    }
+}
+
+#[test]
+fn test_preset_34_cathedral_stained_glass_cpu_gpu_parity() {
+    let p = find_preset("cathedral_stained_glass").expect("preset #34 missing");
+    let g = parse_rgm(p.dsl).expect("parse preset #34");
+    assert!(g.estimated_tokens() < 600, "preset #34 tokens={}", g.estimated_tokens());
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).expect("cpu preset #34");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(audit.passed && audit.score == 100, "preset #34 CPU audit: {}/100 {:?}", audit.score, audit.issues);
+    assert!(cpu.emissive.is_some() && cpu.clearcoat.is_some());
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).expect("gpu preset #34");
+        let g_audit = audit_pbr_maps(&gpu);
+        assert!(g_audit.passed && g_audit.score == 100, "preset #34 GPU audit: {}/100 {:?}", g_audit.score, g_audit.issues);
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "preset #34 height MAE={h_mae:.5}");
+        assert!(alb_mae < 0.015, "preset #34 albedo MAE={alb_mae:.5}");
+    }
+}
+
+#[test]
+fn test_preset_35_riveted_aircraft_hull_cpu_gpu_parity() {
+    let p = find_preset("riveted_aircraft_hull").expect("preset #35 missing");
+    let g = parse_rgm(p.dsl).expect("parse preset #35");
+    assert!(g.estimated_tokens() < 600, "preset #35 tokens={}", g.estimated_tokens());
+    let cpu = evaluate(&g, Some(128), EvalBackend::Cpu).expect("cpu preset #35");
+    let audit = audit_pbr_maps(&cpu);
+    assert!(audit.passed && audit.score == 100, "preset #35 CPU audit: {}/100 {:?}", audit.score, audit.issues);
+    assert!(cpu.anisotropy.is_some());
+
+    if rugor::gpu::is_available() {
+        let gpu = evaluate(&g, Some(128), EvalBackend::Gpu).expect("gpu preset #35");
+        let g_audit = audit_pbr_maps(&gpu);
+        assert!(g_audit.passed && g_audit.score == 100, "preset #35 GPU audit: {}/100 {:?}", g_audit.score, g_audit.issues);
+        let h_mae = cpu.height.data.iter().zip(gpu.height.data.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>()
+            / cpu.height.data.len() as f32;
+        let alb_mae = cpu.albedo.data.iter().zip(gpu.albedo.data.iter())
+            .map(|(a, b)| ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) / 3.0)
+            .sum::<f32>() / cpu.albedo.data.len() as f32;
+        assert!(h_mae < 0.015, "preset #35 height MAE={h_mae:.5}");
+        assert!(alb_mae < 0.015, "preset #35 albedo MAE={alb_mae:.5}");
     }
 }

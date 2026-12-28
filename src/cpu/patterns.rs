@@ -2452,6 +2452,83 @@ pub fn eval_stained_glass(
     (pane * rand_h).clamp(0.0, 1.0)
 }
 
+/// Industrial rivet & fastener array (`rivets`):
+/// Generates seamless toroidal aircraft rivets & bolt heads (`dome`, `hex`, `slotted`, `phillips`)
+/// with countersunk recess grooves and optional brick-row stagger.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_rivets(
+    u: f32,
+    v: f32,
+    cols: u32,
+    rows: u32,
+    radius: f32,
+    shape: u32,
+    recess: f32,
+    stagger: f32,
+) -> f32 {
+    let c = cols.clamp(1, 64) as i32;
+    let r_raw = rows.clamp(1, 64) as i32;
+    let stag = stagger.clamp(0.0, 1.0);
+    let r_eff = if stag > 1e-4 {
+        (r_raw / 2).max(1) * 2
+    } else {
+        r_raw
+    };
+    let uu = u.rem_euclid(1.0);
+    let vv = v.rem_euclid(1.0);
+    let gy = vv * r_eff as f32;
+    let row = gy.floor() as i32;
+    let fy = gy - row as f32 - 0.5;
+    let shift = if (row & 1) != 0 { stag } else { 0.0 };
+    let gx = (uu * c as f32 + shift).rem_euclid(c as f32);
+    let col = gx.floor() as i32;
+    let fx = gx - col as f32 - 0.5;
+
+    let dist = (fx * fx + fy * fy).sqrt();
+    let rad = radius.clamp(0.05, 0.44);
+    let rec = recess.clamp(0.0, 0.20);
+    let base = 0.42_f32;
+
+    if shape == 1 {
+        // Hex bolt head
+        let ax = fx.abs();
+        let ay = fy.abs();
+        let hex_d = ax.max(0.5 * ax + 0.866_025_4 * ay) / (rad * 0.92);
+        if hex_d < 1.0 {
+            let h_hex = 1.0 - smoothstep(0.76, 1.0, hex_d);
+            return (base + 0.54 * h_hex).clamp(0.0, 1.0);
+        }
+    } else if dist < rad {
+        let t = (dist / rad).clamp(0.0, 1.0);
+        let dome_h = (1.0 - t * t).max(0.0).sqrt();
+        return match shape {
+            2 => {
+                // Slotted screw head
+                let slot_m = (1.0 - smoothstep(rad * 0.12, rad * 0.19, fy.abs()))
+                    * (1.0 - smoothstep(rad * 0.78, rad * 0.92, fx.abs()));
+                (base + 0.52 * dome_h - 0.34 * slot_m).clamp(0.0, 1.0)
+            }
+            3 => {
+                // Phillips cross-drive screw head
+                let arm_h = (1.0 - smoothstep(rad * 0.11, rad * 0.17, fy.abs()))
+                    * (1.0 - smoothstep(rad * 0.55, rad * 0.70, fx.abs()));
+                let arm_v = (1.0 - smoothstep(rad * 0.11, rad * 0.17, fx.abs()))
+                    * (1.0 - smoothstep(rad * 0.55, rad * 0.70, fy.abs()));
+                let cross_m = arm_h.max(arm_v);
+                (base + 0.52 * dome_h - 0.34 * cross_m).clamp(0.0, 1.0)
+            }
+            _ => (base + 0.56 * dome_h).clamp(0.0, 1.0),
+        };
+    }
+
+    if rec > 1e-4 && dist >= rad && dist < rad + rec {
+        let rt = (dist - rad) / rec;
+        return (base - 0.16 * (std::f32::consts::PI * rt).sin()).clamp(0.0, 1.0);
+    }
+    base
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3269,5 +3346,31 @@ mod tests {
             }
         }
         assert!(lead_hits > 100 && pane_hits > 1000, "expected both lead ({lead_hits}) and panes ({pane_hits})");
+    }
+
+    #[test]
+    fn test_rivets_all_four_shapes_recess_stagger_and_periodic() {
+        for shape in 0..=3u32 {
+            for stagger in [0.0f32, 0.5] {
+                for i in 0..32 {
+                    let t = (i as f32 + 0.5) / 32.0;
+                    let u0 = eval_rivets(0.0, t, 6, 6, 0.22, shape, 0.10, stagger);
+                    let u1 = eval_rivets(1.0, t, 6, 6, 0.22, shape, 0.10, stagger);
+                    let v0 = eval_rivets(t, 0.0, 6, 6, 0.22, shape, 0.10, stagger);
+                    let v1 = eval_rivets(t, 1.0, 6, 6, 0.22, shape, 0.10, stagger);
+                    assert!(u0.is_finite() && (0.0..=1.0).contains(&u0));
+                    assert!((u0 - u1).abs() < 1e-5, "rivets(shape={shape}) u seam: {u0} vs {u1}");
+                    assert!((v0 - v1).abs() < 1e-5, "rivets(shape={shape}) v seam: {v0} vs {v1}");
+                }
+            }
+        }
+        // Center of dome (0.5/4, 0.5/4) must peak ~0.98; slotted/phillips center must dip below dome; recess ring dips below base 0.42
+        let dome_c = eval_rivets(0.5 / 4.0, 0.5 / 4.0, 4, 4, 0.22, 0, 0.12, 0.0);
+        let slot_c = eval_rivets(0.5 / 4.0, 0.5 / 4.0, 4, 4, 0.22, 2, 0.12, 0.0);
+        let phil_c = eval_rivets(0.5 / 4.0, 0.5 / 4.0, 4, 4, 0.22, 3, 0.12, 0.0);
+        let recess_v = eval_rivets((0.5 + 0.28) / 4.0, 0.5 / 4.0, 4, 4, 0.22, 0, 0.12, 0.0);
+        assert!(dome_c > 0.95, "dome peak expected ~0.98, got {dome_c}");
+        assert!(slot_c < dome_c - 0.25 && phil_c < dome_c - 0.25, "screw drive slots must carve center");
+        assert!(recess_v < 0.35, "countersunk recess ring must dip below base 0.42: {recess_v}");
     }
 }

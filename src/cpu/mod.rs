@@ -93,7 +93,7 @@ pub fn profile_cpu_dims(
     let live = graph.live_nodes();
 
     let mut bufs: HashMap<String, NodeBuf> = HashMap::with_capacity(order.len());
-    let mut ff_cache: HashMap<(String, u32, bool), filters::FloodFillField> = HashMap::new();
+    let mut ff_cache: Vec<((String, u32, bool), filters::FloodFillField)> = Vec::new();
     let mut raw_timings: Vec<(String, String, f64)> = Vec::with_capacity(live.len());
 
     for idx in order {
@@ -164,7 +164,7 @@ pub fn evaluate_cpu_dims(
     let live = graph.live_nodes();
 
     let mut bufs: HashMap<String, NodeBuf> = HashMap::with_capacity(order.len());
-    let mut ff_cache: HashMap<(String, u32, bool), filters::FloodFillField> = HashMap::new();
+    let mut ff_cache: Vec<((String, u32, bool), filters::FloodFillField)> = Vec::new();
 
     for idx in order {
         let node = &graph.nodes[idx];
@@ -265,7 +265,7 @@ fn eval_node(
     base_seed: u32,
     mat_normal_fmt: NormalFormat,
     bufs: &HashMap<String, NodeBuf>,
-    ff_cache: &mut HashMap<(String, u32, bool), filters::FloodFillField>,
+    ff_cache: &mut Vec<((String, u32, bool), filters::FloodFillField)>,
 ) -> Result<NodeBuf, String> {
     let seed = base_seed.wrapping_add(node.get_u32("seed", 0));
 
@@ -569,6 +569,22 @@ fn eval_node(
                 patterns::eval_stained_glass(u, v, scale, lead_width, bevel, jitter, out_mode, seed)
             })))
         }
+        "rivets" => {
+            let cols = node.get_u32("cols", 8);
+            let rows = node.get_u32("rows", 8);
+            let radius = node.get_f32("radius", 0.22);
+            let shape: u32 = match node.get_str("shape", "dome").to_ascii_lowercase().as_str() {
+                "hex" | "bolt" => 1,
+                "slotted" | "slot" => 2,
+                "phillips" | "cross" => 3,
+                _ => 0,
+            };
+            let recess = node.get_f32("recess", 0.12);
+            let stagger = node.get_f32("stagger", 0.0);
+            Ok(NodeBuf::Scalar(run_parallel_scalar(w, h, |_, _, u, v| {
+                patterns::eval_rivets(u, v, cols, rows, radius, shape, recess, stagger)
+            })))
+        }
         "ripple" => {
             let sources = node.get_u32("sources", 4);
             let freq = node.get_f32("freq", 8.0);
@@ -717,14 +733,15 @@ fn eval_node(
                 .to_string();
             let threshold = node.get_f32("threshold", 0.5).clamp(0.001, 0.999);
             let connect_8 = node.get_u32("connect", 4) >= 8;
-            let cache_key = (src_id.clone(), threshold.to_bits(), connect_8);
-            if let std::collections::hash_map::Entry::Vacant(e) = ff_cache.entry(cache_key.clone()) {
+            let cache_key = (src_id, threshold.to_bits(), connect_8);
+            let field_idx = if let Some(pos) = ff_cache.iter().position(|(k, _)| *k == cache_key) {
+                pos
+            } else {
                 let src = req_scalar(node, "src", bufs)?;
-                e.insert(filters::build_flood_fill_field(&src, threshold, connect_8));
-            }
-            let field = ff_cache
-                .get(&cache_key)
-                .ok_or_else(|| "internal flood_fill cache miss".to_string())?;
+                ff_cache.push((cache_key, filters::build_flood_fill_field(&src, threshold, connect_8)));
+                ff_cache.len() - 1
+            };
+            let field = &ff_cache[field_idx].1;
             let out = match node.op.as_str() {
                 "flood_fill_random" => filters::flood_fill_random_from_field(
                     field,
@@ -908,6 +925,13 @@ fn eval_node(
             let src = req_scalar(node, "src", bufs)?;
             let radius = node.get_f32("radius", 0.006);
             Ok(NodeBuf::Scalar(filters::gaussian_blur(&src, radius)))
+        }
+        "bilateral_blur" => {
+            let src = req_node(node, "src", bufs)?;
+            let radius = node.get_u32("radius", 3);
+            let sigma_spatial = node.get_f32("sigma_spatial", 2.0);
+            let sigma_range = node.get_f32("sigma_range", 0.15);
+            Ok(filters::bilateral_blur(src, radius, sigma_spatial, sigma_range))
         }
         "unsharp_mask" => {
             let src = req_node(node, "src", bufs)?;

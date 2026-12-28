@@ -4037,3 +4037,120 @@ fn op_crosshatch(@builtin(global_invocation_id) gid: vec3<u32>) {
     let depth = select(0.85, 0.92, has_src);
     out_s[idx] = clamp(1.0 - hatch * depth, 0.0, 1.0);
 }
+
+// ---------- Industrial Rivets & Fastener Array (rivets) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_rivets(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let c = i32(clamp(P.u_extra.x, 1u, 64u));
+    let r_raw = i32(clamp(P.u_extra.y, 1u, 64u));
+    let shape = P.u_extra.z;
+    let rad = clamp(P.p0.x, 0.05, 0.44);
+    let rec = clamp(P.p0.y, 0.0, 0.20);
+    let stag = clamp(P.p0.z, 0.0, 1.0);
+    let r_eff = select(r_raw, max(r_raw / 2, 1) * 2, stag > 1e-4);
+
+    let uu = (f32(gid.x) + 0.5) / f32(P.dims.x);
+    let vv = (f32(gid.y) + 0.5) / f32(P.dims.y);
+    let gy = vv * f32(r_eff);
+    let row = i32(floor(gy));
+    let fy = gy - f32(row) - 0.5;
+    let shift = select(0.0, stag, (row & 1) != 0);
+    let gx = fract1((uu * f32(c) + shift) / f32(c)) * f32(c);
+    let col = i32(floor(gx));
+    let fx = gx - f32(col) - 0.5;
+
+    let dist = sqrt(fx * fx + fy * fy);
+    let base = 0.42;
+
+    if (shape == 1u) {
+        let ax = abs(fx);
+        let ay = abs(fy);
+        let hex_d = max(ax, 0.5 * ax + 0.8660254 * ay) / (rad * 0.92);
+        if (hex_d < 1.0) {
+            let h_hex = 1.0 - smoothstep(0.76, 1.0, hex_d);
+            out_s[idx] = clamp(base + 0.54 * h_hex, 0.0, 1.0);
+            return;
+        }
+    } else if (dist < rad) {
+        let t = clamp(dist / rad, 0.0, 1.0);
+        let dome_h = sqrt(max(1.0 - t * t, 0.0));
+        if (shape == 2u) {
+            let slot_m = (1.0 - smoothstep(rad * 0.12, rad * 0.19, abs(fy)))
+                * (1.0 - smoothstep(rad * 0.78, rad * 0.92, abs(fx)));
+            out_s[idx] = clamp(base + 0.52 * dome_h - 0.34 * slot_m, 0.0, 1.0);
+            return;
+        } else if (shape == 3u) {
+            let arm_h = (1.0 - smoothstep(rad * 0.11, rad * 0.17, abs(fy)))
+                * (1.0 - smoothstep(rad * 0.55, rad * 0.70, abs(fx)));
+            let arm_v = (1.0 - smoothstep(rad * 0.11, rad * 0.17, abs(fx)))
+                * (1.0 - smoothstep(rad * 0.55, rad * 0.70, abs(fy)));
+            out_s[idx] = clamp(base + 0.52 * dome_h - 0.34 * max(arm_h, arm_v), 0.0, 1.0);
+            return;
+        } else {
+            out_s[idx] = clamp(base + 0.56 * dome_h, 0.0, 1.0);
+            return;
+        }
+    }
+
+    if (rec > 1e-4 && dist >= rad && dist < rad + rec) {
+        let rt = (dist - rad) / rec;
+        out_s[idx] = clamp(base - 0.16 * sin(PI * rt), 0.0, 1.0);
+        return;
+    }
+    out_s[idx] = base;
+}
+
+// ---------- Edge-Preserving Toroidal Bilateral Filter (bilateral_blur) ----------
+
+@compute @workgroup_size(16, 16)
+fn op_bilateral_blur(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.dims.x || gid.y >= P.dims.y) { return; }
+    let idx = gid.y * P.dims.x + gid.x;
+    let xi = i32(gid.x);
+    let yi = i32(gid.y);
+    let rad = i32(clamp(P.u_extra.x, 1u, 6u));
+    let ss = clamp(P.p0.x, 0.25, 12.0);
+    let sr = clamp(P.p0.y, 0.005, 2.0);
+    let inv_2ss2 = 1.0 / (2.0 * ss * ss);
+    let inv_2sr2 = 1.0 / (2.0 * sr * sr);
+    let w_i = i32(P.dims.x);
+    let h_i = i32(P.dims.y);
+
+    if (P.dims.w == 1u) {
+        let c0 = unpack_rgba(in_c0[idx]).xyz;
+        var acc = vec3<f32>(0.0);
+        var wsum = 0.0;
+        for (var dy = -rad; dy <= rad; dy = dy + 1) {
+            let wy = ((yi + dy) % h_i + h_i) % h_i;
+            for (var dx = -rad; dx <= rad; dx = dx + 1) {
+                let wx = ((xi + dx) % w_i + w_i) % w_i;
+                let ws = exp(-f32(dx * dx + dy * dy) * inv_2ss2);
+                let p = unpack_rgba(in_c0[u32(wy) * P.dims.x + u32(wx)]).xyz;
+                let d = p - c0;
+                let dr2 = dot(d, d) * (1.0 / 3.0);
+                let w = ws * exp(-dr2 * inv_2sr2);
+                acc += p * w;
+                wsum += w;
+            }
+        }
+        out_c[idx] = pack_rgba(vec4<f32>(clamp(acc / max(wsum, 1e-6), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+    } else {
+        let c0 = in_s0[idx];
+        var acc = 0.0;
+        var wsum = 0.0;
+        for (var dy = -rad; dy <= rad; dy = dy + 1) {
+            for (var dx = -rad; dx <= rad; dx = dx + 1) {
+                let ws = exp(-f32(dx * dx + dy * dy) * inv_2ss2);
+                let p = s0_wrap(xi + dx, yi + dy);
+                let dr = p - c0;
+                let w = ws * exp(-(dr * dr) * inv_2sr2);
+                acc += p * w;
+                wsum += w;
+            }
+        }
+        out_s[idx] = clamp(acc / max(wsum, 1e-6), 0.0, 1.0);
+    }
+}

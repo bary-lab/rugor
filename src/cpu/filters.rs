@@ -3885,6 +3885,74 @@ pub fn crosshatch(
     })
 }
 
+/// Classic edge-preserving toroidal bilateral filter (`bilateral_blur`):
+/// Weights neighbors by `exp(-d_spatial^2 / (2*sigma_s^2)) * exp(-d_range^2 / (2*sigma_r^2))`,
+/// smoothing interior noise while preserving sharp high-contrast step edges on Scalar & Color buffers.
+pub fn bilateral_blur(
+    src: &NodeBuf,
+    radius: u32,
+    sigma_spatial: f32,
+    sigma_range: f32,
+) -> NodeBuf {
+    let rad = radius.clamp(1, 6) as i32;
+    let ss = sigma_spatial.clamp(0.25, 12.0);
+    let sr = sigma_range.clamp(0.005, 2.0);
+    let inv_2ss2 = 1.0 / (2.0 * ss * ss);
+    let inv_2sr2 = 1.0 / (2.0 * sr * sr);
+
+    match src {
+        NodeBuf::Scalar(s) => NodeBuf::Scalar(parallel_rows_scalar(s.width, s.height, |x, y| {
+            let xi = x as i32;
+            let yi = y as i32;
+            let c0 = s.get_wrap(xi, yi);
+            let mut acc = 0.0_f32;
+            let mut wsum = 0.0_f32;
+            for dy in -rad..=rad {
+                for dx in -rad..=rad {
+                    let ws = (-((dx * dx + dy * dy) as f32) * inv_2ss2).exp();
+                    let p = s.get_wrap(xi + dx, yi + dy);
+                    let dr = p - c0;
+                    let wr = (-(dr * dr) * inv_2sr2).exp();
+                    let w = ws * wr;
+                    acc += p * w;
+                    wsum += w;
+                }
+            }
+            (acc / wsum.max(1e-6)).clamp(0.0, 1.0)
+        })),
+        NodeBuf::Color(c) => NodeBuf::Color(parallel_rows_color(c.width, c.height, |x, y| {
+            let xi = x as i32;
+            let yi = y as i32;
+            let c0 = c.get_wrap(xi, yi);
+            let mut acc = [0.0_f32; 3];
+            let mut wsum = 0.0_f32;
+            for dy in -rad..=rad {
+                for dx in -rad..=rad {
+                    let ws = (-((dx * dx + dy * dy) as f32) * inv_2ss2).exp();
+                    let p = c.get_wrap(xi + dx, yi + dy);
+                    let dr0 = p[0] - c0[0];
+                    let dr1 = p[1] - c0[1];
+                    let dr2 = p[2] - c0[2];
+                    let dr2_avg = (dr0 * dr0 + dr1 * dr1 + dr2 * dr2) * (1.0 / 3.0);
+                    let wr = (-dr2_avg * inv_2sr2).exp();
+                    let w = ws * wr;
+                    acc[0] += p[0] * w;
+                    acc[1] += p[1] * w;
+                    acc[2] += p[2] * w;
+                    wsum += w;
+                }
+            }
+            let inv = 1.0 / wsum.max(1e-6);
+            [
+                (acc[0] * inv).clamp(0.0, 1.0),
+                (acc[1] * inv).clamp(0.0, 1.0),
+                (acc[2] * inv).clamp(0.0, 1.0),
+                1.0,
+            ]
+        })),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5248,5 +5316,41 @@ mod tests {
         let mm: f32 = cm.data.iter().sum::<f32>() / cm.data.len() as f32;
         let md: f32 = cd.data.iter().sum::<f32>() / cd.data.len() as f32;
         assert!(mb > 0.99 && mm < mb - 0.05 && md < mm - 0.05, "tonal crosshatch monotonicity failed: {mb} > {mm} > {md}");
+    }
+
+    #[test]
+    fn test_bilateral_blur_smooths_noise_preserves_sharp_edge_scalar_and_color() {
+        let (w, h) = (48u32, 48u32);
+        // Step edge (0.15 left, 0.85 right) + small +/-0.04 checkerboard interior noise
+        let mut noisy = ScalarBuf::new(w, h, 0.0);
+        let mut noisy_c = ColorBuf::new(w, h, [0.0, 0.0, 0.0, 1.0]);
+        for y in 0..h {
+            for x in 0..w {
+                let n = if (x + y) % 2 == 0 { 0.04 } else { -0.04 };
+                let base = if x < w / 2 { 0.15 } else { 0.85 };
+                noisy.data[(y * w + x) as usize] = base + n;
+                noisy_c.data[(y * w + x) as usize] = [base + n, 1.0 - (base + n), 0.5 + n, 1.0];
+            }
+        }
+        let bil = match bilateral_blur(&NodeBuf::Scalar(noisy.clone()), 3, 2.0, 0.12) {
+            NodeBuf::Scalar(s) => s,
+            _ => unreachable!(),
+        };
+        // 1. High-contrast step edge at x=23 -> x=24 must remain razor sharp (> 0.65 vs ~0.70 original)!
+        let jump = bil.get_wrap(24, 24) - bil.get_wrap(23, 24);
+        assert!(jump > 0.65, "bilateral_blur must preserve sharp step edge: jump={jump}");
+        // 2. Interior noise on left half (x in 6..18) must collapse well below 0.015 (was 0.04)!
+        let left_err: f32 = (6..18)
+            .map(|x| (bil.get_wrap(x, 24) - 0.15).abs())
+            .sum::<f32>()
+            / 12.0;
+        assert!(left_err < 0.015, "bilateral_blur must smooth interior noise: left_err={left_err}");
+
+        let bil_c = match bilateral_blur(&NodeBuf::Color(noisy_c), 3, 2.0, 0.12) {
+            NodeBuf::Color(c) => c,
+            _ => unreachable!(),
+        };
+        let c_jump = bil_c.get_wrap(24, 24)[0] - bil_c.get_wrap(23, 24)[0];
+        assert!(c_jump > 0.65, "color bilateral_blur must preserve sharp RGB edge: {c_jump}");
     }
 }

@@ -3286,6 +3286,38 @@ mod inner {
                 }
                 Ok(out)
             }
+            "rivets" => {
+                params.u_extra[0] = node.get_u32("cols", 8);
+                params.u_extra[1] = node.get_u32("rows", 8);
+                params.u_extra[2] = match node.get_str("shape", "dome").to_ascii_lowercase().as_str() {
+                    "hex" | "bolt" => 1,
+                    "slotted" | "slot" => 2,
+                    "phillips" | "cross" => 3,
+                    _ => 0,
+                };
+                params.p0[0] = node.get_f32("radius", 0.22);
+                params.p0[1] = node.get_f32("recess", 0.12);
+                params.p0[2] = node.get_f32("stagger", 0.0);
+                Ok(push_s("op_rivets", params, None, None, None, None, pool, dispatches))
+            }
+            "bilateral_blur" => {
+                let src_id = node.get_ref("src").ok_or("bilateral_blur requires src")?;
+                let src = *slots.get(src_id).ok_or("bilateral_blur missing src")?;
+                params.u_extra[0] = node.get_u32("radius", 3);
+                params.p0[0] = node.get_f32("sigma_spatial", 2.0);
+                params.p0[1] = node.get_f32("sigma_range", 0.15);
+                let out = match src.kind {
+                    SlotKind::Scalar => {
+                        params.dims[3] = 0;
+                        push_s("op_bilateral_blur", params, Some(src.pool_idx), None, None, None, pool, dispatches)
+                    }
+                    SlotKind::Color => {
+                        params.dims[3] = 1;
+                        push_c("op_bilateral_blur", params, None, None, None, Some(src.pool_idx), None, pool, dispatches)
+                    }
+                };
+                Ok(out)
+            }
             "dust_accumulate" => {
                 let (s0, t0) = get_scalar_input(node, "src", slots, pool, dispatches, w, h)?;
                 params.p0[0] = node.get_f32("azimuth", 90.0);

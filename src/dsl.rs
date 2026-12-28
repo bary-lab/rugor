@@ -477,25 +477,34 @@ impl MaterialGraph {
         let live = self.live_nodes();
         let (w, h) = dims_override.unwrap_or((self.width, self.height));
 
-        let mut depth_map: HashMap<&str, usize> = HashMap::with_capacity(self.nodes.len());
+        let mut depths = vec![0usize; self.nodes.len()];
         let mut max_depth = 0usize;
-        let mut op_counts: HashMap<String, usize> = HashMap::new();
+        let mut op_histogram: Vec<(String, usize)> = Vec::new();
         for &idx in &order {
             let node = &self.nodes[idx];
-            *op_counts.entry(node.op.clone()).or_insert(0) += 1;
+            if let Some(slot) = op_histogram.iter_mut().find(|(op, _)| op == &node.op) {
+                slot.1 += 1;
+            } else {
+                op_histogram.push((node.op.clone(), 1));
+            }
             let d = node
                 .input_refs()
                 .into_iter()
-                .filter_map(|dep| depth_map.get(dep).copied())
+                .filter_map(|dep| {
+                    self.nodes
+                        .iter()
+                        .position(|n| n.id == dep)
+                        .map(|p| depths[p])
+                        .filter(|&v| v > 0)
+                })
                 .max()
                 .map(|m| m + 1)
                 .unwrap_or(1);
-            depth_map.insert(node.id.as_str(), d);
+            depths[idx] = d;
             if live.contains(&node.id) && d > max_depth {
                 max_depth = d;
             }
         }
-        let mut op_histogram: Vec<(String, usize)> = op_counts.into_iter().collect();
         crate::compact_sort_by(&mut op_histogram, |a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         let mut channels = vec![
@@ -596,6 +605,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "chevron"
             | "diamond_plate"
             | "stained_glass"
+            | "rivets"
             | "knurling"
             | "caustics"
             | "crystal_facets"
@@ -644,6 +654,7 @@ pub fn is_known_op(op: &str) -> bool {
             | "halftone"
             | "crosshatch"
             | "blur"
+            | "bilateral_blur"
             | "unsharp_mask"
             | "kuwahara"
             | "morphology"
@@ -689,6 +700,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("chevron", "generator", "cols(1..32), rows(1..64), slope(0.1..4), grout(0..0.35), bevel(0.01..0.45), out(height|id|side), seed (French mitered chevron parquet/tiles)"),
         ("diamond_plate", "generator", "scale(2..32), bars(1|3|5), length(0.15..0.92), width(0.05..0.45), bevel(0.05..0.95) (orthogonal alternating industrial tread steel)"),
         ("stained_glass", "generator", "scale(2..64), lead_width(0.005..0.25), bevel(0.01..0.45), jitter(0..1), out(height|id|lead), seed (exact-width Voronoi leaded stained glass)"),
+        ("rivets", "generator", "cols(1..64), rows(1..64), radius(0.05..0.44), shape(dome|hex|slotted|phillips), recess(0..0.2), stagger(0..1) (industrial fastener & aircraft rivet array)"),
         ("hex_tile", "generator", "scale(2..64), grout(0..0.35), bevel(0.01..0.5), out(height|id|dist), seed (exact periodic hexagonal honeycomb tiles)"),
         ("tri_tile", "generator", "scale(2..64), grout(0..0.35), bevel(0.01..0.5), out(height|id|dist), seed (exact periodic equilateral triangular mosaic)"),
         ("knurling", "generator", "cells_x(2..128), cells_y(2..128), mode(diamond|straight), flat_top(0..0.85), bevel(0.02..0.95) (CNC machined knurling)"),
@@ -737,6 +749,7 @@ pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
         ("halftone", "filter", "src(optional), cells(2..128), shape(circle|diamond|line), angle(deg), softness(0.005..0.35), density(0..1)"),
         ("crosshatch", "filter", "src(optional), cells(2..128), angle(deg), layers(1..4), line_width(0.03..0.85) (integer-lattice etched crosshatching)"),
         ("blur", "filter", "src, radius"),
+        ("bilateral_blur", "filter", "src(Scalar|Color), radius(1..6 px), sigma_spatial(0.25..12), sigma_range(0.005..2) (edge-preserving bilateral filter)"),
         ("unsharp_mask", "filter", "src(Scalar|Color), radius(0..16 px), amount(0..6), threshold(0..0.5) (threshold-gated detail sharpening)"),
         ("kuwahara", "filter", "src, radius(1..8 px) (periodic 4-quadrant edge-preserving stylization)"),
         ("morphology", "filter", "src, mode(dilate|erode|open|close), radius(1..8 px), kernel(disk|box)"),
@@ -1325,13 +1338,10 @@ pub fn diff_graphs(old: &MaterialGraph, new: &MaterialGraph) -> GraphDiff {
         header_changes.push(format!("seed: {} -> {}", old.seed, new.seed));
     }
 
-    let old_map: HashMap<&str, &NodeDef> = old.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    let new_map: HashMap<&str, &NodeDef> = new.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-
     let mut added_nodes: Vec<String> = new
         .nodes
         .iter()
-        .filter(|n| !old_map.contains_key(n.id.as_str()))
+        .filter(|n| old.node(&n.id).is_none())
         .map(|n| n.id.clone())
         .collect();
     crate::compact_sort_by(&mut added_nodes, |a, b| a.cmp(b));
@@ -1339,34 +1349,34 @@ pub fn diff_graphs(old: &MaterialGraph, new: &MaterialGraph) -> GraphDiff {
     let mut removed_nodes: Vec<String> = old
         .nodes
         .iter()
-        .filter(|n| !new_map.contains_key(n.id.as_str()))
+        .filter(|n| new.node(&n.id).is_none())
         .map(|n| n.id.clone())
         .collect();
     crate::compact_sort_by(&mut removed_nodes, |a, b| a.cmp(b));
 
     let mut modified_nodes = Vec::new();
     for new_n in &new.nodes {
-        if let Some(old_n) = old_map.get(new_n.id.as_str()) {
+        if let Some(old_n) = old.node(&new_n.id) {
             let mut changed_params = Vec::new();
-            let old_args: HashMap<&str, String> = old_n
+            let old_args: Vec<(&str, String)> = old_n
                 .args
                 .iter()
                 .map(|(k, v)| (k.as_str(), format_arg_canonical(v)))
                 .collect();
-            let new_args: HashMap<&str, String> = new_n
+            let new_args: Vec<(&str, String)> = new_n
                 .args
                 .iter()
                 .map(|(k, v)| (k.as_str(), format_arg_canonical(v)))
                 .collect();
             for (k, nv) in &new_args {
-                match old_args.get(k) {
+                match old_args.iter().find(|(ok, _)| ok == k).map(|(_, v)| v) {
                     None => changed_params.push(format!("+{k}={nv}")),
                     Some(ov) if ov != nv => changed_params.push(format!("{k}: {ov} -> {nv}")),
                     _ => {}
                 }
             }
             for (k, ov) in &old_args {
-                if !new_args.contains_key(k) {
+                if !new_args.iter().any(|(nk, _)| nk == k) {
                     changed_params.push(format!("-{k}={ov}"));
                 }
             }
@@ -1585,7 +1595,7 @@ pub fn optimize_graph_cse(graph: &MaterialGraph) -> Result<(MaterialGraph, CseRe
     let mut alias: HashMap<String, String> = HashMap::new();
     let mut seen: HashMap<String, String> = HashMap::new();
     let mut merged_pairs: Vec<(String, String)> = Vec::new();
-    let mut rewritten: HashMap<usize, NodeDef> = HashMap::with_capacity(before_nodes);
+    let mut rewritten: Vec<Option<NodeDef>> = vec![None; before_nodes];
 
     for idx in order {
         let mut node = graph.nodes[idx].clone();
@@ -1602,16 +1612,11 @@ pub fn optimize_graph_cse(graph: &MaterialGraph) -> Result<(MaterialGraph, CseRe
             merged_pairs.push((node.id.clone(), canon_id.clone()));
         } else {
             seen.insert(sig, node.id.clone());
-            rewritten.insert(idx, node);
+            rewritten[idx] = Some(node);
         }
     }
 
-    let mut kept = Vec::with_capacity(rewritten.len());
-    for i in 0..before_nodes {
-        if let Some(n) = rewritten.remove(&i) {
-            kept.push(n);
-        }
-    }
+    let kept: Vec<NodeDef> = rewritten.into_iter().flatten().collect();
 
     let mut optimized = graph.clone();
     optimized.nodes = kept;
@@ -2124,7 +2129,7 @@ mod tests {
     #[test]
     fn test_dsl_70_ops_milestone_registry() {
         let specs = all_op_specs();
-        assert_eq!(specs.len(), 88);
+        assert_eq!(specs.len(), 90);
         let mut names = std::collections::HashSet::new();
         for &(op, _, _) in specs {
             assert!(is_known_op(op), "op '{op}' missing from is_known_op");
@@ -2135,7 +2140,7 @@ mod tests {
     #[test]
     fn test_all_30_presets_parse_valid_dag_zero_dead_nodes_and_unique_ids() {
         let mut ids = std::collections::HashSet::new();
-        assert_eq!(crate::presets::PRESETS.len(), 33);
+        assert_eq!(crate::presets::PRESETS.len(), 35);
         for p in crate::presets::PRESETS {
             assert!(ids.insert(p.id), "duplicate preset id '{}'", p.id);
             let g = parse_rgm(p.dsl).unwrap_or_else(|e| panic!("preset '{}' parse failed: {e}", p.id));
