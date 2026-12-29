@@ -176,50 +176,11 @@ fn err_resp(id: JsonValue, code: i64, msg: &str) -> JsonValue {
     ])
 }
 
+const MCP_SPEC_ZLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mcp_spec.zlib"));
+
+#[inline(never)]
 fn tool_schemas() -> JsonValue {
-    // Compact static spec format (zero static pointer tables in __DATA_CONST):
-    // `@name|required_csv|description` followed by `key|type|description` lines.
-    const SPEC: &str = "\
-@rugor_describe||List procedural ops, parameters, backend, and built-in AAA PBR presets.
-preset|string|Optional preset id to return full .rgm DSL
-@rugor_generate||Synthesize .rgm DSL, preset, or PNG photo (`image_path`) into seamless PBR maps + .glb/.mtlx/.usda/.html.
-dsl|string|Declarative .rgm DSL
-preset|string|Built-in preset id
-image_path|string|PNG photo for seamless Photo-to-PBR
-tile|boolean|Enable hex stochastic tiling for image_path (default true)
-res|integer|Target square resolution (64..8192) or WxH
-width|integer|Explicit width (64..8192)
-height|integer|Explicit height (64..8192)
-out_dir|string|Output directory
-pack|string|Channel packing: unreal|orm|rma|unity|godot|all
-exr|boolean|Export 32-bit OpenEXR
-glb|boolean|Export glTF 2.0 .glb
-html|boolean|Export offline HTML5 PBR viewer
-mtlx|boolean|Export MaterialX v1.38 .mtlx
-usd|boolean|Export OpenUSD #usda 1.0 (.usda)
-usda|boolean|Alias for usd
-normal_16bit|boolean|Export 16-bit RGB normal PNG
-normal_format|string|Normal convention: gl (+Y) or dx (-Y)
-mipmaps|boolean|Export PBR mipmap pyramid (Toksvig AA)
-tile_check|boolean|Export 2x2 seamless QA tile_2x2.png
-contact_sheet|boolean|Export 2x3 PBR QA contact_sheet.png
-@rugor_eval||Run deterministic PBR physics & seamlessness audit (autofix=true repairs DSL).
-dsl|string|Declarative .rgm DSL
-preset|string|Built-in preset id
-res|integer|Audit resolution (default 512)
-autofix|boolean|Repair issues and return fixed DSL + patches
-@rugor_preview|out_dir|Render Cook-Torrance GGX studio material ball PNG + optional 2x2 & contact sheets.
-dsl|string|Declarative .rgm DSL
-preset|string|Built-in preset id
-res|integer|Synthesis resolution (default 1024)
-size|integer|Preview size in px (default 512)
-out_dir|string|Output directory
-sheets|boolean|Also write 2x2 tiled & contact sheets
-@rugor_patch|patches|Semantically patch <node>.<param> in a .rgm graph and return updated DSL + audit.
-dsl|string|Input .rgm DSL
-preset|string|Built-in preset id
-patches|object|Map of <node>.<param> -> value
-audit|boolean|Run PBR audit after patching (default true)";
+    let spec = crate::inflate_static_text_zlib(MCP_SPEC_ZLIB);
 
     struct ToolAcc<'a> {
         name: &'a str,
@@ -249,7 +210,7 @@ audit|boolean|Run PBR audit after patching (default true)";
             ),
         ]));
     };
-    for line in SPEC.lines() {
+    for line in spec.lines() {
         if let Some(rest) = line.strip_prefix('@') {
             if let Some(prev) = cur.take() {
                 flush(&mut tools, prev);
@@ -424,6 +385,18 @@ fn dispatch_tool(name: &str, args: &JsonValue) -> Result<JsonValue, String> {
                     .map(crate::export::EngineTargets::from_str_name)
                     .transpose()?
                     .unwrap_or(crate::export::EngineTargets::NONE);
+                let pack_expr = args
+                    .get("pack_expr")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let lods = args
+                    .get("lods")
+                    .and_then(|v| v.as_str())
+                    .map(crate::mipmap::parse_lods_spec)
+                    .transpose()?
+                    .unwrap_or_default();
                 let opts = ExportOptions {
                     png: true,
                     exr: args.get("exr").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -448,6 +421,8 @@ fn dispatch_tool(name: &str, args: &JsonValue) -> Result<JsonValue, String> {
                     disp_mm: args.get("disp_mm").and_then(|v| v.as_f64()).unwrap_or(3.0) as f32,
                     base_mm: args.get("base_mm").and_then(|v| v.as_f64()).unwrap_or(2.0) as f32,
                     engine,
+                    pack_expr,
+                    lods,
                 };
                 let summary = export_pbr_maps(&maps, &PathBuf::from(dir), &opts)?;
                 export_ms = summary.export_ms;

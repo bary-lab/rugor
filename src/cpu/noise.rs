@@ -4,7 +4,7 @@
 //! - Multi-Octave Seamless FBM (perlin, simplex, ridged, billow, domain warp)
 //! - Periodic Worley / Voronoi (f1, f2, f2_f1/cracks, cell_id, smooth_f1; euclidean/manhattan/chebyshev)
 
-use crate::image::ScalarBuf;
+use crate::image::{ColorBuf, ScalarBuf};
 use std::f32::consts::{SQRT_2, TAU};
 
 #[inline(always)]
@@ -395,6 +395,7 @@ pub fn eval_voronoi(
 /// Shared parallel row dispatcher compiled once per pixel type (`f32`, `[f32; 4]`),
 /// keeping monomorphized inner row loops while eliminating ~60x duplicated `std::thread::scope`
 /// codegen across CPU generators and filters.
+#[inline(never)]
 pub fn dispatch_parallel_rows<T: Send>(
     width: usize,
     height: usize,
@@ -432,28 +433,53 @@ pub fn dispatch_parallel_rows<T: Send>(
     }
 }
 
-pub fn run_parallel_scalar<F>(width: u32, height: u32, f: F) -> ScalarBuf
-where
-    F: Fn(u32, u32, f32, f32) -> f32 + Sync,
-{
+#[inline(never)]
+pub(crate) fn alloc_dispatch_scalar(
+    width: u32,
+    height: u32,
+    fill_row: &(dyn Fn(u32, &mut [f32]) + Sync),
+) -> ScalarBuf {
     let w = width as usize;
     let h = height as usize;
     let mut data = vec![0.0f32; w * h];
-    let inv_w = 1.0 / width as f32;
-    let inv_h = 1.0 / height as f32;
-    dispatch_parallel_rows(w, h, &mut data, &|y, row| {
-        let v = (y as f32 + 0.5) * inv_h;
-        for (x_idx, dst) in row.iter_mut().enumerate() {
-            let u = (x_idx as f32 + 0.5) * inv_w;
-            *dst = f(x_idx as u32, y, u, v);
-        }
-    });
-
+    dispatch_parallel_rows(w, h, &mut data, fill_row);
     ScalarBuf {
         width,
         height,
         data,
     }
+}
+
+#[inline(never)]
+pub(crate) fn alloc_dispatch_color(
+    width: u32,
+    height: u32,
+    fill_row: &(dyn Fn(u32, &mut [[f32; 4]]) + Sync),
+) -> ColorBuf {
+    let w = width as usize;
+    let h = height as usize;
+    let mut data = vec![[0.0f32; 4]; w * h];
+    dispatch_parallel_rows(w, h, &mut data, fill_row);
+    ColorBuf {
+        width,
+        height,
+        data,
+    }
+}
+
+pub fn run_parallel_scalar<F>(width: u32, height: u32, f: F) -> ScalarBuf
+where
+    F: Fn(u32, u32, f32, f32) -> f32 + Sync,
+{
+    let inv_w = 1.0 / width as f32;
+    let inv_h = 1.0 / height as f32;
+    alloc_dispatch_scalar(width, height, &|y, row| {
+        let v = (y as f32 + 0.5) * inv_h;
+        for (x_idx, dst) in row.iter_mut().enumerate() {
+            let u = (x_idx as f32 + 0.5) * inv_w;
+            *dst = f(x_idx as u32, y, u, v);
+        }
+    })
 }
 
 #[cfg(test)]

@@ -31,6 +31,7 @@ pub fn export_usda(maps: &PbrMaps) -> String {
 
 /// Encode a standards-compliant OpenUSD `#usda 1.0` material & preview shader-ball file.
 /// `ext` is `"exr"` when EXR maps are preferred, or `"png"` (default).
+#[inline(never)]
 pub fn encode_usda(maps: &PbrMaps, ext: &str) -> String {
     let prefix = sanitize_name(&maps.name);
     let mat_id = usd_ident(&maps.name);

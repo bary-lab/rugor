@@ -409,6 +409,62 @@ pub fn export_engine_material_str(dsl: &str, res: u32, engine: &str) -> Result<S
     crate::export::engine::export_engine_material_str(&maps, engine)
 }
 
+/// Synthesize a `.rgm` DSL and pack custom 3- or 4-channel PNG bytes using `--pack-expr` syntax
+/// (e.g. `"R=ao,G=roughness,B=metallic,A=opacity"` or `"R=metallic,G=ao,B=height,A=1-roughness"`).
+pub fn pack_channels_png_bytes(dsl: &str, res: u32, expr: &str) -> Result<Vec<u8>, String> {
+    let graph = parse_rgm(dsl)?;
+    let maps = evaluate(&graph, Some(res.clamp(64, 1024)), EvalBackend::Auto)?;
+    Ok(crate::export::encode_packed_expr_png(&maps, expr)?.0)
+}
+
+/// Synthesize a `.rgm` DSL, apply a custom `--pack-expr`, and return base64-encoded PNG data
+/// for zero-copy JavaScript / WASM browser consumption.
+pub fn rugor_pack_channels_png_base64(dsl: &str, res: u32, expr: &str) -> Result<String, String> {
+    let bytes = pack_channels_png_bytes(dsl, res, expr)?;
+    Ok(crate::export::html::base64_encode(&bytes))
+}
+
+/// Synthesize a `.rgm` DSL and generate energy-conserving multi-LOD metrics JSON (dimensions,
+/// mean linear albedo, Toksvig roughness, and opacity coverage) for `--lods` CSV sizes.
+pub fn generate_lods_metrics_json(dsl: &str, res: u32, lods_csv: &str) -> Result<String, String> {
+    let lods = crate::mipmap::parse_lods_spec(lods_csv)?;
+    let graph = parse_rgm(dsl)?;
+    let maps = evaluate(&graph, Some(res.clamp(64, 1024)), EvalBackend::Auto)?;
+    let chain = crate::mipmap::generate_pbr_mipmaps(&maps, None);
+    let mut items = Vec::with_capacity(lods.len());
+    for sz in lods {
+        if let Some(lod) = crate::mipmap::generate_pbr_lod_from_chain(&chain, sz) {
+            let n = lod.albedo.data.len().max(1) as f64;
+            let alb_mean = lod
+                .albedo
+                .data
+                .iter()
+                .map(|p| (p[0] + p[1] + p[2]) as f64 / 3.0)
+                .sum::<f64>()
+                / n;
+            let rgh_mean = lod.roughness.data.iter().map(|&v| v as f64).sum::<f64>() / n;
+            let op_mean = lod
+                .opacity
+                .as_ref()
+                .map(|b| b.data.iter().map(|&v| v as f64).sum::<f64>() / n)
+                .unwrap_or(1.0);
+            items.push(JsonValue::obj(vec![
+                ("target", JsonValue::u(sz as usize)),
+                ("width", JsonValue::u(lod.width as usize)),
+                ("height", JsonValue::u(lod.height as usize)),
+                ("albedo_mean", JsonValue::n((alb_mean * 10_000.0).round() / 10_000.0)),
+                ("roughness_mean", JsonValue::n((rgh_mean * 10_000.0).round() / 10_000.0)),
+                ("opacity_mean", JsonValue::n((op_mean * 10_000.0).round() / 10_000.0)),
+            ]));
+        }
+    }
+    Ok(JsonValue::obj(vec![
+        ("material", JsonValue::s(maps.name)),
+        ("lods", JsonValue::arr(items)),
+    ])
+    .to_json_pretty())
+}
+
 /// Synthesize two `.rgm` DSLs at `res x res` and encode a false-color PBR difference heatmap PNG
 /// (`black=0`, `cyan=minor`, `yellow/red=major`) in memory.
 pub fn diff_dsl_heatmap_png_bytes(
@@ -1001,5 +1057,29 @@ mod tests {
             .collect();
         assert!(ids.contains(&"perforated_speaker_grille"));
         assert!(ids.contains(&"autumn_leaf_scatter"));
+    }
+
+    #[test]
+    fn test_wasm_api_pack_expr_png_and_base64() {
+        let dsl = find_preset("perforated_speaker_grille").unwrap().dsl;
+        let png_b = pack_channels_png_bytes(dsl, 64, "R=ao,G=roughness,B=metallic,A=opacity").unwrap();
+        let dec = png::decode_png(&png_b).unwrap();
+        assert_eq!((dec.width, dec.height), (64, 64));
+        assert!(dec.rgba.iter().any(|p| p[3] < 0.5) && dec.rgba.iter().any(|p| p[3] > 0.5));
+
+        let b64 = rugor_pack_channels_png_base64(dsl, 64, "R=metallic,G=ao,B=1-roughness").unwrap();
+        assert!(b64.starts_with("iVBORw0KGgo"), "PNG base64 must start with PNG magic header");
+        assert!(pack_channels_png_bytes(dsl, 64, "R=invalid_channel,G=ao,B=height").is_err());
+    }
+
+    #[test]
+    fn test_wasm_api_lods_metrics_json() {
+        let dsl = find_preset("perforated_speaker_grille").unwrap().dsl;
+        let j = parse_json(&generate_lods_metrics_json(dsl, 64, "32,16").unwrap()).unwrap();
+        let lods = j.get("lods").unwrap().as_array().unwrap();
+        assert_eq!(lods.len(), 2);
+        assert_eq!(lods[0].get("width").unwrap().as_u64(), Some(32));
+        assert_eq!(lods[1].get("width").unwrap().as_u64(), Some(16));
+        assert!(generate_lods_metrics_json(dsl, 64, "bad").is_err());
     }
 }

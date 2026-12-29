@@ -88,6 +88,7 @@ fn det_guid_hex(key: &str) -> String {
 }
 
 /// Encode a drop-in Godot 4 `StandardMaterial3D` `.tres` resource binding all active PBR maps.
+#[inline(never)]
 pub fn encode_godot_tres(maps: &PbrMaps) -> String {
     let p = sanitize_name(&maps.name);
     let mut exts: Vec<(String, &'static str)> = vec![
@@ -183,43 +184,27 @@ pub fn encode_godot_tres(maps: &PbrMaps) -> String {
 
 /// Encode a Unity URP/HDRP Lit `.mat` YAML material binding `_BaseMap`, `_BumpMap`, `_MaskMap`
 /// (paired with `--pack unity`), `_ParallaxMap`, and optional `_EmissionMap`/`_ClearCoatMap`.
+#[inline(never)]
 pub fn encode_unity_mat(maps: &PbrMaps) -> String {
     let p = sanitize_name(&maps.name);
     let mut out = String::with_capacity(1400);
-    let _ = writeln!(out, "%YAML 1.1");
-    let _ = writeln!(out, "%TAG !u! tag:unity3d.com,2011:");
-    let _ = writeln!(out, "--- !u!21 &2100000");
-    let _ = writeln!(out, "Material:");
-    let _ = writeln!(out, "  serializedVersion: 8");
-    let _ = writeln!(out, "  m_ObjectHideFlags: 0");
-    let _ = writeln!(out, "  m_Name: {p}");
-    let _ = writeln!(
-        out,
-        "  m_Shader: {{fileID: 4800000, guid: 933532a4fcc9baf4fa0491de14d08ed7, type: 3}}"
-    );
-    let _ = writeln!(out, "  m_ValidKeywords:");
-    let _ = writeln!(out, "  - _NORMALMAP");
-    let _ = writeln!(out, "  - _MASKMAP");
-    let _ = writeln!(out, "  - _PARALLAXMAP");
+    out.push_str("%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!21 &2100000\nMaterial:\n  serializedVersion: 8\n  m_ObjectHideFlags: 0\n  m_Name: ");
+    out.push_str(&p);
+    out.push_str("\n  m_Shader: {fileID: 4800000, guid: 933532a4fcc9baf4fa0491de14d08ed7, type: 3}\n  m_ValidKeywords:\n  - _NORMALMAP\n  - _MASKMAP\n  - _PARALLAXMAP\n");
     if maps.emissive.is_some() {
-        let _ = writeln!(out, "  - _EMISSION");
+        out.push_str("  - _EMISSION\n");
     }
     if maps.clearcoat.is_some() {
-        let _ = writeln!(out, "  - _CLEARCOAT");
+        out.push_str("  - _CLEARCOAT\n");
     }
     if maps.opacity.is_some() {
-        let _ = writeln!(out, "  - _ALPHATEST_ON");
+        out.push_str("  - _ALPHATEST_ON\n");
     }
-    let _ = writeln!(out, "  m_SavedProperties:");
-    let _ = writeln!(out, "    serializedVersion: 3");
-    let _ = writeln!(out, "    m_TexEnvs:");
+    out.push_str("  m_SavedProperties:\n    serializedVersion: 3\n    m_TexEnvs:\n");
 
     let mut write_tex = |prop: &str, file: &str| {
         let g = det_guid_hex(file);
-        let _ = writeln!(out, "    - {prop}: # {file}");
-        let _ = writeln!(out, "        m_Texture: {{fileID: 2800000, guid: {g}, type: 3}}");
-        let _ = writeln!(out, "        m_Scale: {{x: 1, y: 1}}");
-        let _ = writeln!(out, "        m_Offset: {{x: 0, y: 0}}");
+        let _ = writeln!(out, "    - {prop}: # {file}\n        m_Texture: {{fileID: 2800000, guid: {g}, type: 3}}\n        m_Scale: {{x: 1, y: 1}}\n        m_Offset: {{x: 0, y: 0}}");
     };
     write_tex("_BaseMap", &format!("{p}_albedo.png"));
     write_tex("_BumpMap", &format!("{p}_normal.png"));
@@ -235,133 +220,111 @@ pub fn encode_unity_mat(maps: &PbrMaps) -> String {
         write_tex("_ThicknessMap", &format!("{p}_subsurface.png"));
     }
 
-    let _ = writeln!(out, "    m_Floats:");
-    let _ = writeln!(out, "    - _BumpScale: 1");
-    let _ = writeln!(out, "    - _Metallic: 1");
-    let _ = writeln!(out, "    - _Smoothness: 1");
-    let _ = writeln!(out, "    - _OcclusionStrength: 1");
-    let _ = writeln!(out, "    - _Parallax: 0.04");
+    out.push_str("    m_Floats:\n    - _BumpScale: 1\n    - _Metallic: 1\n    - _Smoothness: 1\n    - _OcclusionStrength: 1\n    - _Parallax: 0.04\n");
     if maps.clearcoat.is_some() {
-        let _ = writeln!(out, "    - _ClearCoat: 1");
-        let _ = writeln!(out, "    - _ClearCoatMask: 1");
-        let _ = writeln!(out, "    - _ClearCoatSmoothness: 0.92");
+        out.push_str("    - _ClearCoat: 1\n    - _ClearCoatMask: 1\n    - _ClearCoatSmoothness: 0.92\n");
     }
     if maps.opacity.is_some() {
-        let _ = writeln!(out, "    - _AlphaClip: 1");
-        let _ = writeln!(out, "    - _Cutoff: 0.5");
+        out.push_str("    - _AlphaClip: 1\n    - _Cutoff: 0.5\n");
     }
-    let _ = writeln!(out, "    m_Colors:");
-    let _ = writeln!(out, "    - _BaseColor: {{r: 1, g: 1, b: 1, a: 1}}");
+    out.push_str("    m_Colors:\n    - _BaseColor: {r: 1, g: 1, b: 1, a: 1}\n");
     if maps.emissive.is_some() {
-        let _ = writeln!(out, "    - _EmissionColor: {{r: 1, g: 1, b: 1, a: 1}}");
+        out.push_str("    - _EmissionColor: {r: 1, g: 1, b: 1, a: 1}\n");
     }
     out
 }
 
 /// Encode a modern Three.js `MeshPhysicalMaterial` ES module (`.mjs`) ready to `import`.
+#[inline(never)]
 pub fn encode_threejs_mjs(maps: &PbrMaps) -> String {
     let p = sanitize_name(&maps.name);
     let mut out = String::with_capacity(1100);
-    let _ = writeln!(
+    let _ = write!(
         out,
-        "// Auto-generated by Rugor {} — Three.js MeshPhysicalMaterial ES Module",
+        "// Auto-generated by Rugor {} — Three.js MeshPhysicalMaterial ES Module\n\
+import * as THREE from 'three';\n\n\
+export function createMaterial(baseUrl = './', loader = new THREE.TextureLoader()) {{\n\
+  const loadTex = (file, srgb = false) => {{\n\
+    const t = loader.load(baseUrl + file);\n\
+    t.wrapS = THREE.RepeatWrapping;\n\
+    t.wrapT = THREE.RepeatWrapping;\n\
+    t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;\n\
+    return t;\n\
+  }};\n\
+  return new THREE.MeshPhysicalMaterial({{\n\
+    name: '{p}',\n\
+    map: loadTex('{p}_albedo.png', true),\n\
+    normalMap: loadTex('{p}_normal.png'),\n\
+    roughnessMap: loadTex('{p}_roughness.png'),\n\
+    metalnessMap: loadTex('{p}_metallic.png'),\n\
+    aoMap: loadTex('{p}_ao.png'),\n\
+    displacementMap: loadTex('{p}_height.png'),\n\
+    displacementScale: 0.05,\n\
+    roughness: 1.0,\n\
+    metalness: 1.0,\n",
         env!("CARGO_PKG_VERSION")
     );
-    let _ = writeln!(out, "import * as THREE from 'three';\n");
-    let _ = writeln!(
-        out,
-        "export function createMaterial(baseUrl = './', loader = new THREE.TextureLoader()) {{"
-    );
-    let _ = writeln!(out, "  const loadTex = (file, srgb = false) => {{");
-    let _ = writeln!(out, "    const t = loader.load(baseUrl + file);");
-    let _ = writeln!(out, "    t.wrapS = THREE.RepeatWrapping;");
-    let _ = writeln!(out, "    t.wrapT = THREE.RepeatWrapping;");
-    let _ = writeln!(
-        out,
-        "    t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;"
-    );
-    let _ = writeln!(out, "    return t;");
-    let _ = writeln!(out, "  }};");
-    let _ = writeln!(out, "  return new THREE.MeshPhysicalMaterial({{");
-    let _ = writeln!(out, "    name: '{p}',");
-    let _ = writeln!(out, "    map: loadTex('{p}_albedo.png', true),");
-    let _ = writeln!(out, "    normalMap: loadTex('{p}_normal.png'),");
-    let _ = writeln!(out, "    roughnessMap: loadTex('{p}_roughness.png'),");
-    let _ = writeln!(out, "    metalnessMap: loadTex('{p}_metallic.png'),");
-    let _ = writeln!(out, "    aoMap: loadTex('{p}_ao.png'),");
-    let _ = writeln!(out, "    displacementMap: loadTex('{p}_height.png'),");
-    let _ = writeln!(out, "    displacementScale: 0.05,");
-    let _ = writeln!(out, "    roughness: 1.0,");
-    let _ = writeln!(out, "    metalness: 1.0,");
     if maps.clearcoat.is_some() {
-        let _ = writeln!(out, "    clearcoat: 1.0,");
-        let _ = writeln!(out, "    clearcoatRoughness: 0.08,");
-        let _ = writeln!(out, "    clearcoatMap: loadTex('{p}_clearcoat.png'),");
+        let _ = writeln!(out, "    clearcoat: 1.0,\n    clearcoatRoughness: 0.08,\n    clearcoatMap: loadTex('{p}_clearcoat.png'),");
     }
     if maps.emissive.is_some() {
-        let _ = writeln!(out, "    emissive: new THREE.Color(0xffffff),");
-        let _ = writeln!(out, "    emissiveMap: loadTex('{p}_emissive.png', true),");
+        let _ = writeln!(out, "    emissive: new THREE.Color(0xffffff),\n    emissiveMap: loadTex('{p}_emissive.png', true),");
     }
     if maps.anisotropy.is_some() {
-        let _ = writeln!(out, "    anisotropy: 0.7,");
-        let _ = writeln!(out, "    anisotropyMap: loadTex('{p}_anisotropy.png'),");
+        let _ = writeln!(out, "    anisotropy: 0.7,\n    anisotropyMap: loadTex('{p}_anisotropy.png'),");
     }
     if maps.subsurface.is_some() {
-        let _ = writeln!(out, "    thickness: 0.35,");
-        let _ = writeln!(out, "    thicknessMap: loadTex('{p}_subsurface.png'),");
+        let _ = writeln!(out, "    thickness: 0.35,\n    thicknessMap: loadTex('{p}_subsurface.png'),");
     }
     if maps.opacity.is_some() {
-        let _ = writeln!(out, "    alphaMap: loadTex('{p}_opacity.png'),");
-        let _ = writeln!(out, "    alphaTest: 0.5,");
-        let _ = writeln!(out, "    side: THREE.DoubleSide,");
+        let _ = writeln!(out, "    alphaMap: loadTex('{p}_opacity.png'),\n    alphaTest: 0.5,\n    side: THREE.DoubleSide,");
     }
-    let _ = writeln!(out, "  }});");
-    let _ = writeln!(out, "}}");
-    let _ = writeln!(out, "export default createMaterial;");
+    out.push_str("  });\n}\nexport default createMaterial;\n");
     out
 }
 
 /// Encode an Unreal Engine 5 Editor Python import script (`<prefix>_unreal.py`) that imports all
 /// PBR textures (sRGB Albedo, DX Normal `TC_NORMALMAP`, packed ORM, Height, plus optional
 /// Emissive/Clearcoat/Anisotropy/Subsurface/OpacityMask) and wires a `MaterialInstanceConstant`.
+#[inline(never)]
 pub fn encode_unreal_py(maps: &PbrMaps) -> String {
     let p = sanitize_name(&maps.name);
     let mut out = String::with_capacity(1800);
-    let _ = writeln!(
+    let _ = write!(
         out,
-        "# Auto-generated by Rugor {} — Unreal Engine 5 Editor Python PBR Importer",
+        "# Auto-generated by Rugor {} — Unreal Engine 5 Editor Python PBR Importer\n\
+import os\nimport unreal\n\n\
+DEST_PATH = '/Game/Materials/{p}'\n\
+SRC_DIR = os.path.dirname(os.path.abspath(__file__))\n\
+PARENT_MAT = '/Game/Materials/M_RugorMaster'\n\n\
+def import_tex(filename, srgb=False, normal=False):\n\
+    task = unreal.AssetImportTask()\n\
+    task.filename = os.path.join(SRC_DIR, filename)\n\
+    task.destination_path = DEST_PATH\n\
+    task.automated = True\n\
+    task.replace_existing = True\n\
+    unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])\n\
+    if not task.imported_object_paths:\n\
+        return None\n\
+    tex = unreal.load_asset(task.imported_object_paths[0])\n\
+    tex.srgb = srgb\n\
+    if normal:\n\
+        tex.compression_settings = unreal.TextureCompressionSettings.TC_NORMALMAP\n\
+    unreal.EditorAssetLibrary.save_loaded_asset(tex)\n\
+    return tex\n\n\
+def build_material():\n\
+    tools = unreal.AssetToolsHelpers.get_asset_tools()\n\
+    mi = tools.create_asset('MI_{p}', DEST_PATH, unreal.MaterialInstanceConstant, unreal.MaterialInstanceConstantFactoryNew())\n\
+    parent = unreal.load_asset(PARENT_MAT)\n\
+    if parent:\n\
+        unreal.MaterialEditingLibrary.set_material_instance_parent(mi, parent)\n\
+    bindings = [\n\
+        ('BaseColor', '{p}_albedo.png', True, False),\n\
+        ('Normal', '{p}_normal.png', False, True),\n\
+        ('ORM', 'packed_orm.png', False, False),\n\
+        ('Height', '{p}_height.png', False, False),\n",
         env!("CARGO_PKG_VERSION")
     );
-    let _ = writeln!(out, "import os\nimport unreal\n");
-    let _ = writeln!(out, "DEST_PATH = '/Game/Materials/{p}'");
-    let _ = writeln!(out, "SRC_DIR = os.path.dirname(os.path.abspath(__file__))");
-    let _ = writeln!(out, "PARENT_MAT = '/Game/Materials/M_RugorMaster'\n");
-    let _ = writeln!(out, "def import_tex(filename, srgb=False, normal=False):");
-    let _ = writeln!(out, "    task = unreal.AssetImportTask()");
-    let _ = writeln!(out, "    task.filename = os.path.join(SRC_DIR, filename)");
-    let _ = writeln!(out, "    task.destination_path = DEST_PATH");
-    let _ = writeln!(out, "    task.automated = True");
-    let _ = writeln!(out, "    task.replace_existing = True");
-    let _ = writeln!(out, "    unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])");
-    let _ = writeln!(out, "    if not task.imported_object_paths:");
-    let _ = writeln!(out, "        return None");
-    let _ = writeln!(out, "    tex = unreal.load_asset(task.imported_object_paths[0])");
-    let _ = writeln!(out, "    tex.srgb = srgb");
-    let _ = writeln!(out, "    if normal:");
-    let _ = writeln!(out, "        tex.compression_settings = unreal.TextureCompressionSettings.TC_NORMALMAP");
-    let _ = writeln!(out, "    unreal.EditorAssetLibrary.save_loaded_asset(tex)");
-    let _ = writeln!(out, "    return tex\n");
-    let _ = writeln!(out, "def build_material():");
-    let _ = writeln!(out, "    tools = unreal.AssetToolsHelpers.get_asset_tools()");
-    let _ = writeln!(out, "    mi = tools.create_asset('MI_{p}', DEST_PATH, unreal.MaterialInstanceConstant, unreal.MaterialInstanceConstantFactoryNew())");
-    let _ = writeln!(out, "    parent = unreal.load_asset(PARENT_MAT)");
-    let _ = writeln!(out, "    if parent:");
-    let _ = writeln!(out, "        unreal.MaterialEditingLibrary.set_material_instance_parent(mi, parent)");
-    let _ = writeln!(out, "    bindings = [");
-    let _ = writeln!(out, "        ('BaseColor', '{p}_albedo.png', True, False),");
-    let _ = writeln!(out, "        ('Normal', '{p}_normal.png', False, True),");
-    let _ = writeln!(out, "        ('ORM', 'packed_orm.png', False, False),");
-    let _ = writeln!(out, "        ('Height', '{p}_height.png', False, False),");
     if maps.emissive.is_some() {
         let _ = writeln!(out, "        ('Emissive', '{p}_emissive.png', True, False),");
     }
@@ -377,91 +340,83 @@ pub fn encode_unreal_py(maps: &PbrMaps) -> String {
     if maps.opacity.is_some() {
         let _ = writeln!(out, "        ('OpacityMask', '{p}_opacity.png', False, False),");
     }
-    let _ = writeln!(out, "    ]");
-    let _ = writeln!(out, "    for param, fname, srgb, is_nrm in bindings:");
-    let _ = writeln!(out, "        tex = import_tex(fname, srgb=srgb, normal=is_nrm)");
-    let _ = writeln!(out, "        if tex:");
-    let _ = writeln!(out, "            unreal.MaterialEditingLibrary.set_material_instance_texture_parameter_value(mi, param, tex)");
+    out.push_str(
+        "    ]\n    for param, fname, srgb, is_nrm in bindings:\n\
+        tex = import_tex(fname, srgb=srgb, normal=is_nrm)\n\
+        if tex:\n\
+            unreal.MaterialEditingLibrary.set_material_instance_texture_parameter_value(mi, param, tex)\n",
+    );
     if maps.opacity.is_some() {
-        let _ = writeln!(out, "    mi.base_property_overrides.override_blend_mode = True");
-        let _ = writeln!(out, "    mi.base_property_overrides.blend_mode = unreal.BlendMode.BLEND_MASKED");
-        let _ = writeln!(out, "    mi.base_property_overrides.override_two_sided = True");
-        let _ = writeln!(out, "    mi.base_property_overrides.two_sided = True");
+        out.push_str(
+            "    mi.base_property_overrides.override_blend_mode = True\n\
+    mi.base_property_overrides.blend_mode = unreal.BlendMode.BLEND_MASKED\n\
+    mi.base_property_overrides.override_two_sided = True\n\
+    mi.base_property_overrides.two_sided = True\n",
+        );
     }
-    let _ = writeln!(out, "    unreal.EditorAssetLibrary.save_loaded_asset(mi)");
-    let _ = writeln!(out, "    return mi\n");
-    let _ = writeln!(out, "if __name__ == '__main__':\n    build_material()");
+    out.push_str("    unreal.EditorAssetLibrary.save_loaded_asset(mi)\n    return mi\n\nif __name__ == '__main__':\n    build_material()\n");
     out
 }
 
 /// Encode a Blender 4.x `bpy` Python script (`<prefix>_blender.py`) constructing a complete
 /// `Principled BSDF` node graph covering all active core and extended PBR sockets (including
 /// `Coat Weight`, `Subsurface Weight`, `Anisotropic`, `Emission Color`, `Alpha`, and `Displacement`).
+#[inline(never)]
 pub fn encode_blender_py(maps: &PbrMaps) -> String {
     let p = sanitize_name(&maps.name);
     let mut out = String::with_capacity(1900);
-    let _ = writeln!(
+    let _ = write!(
         out,
-        "# Auto-generated by Rugor {} — Blender 4.x Principled BSDF Node Builder",
+        "# Auto-generated by Rugor {} — Blender 4.x Principled BSDF Node Builder\n\
+import os\nimport bpy\n\n\
+def build_material(base_dir=None):\n\
+    base_dir = base_dir or os.path.dirname(os.path.abspath(__file__))\n\
+    mat = bpy.data.materials.new(name='{p}')\n\
+    mat.use_nodes = True\n\
+    nt = mat.node_tree\n\
+    bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')\n\
+    out_node = next(n for n in nt.nodes if n.type == 'OUTPUT_MATERIAL')\n\
+    def add_img(fname, colorspace, loc):\n\
+        n = nt.nodes.new('ShaderNodeTexImage')\n\
+        n.image = bpy.data.images.load(os.path.join(base_dir, fname), check_existing=True)\n\
+        n.image.colorspace_settings.name = colorspace\n\
+        n.location = loc\n\
+        return n\n\
+    alb = add_img('{p}_albedo.png', 'sRGB', (-600, 300))\n\
+    nt.links.new(alb.outputs['Color'], bsdf.inputs['Base Color'])\n\
+    met = add_img('{p}_metallic.png', 'Non-Color', (-600, 60))\n\
+    nt.links.new(met.outputs['Color'], bsdf.inputs['Metallic'])\n\
+    rgh = add_img('{p}_roughness.png', 'Non-Color', (-600, -180))\n\
+    nt.links.new(rgh.outputs['Color'], bsdf.inputs['Roughness'])\n\
+    nrm_tex = add_img('{p}_normal.png', 'Non-Color', (-780, -440))\n\
+    nrm_map = nt.nodes.new('ShaderNodeNormalMap')\n\
+    nrm_map.location = (-400, -440)\n\
+    nt.links.new(nrm_tex.outputs['Color'], nrm_map.inputs['Color'])\n\
+    nt.links.new(nrm_map.outputs['Normal'], bsdf.inputs['Normal'])\n\
+    hgt = add_img('{p}_height.png', 'Non-Color', (-780, -700))\n\
+    disp = nt.nodes.new('ShaderNodeDisplacement')\n\
+    disp.inputs['Scale'].default_value = 0.05\n\
+    disp.location = (-200, -700)\n\
+    nt.links.new(hgt.outputs['Color'], disp.inputs['Height'])\n\
+    nt.links.new(disp.outputs['Displacement'], out_node.inputs['Displacement'])\n",
         env!("CARGO_PKG_VERSION")
     );
-    let _ = writeln!(out, "import os\nimport bpy\n");
-    let _ = writeln!(out, "def build_material(base_dir=None):");
-    let _ = writeln!(out, "    base_dir = base_dir or os.path.dirname(os.path.abspath(__file__))");
-    let _ = writeln!(out, "    mat = bpy.data.materials.new(name='{p}')");
-    let _ = writeln!(out, "    mat.use_nodes = True");
-    let _ = writeln!(out, "    nt = mat.node_tree");
-    let _ = writeln!(out, "    bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')");
-    let _ = writeln!(out, "    out_node = next(n for n in nt.nodes if n.type == 'OUTPUT_MATERIAL')");
-    let _ = writeln!(out, "    def add_img(fname, colorspace, loc):");
-    let _ = writeln!(out, "        n = nt.nodes.new('ShaderNodeTexImage')");
-    let _ = writeln!(out, "        n.image = bpy.data.images.load(os.path.join(base_dir, fname), check_existing=True)");
-    let _ = writeln!(out, "        n.image.colorspace_settings.name = colorspace");
-    let _ = writeln!(out, "        n.location = loc");
-    let _ = writeln!(out, "        return n");
-    let _ = writeln!(out, "    alb = add_img('{p}_albedo.png', 'sRGB', (-600, 300))");
-    let _ = writeln!(out, "    nt.links.new(alb.outputs['Color'], bsdf.inputs['Base Color'])");
-    let _ = writeln!(out, "    met = add_img('{p}_metallic.png', 'Non-Color', (-600, 60))");
-    let _ = writeln!(out, "    nt.links.new(met.outputs['Color'], bsdf.inputs['Metallic'])");
-    let _ = writeln!(out, "    rgh = add_img('{p}_roughness.png', 'Non-Color', (-600, -180))");
-    let _ = writeln!(out, "    nt.links.new(rgh.outputs['Color'], bsdf.inputs['Roughness'])");
-    let _ = writeln!(out, "    nrm_tex = add_img('{p}_normal.png', 'Non-Color', (-780, -440))");
-    let _ = writeln!(out, "    nrm_map = nt.nodes.new('ShaderNodeNormalMap')");
-    let _ = writeln!(out, "    nrm_map.location = (-400, -440)");
-    let _ = writeln!(out, "    nt.links.new(nrm_tex.outputs['Color'], nrm_map.inputs['Color'])");
-    let _ = writeln!(out, "    nt.links.new(nrm_map.outputs['Normal'], bsdf.inputs['Normal'])");
-    let _ = writeln!(out, "    hgt = add_img('{p}_height.png', 'Non-Color', (-780, -700))");
-    let _ = writeln!(out, "    disp = nt.nodes.new('ShaderNodeDisplacement')");
-    let _ = writeln!(out, "    disp.inputs['Scale'].default_value = 0.05");
-    let _ = writeln!(out, "    disp.location = (-200, -700)");
-    let _ = writeln!(out, "    nt.links.new(hgt.outputs['Color'], disp.inputs['Height'])");
-    let _ = writeln!(out, "    nt.links.new(disp.outputs['Displacement'], out_node.inputs['Displacement'])");
     if maps.clearcoat.is_some() {
-        let _ = writeln!(out, "    cc = add_img('{p}_clearcoat.png', 'Non-Color', (-600, 540))");
-        let _ = writeln!(out, "    nt.links.new(cc.outputs['Color'], bsdf.inputs['Coat Weight'])");
-        let _ = writeln!(out, "    bsdf.inputs['Coat Roughness'].default_value = 0.08");
+        let _ = writeln!(out, "    cc = add_img('{p}_clearcoat.png', 'Non-Color', (-600, 540))\n    nt.links.new(cc.outputs['Color'], bsdf.inputs['Coat Weight'])\n    bsdf.inputs['Coat Roughness'].default_value = 0.08");
     }
     if maps.subsurface.is_some() {
-        let _ = writeln!(out, "    sss = add_img('{p}_subsurface.png', 'Non-Color', (-600, 760))");
-        let _ = writeln!(out, "    nt.links.new(sss.outputs['Color'], bsdf.inputs['Subsurface Weight'])");
+        let _ = writeln!(out, "    sss = add_img('{p}_subsurface.png', 'Non-Color', (-600, 760))\n    nt.links.new(sss.outputs['Color'], bsdf.inputs['Subsurface Weight'])");
     }
     if maps.anisotropy.is_some() {
-        let _ = writeln!(out, "    an = add_img('{p}_anisotropy.png', 'Non-Color', (-600, 980))");
-        let _ = writeln!(out, "    nt.links.new(an.outputs['Color'], bsdf.inputs['Anisotropic'])");
+        let _ = writeln!(out, "    an = add_img('{p}_anisotropy.png', 'Non-Color', (-600, 980))\n    nt.links.new(an.outputs['Color'], bsdf.inputs['Anisotropic'])");
     }
     if maps.emissive.is_some() {
-        let _ = writeln!(out, "    em = add_img('{p}_emissive.png', 'sRGB', (-600, 1200))");
-        let _ = writeln!(out, "    nt.links.new(em.outputs['Color'], bsdf.inputs['Emission Color'])");
-        let _ = writeln!(out, "    bsdf.inputs['Emission Strength'].default_value = 1.0");
+        let _ = writeln!(out, "    em = add_img('{p}_emissive.png', 'sRGB', (-600, 1200))\n    nt.links.new(em.outputs['Color'], bsdf.inputs['Emission Color'])\n    bsdf.inputs['Emission Strength'].default_value = 1.0");
     }
     if maps.opacity.is_some() {
-        let _ = writeln!(out, "    op = add_img('{p}_opacity.png', 'Non-Color', (-600, -960))");
-        let _ = writeln!(out, "    nt.links.new(op.outputs['Color'], bsdf.inputs['Alpha'])");
-        let _ = writeln!(out, "    mat.blend_method = 'CLIP'");
-        let _ = writeln!(out, "    mat.alpha_threshold = 0.5");
+        let _ = writeln!(out, "    op = add_img('{p}_opacity.png', 'Non-Color', (-600, -960))\n    nt.links.new(op.outputs['Color'], bsdf.inputs['Alpha'])\n    mat.blend_method = 'CLIP'\n    mat.alpha_threshold = 0.5");
     }
-    let _ = writeln!(out, "    return mat\n");
-    let _ = writeln!(out, "if __name__ == '__main__':\n    build_material()");
+    out.push_str("    return mat\n\nif __name__ == '__main__':\n    build_material()\n");
     out
 }
 

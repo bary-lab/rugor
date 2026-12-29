@@ -244,6 +244,150 @@ pub fn encode_packed_png(maps: &PbrMaps, format: PackFormat) -> Vec<u8> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum PackChannelSrc {
+    Zero,
+    One,
+    Ao,
+    Roughness,
+    Metallic,
+    Height,
+    Opacity,
+    Clearcoat,
+    Anisotropy,
+    Subsurface,
+    Albedo(usize),
+    Normal(usize),
+    Emissive(usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PackTerm {
+    src: PackChannelSrc,
+    invert: bool,
+}
+
+impl PackTerm {
+    fn parse(raw: &str) -> Result<Self, String> {
+        let s = raw.trim();
+        let (invert, inner) = if let Some(rest) = s.strip_prefix("1-") {
+            (true, rest.trim())
+        } else if let Some(rest) = s.strip_prefix("1 -") {
+            (true, rest.trim())
+        } else {
+            (false, s)
+        };
+        if inner.is_empty() {
+            return Err(format!("missing channel source in expression '{raw}'"));
+        }
+        let src = match inner.to_ascii_lowercase().as_str() {
+            "0" | "0.0" => PackChannelSrc::Zero,
+            "1" | "1.0" => PackChannelSrc::One,
+            "ao" | "occlusion" => PackChannelSrc::Ao,
+            "roughness" | "rough" => PackChannelSrc::Roughness,
+            "metallic" | "metalness" | "metal" => PackChannelSrc::Metallic,
+            "height" | "disp" | "displacement" => PackChannelSrc::Height,
+            "opacity" | "alpha" => PackChannelSrc::Opacity,
+            "clearcoat" | "coat" => PackChannelSrc::Clearcoat,
+            "anisotropy" | "aniso" => PackChannelSrc::Anisotropy,
+            "subsurface" | "sss" | "thickness" => PackChannelSrc::Subsurface,
+            "albedo.r" => PackChannelSrc::Albedo(0),
+            "albedo.g" => PackChannelSrc::Albedo(1),
+            "albedo.b" => PackChannelSrc::Albedo(2),
+            "normal.x" => PackChannelSrc::Normal(0),
+            "normal.y" => PackChannelSrc::Normal(1),
+            "normal.z" => PackChannelSrc::Normal(2),
+            "emissive.r" => PackChannelSrc::Emissive(0),
+            "emissive.g" => PackChannelSrc::Emissive(1),
+            "emissive.b" => PackChannelSrc::Emissive(2),
+            other => {
+                return Err(format!(
+                    "unknown pack channel '{other}' in '{raw}' (expected ao|roughness|metallic|height|opacity|clearcoat|anisotropy|subsurface|albedo.r|g|b|normal.x|y|z|emissive.r|g|b|0|1)"
+                ));
+            }
+        };
+        Ok(Self { src, invert })
+    }
+
+    #[inline]
+    fn sample(self, maps: &PbrMaps, i: usize) -> u8 {
+        let v = match self.src {
+            PackChannelSrc::Zero => 0.0,
+            PackChannelSrc::One => 1.0,
+            PackChannelSrc::Ao => maps.ao.data[i],
+            PackChannelSrc::Roughness => maps.roughness.data[i],
+            PackChannelSrc::Metallic => maps.metallic.data[i],
+            PackChannelSrc::Height => maps.height.data[i],
+            PackChannelSrc::Opacity => maps.opacity.as_ref().map_or(1.0, |b| b.data[i]),
+            PackChannelSrc::Clearcoat => maps.clearcoat.as_ref().map_or(0.0, |b| b.data[i]),
+            PackChannelSrc::Anisotropy => maps.anisotropy.as_ref().map_or(0.0, |b| b.data[i]),
+            PackChannelSrc::Subsurface => maps.subsurface.as_ref().map_or(0.0, |b| b.data[i]),
+            PackChannelSrc::Albedo(c) => linear_to_srgb(maps.albedo.data[i][c]),
+            PackChannelSrc::Normal(c) => maps.normal.data[i][c],
+            PackChannelSrc::Emissive(c) => maps
+                .emissive
+                .as_ref()
+                .map_or(0.0, |b| linear_to_srgb(b.data[i][c])),
+        };
+        f32_to_u8(if self.invert { 1.0 - v } else { v })
+    }
+}
+
+/// Parse a custom 3- or 4-channel packing expression (e.g. `"R=ao,G=roughness,B=metallic,A=opacity"`
+/// or `"R=metallic,G=ao,B=height,A=1-roughness"`) and encode as RGB8 (3-channel) or RGBA8 (4-channel)
+/// PNG bytes in memory. Returns `(png_bytes, is_rgba)`.
+#[inline(never)]
+pub fn encode_packed_expr_png(maps: &PbrMaps, expr: &str) -> Result<(Vec<u8>, bool), String> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Err("empty --pack-expr (expected e.g. R=ao,G=roughness,B=metallic[,A=opacity])".to_string());
+    }
+    let mut slots: [Option<PackTerm>; 4] = [None; 4];
+    for part in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (lhs, rhs) = part.split_once('=').ok_or_else(|| {
+            format!("invalid --pack-expr clause '{part}' (expected <R|G|B|A>=<channel>)")
+        })?;
+        let idx = match lhs.trim().to_ascii_uppercase().as_str() {
+            "R" => 0,
+            "G" => 1,
+            "B" => 2,
+            "A" => 3,
+            other => {
+                return Err(format!(
+                    "unknown target channel '{other}' in --pack-expr (expected R, G, B, or A)"
+                ));
+            }
+        };
+        if slots[idx].is_some() {
+            return Err(format!("duplicate target channel '{}' in --pack-expr", lhs.trim()));
+        }
+        slots[idx] = Some(PackTerm::parse(rhs)?);
+    }
+    let r = slots[0].ok_or("missing R channel in --pack-expr")?;
+    let g = slots[1].ok_or("missing G channel in --pack-expr")?;
+    let b = slots[2].ok_or("missing B channel in --pack-expr")?;
+    let n = (maps.width as usize) * (maps.height_px as usize);
+
+    if let Some(a) = slots[3] {
+        let mut rgba = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            rgba.push(r.sample(maps, i));
+            rgba.push(g.sample(maps, i));
+            rgba.push(b.sample(maps, i));
+            rgba.push(a.sample(maps, i));
+        }
+        Ok((png::encode_rgba8(maps.width, maps.height_px, &rgba), true))
+    } else {
+        let mut rgb = Vec::with_capacity(n * 3);
+        for i in 0..n {
+            rgb.push(r.sample(maps, i));
+            rgb.push(g.sample(maps, i));
+            rgb.push(b.sample(maps, i));
+        }
+        Ok((png::encode_rgb8(maps.width, maps.height_px, &rgb), false))
+    }
+}
+
 /// One evaluated variant inside a Look-Dev parameter sweep.
 #[derive(Debug, Clone)]
 pub struct SweepEntry {
@@ -537,6 +681,8 @@ pub struct ExportOptions {
     pub disp_mm: f32,
     pub base_mm: f32,
     pub engine: EngineTargets,
+    pub pack_expr: Option<String>,
+    pub lods: Vec<u32>,
 }
 
 impl Default for ExportOptions {
@@ -564,6 +710,8 @@ impl Default for ExportOptions {
             disp_mm: 3.0,
             base_mm: 2.0,
             engine: EngineTargets::NONE,
+            pack_expr: None,
+            lods: Vec::new(),
         }
     }
 }
@@ -585,6 +733,68 @@ pub fn export_pbr_maps(
 }
 
 /// Export all requested PBR channels in parallel across CPU threads!
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn write_file_rec(files: &mut Vec<PathBuf>, p: PathBuf, bytes: &[u8]) -> Result<(), String> {
+    fs::write(&p, bytes).map_err(|e| format!("write {} failed: {e}", p.display()))?;
+    files.push(p);
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn write_mip_or_lod_maps(
+    dir: &Path,
+    name_prefix: &str,
+    mip: &crate::mipmap::MipLevel,
+    flip_normal_y: bool,
+    normal_16bit: bool,
+    files: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let mw = mip.width;
+    let mh = mip.height;
+    let mn = (mw as usize) * (mh as usize);
+    let alb_png = if let Some(ref op) = mip.opacity {
+        let mut rgba = Vec::with_capacity(mn * 4);
+        for (p, &a) in mip.albedo.data.iter().zip(op.data.iter()) {
+            rgba.push(f32_to_u8(linear_to_srgb(p[0])));
+            rgba.push(f32_to_u8(linear_to_srgb(p[1])));
+            rgba.push(f32_to_u8(linear_to_srgb(p[2])));
+            rgba.push(f32_to_u8(a));
+        }
+        png::encode_rgba8(mw, mh, &rgba)
+    } else {
+        let mut rgb = Vec::with_capacity(mn * 3);
+        for p in &mip.albedo.data {
+            rgb.push(f32_to_u8(linear_to_srgb(p[0])));
+            rgb.push(f32_to_u8(linear_to_srgb(p[1])));
+            rgb.push(f32_to_u8(linear_to_srgb(p[2])));
+        }
+        png::encode_rgb8(mw, mh, &rgb)
+    };
+    let nrm_png = encode_normal_buf_png(&mip.normal, flip_normal_y, normal_16bit);
+    let rgh_png = png::encode_gray8(mw, mh, &mip.roughness.data.iter().map(|&v| f32_to_u8(v)).collect::<Vec<u8>>());
+    let met_png = png::encode_gray8(mw, mh, &mip.metallic.data.iter().map(|&v| f32_to_u8(v)).collect::<Vec<u8>>());
+    let hgt_png = png::encode_gray16(mw, mh, &mip.height_map.data.iter().map(|&v| f32_to_u16(v)).collect::<Vec<u16>>());
+    let ao_png = png::encode_gray8(mw, mh, &mip.ao.data.iter().map(|&v| f32_to_u8(v)).collect::<Vec<u8>>());
+
+    for (ch, bytes) in [
+        ("albedo", alb_png),
+        ("normal", nrm_png),
+        ("roughness", rgh_png),
+        ("metallic", met_png),
+        ("height", hgt_png),
+        ("ao", ao_png),
+    ] {
+        write_file_rec(files, dir.join(format!("{name_prefix}_{ch}.png")), &bytes)?;
+    }
+    if let Some(ref op) = mip.opacity {
+        let op_png = png::encode_gray8(mw, mh, &op.data.iter().map(|&v| f32_to_u8(v)).collect::<Vec<u8>>());
+        write_file_rec(files, dir.join(format!("{name_prefix}_opacity.png")), &op_png)?;
+    }
+    Ok(())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn export_pbr_maps(
     maps: &PbrMaps,
@@ -788,142 +998,97 @@ pub fn export_pbr_maps(
         run_jobs(jobs, &mut files)?;
     }
 
+    if let Some(ref expr) = opts.pack_expr {
+        let (packed_bytes, _) = encode_packed_expr_png(maps, expr)?;
+        write_file_rec(&mut files, out_dir.join(format!("{prefix}_packed.png")), &packed_bytes)?;
+    }
+
     if opts.glb {
-        let glb_bytes = glb::encode_glb_material_sphere(maps, opts.glb_max_res);
-        let p = out_dir.join(format!("{prefix}_sphere.glb"));
-        fs::write(&p, &glb_bytes).map_err(|e| format!("write {} failed: {e}", p.display()))?;
-        files.push(p);
+        let bytes = glb::encode_glb_material_sphere(maps, opts.glb_max_res);
+        write_file_rec(&mut files, out_dir.join(format!("{prefix}_sphere.glb")), &bytes)?;
     }
-
     if opts.html {
-        let html_str = html::encode_html_viewer(maps, opts.glb_max_res.min(512));
-        let p = out_dir.join(format!("{prefix}_viewer.html"));
-        fs::write(&p, html_str.as_bytes())
-            .map_err(|e| format!("write {} failed: {e}", p.display()))?;
-        files.push(p);
+        let s = html::encode_html_viewer(maps, opts.glb_max_res.min(512));
+        write_file_rec(&mut files, out_dir.join(format!("{prefix}_viewer.html")), s.as_bytes())?;
     }
-
     if opts.mtlx {
         let ext = if opts.exr && !opts.png { "exr" } else { "png" };
-        let mtlx_str = mtlx::encode_mtlx(maps, ext);
-        let p = out_dir.join(format!("{prefix}.mtlx"));
-        fs::write(&p, mtlx_str.as_bytes())
-            .map_err(|e| format!("write {} failed: {e}", p.display()))?;
-        files.push(p);
+        let s = mtlx::encode_mtlx(maps, ext);
+        write_file_rec(&mut files, out_dir.join(format!("{prefix}.mtlx")), s.as_bytes())?;
     }
-
     if opts.usd {
         let ext = if opts.exr && !opts.png { "exr" } else { "png" };
-        let usda_str = usd::encode_usda(maps, ext);
-        let p = out_dir.join(format!("{prefix}.usda"));
-        fs::write(&p, usda_str.as_bytes())
-            .map_err(|e| format!("write {} failed: {e}", p.display()))?;
-        files.push(p);
+        let s = usd::encode_usda(maps, ext);
+        write_file_rec(&mut files, out_dir.join(format!("{prefix}.usda")), s.as_bytes())?;
     }
-
     if opts.obj {
-        let obj_str = obj::export_displaced_obj(maps, opts.mesh_res, opts.disp_scale);
-        let p = out_dir.join(format!("{prefix}_relief.obj"));
-        fs::write(&p, obj_str.as_bytes())
-            .map_err(|e| format!("write {} failed: {e}", p.display()))?;
-        files.push(p);
+        let s = obj::export_displaced_obj(maps, opts.mesh_res, opts.disp_scale);
+        write_file_rec(&mut files, out_dir.join(format!("{prefix}_relief.obj")), s.as_bytes())?;
     }
-
     if opts.stl {
-        let stl_bytes = stl::export_displaced_stl(
-            maps,
-            opts.mesh_res,
-            opts.size_mm,
-            opts.disp_mm,
-            opts.base_mm,
-        );
-        let p = out_dir.join(format!("{prefix}_relief.stl"));
-        fs::write(&p, &stl_bytes)
-            .map_err(|e| format!("write {} failed: {e}", p.display()))?;
-        files.push(p);
+        let bytes = stl::export_displaced_stl(maps, opts.mesh_res, opts.size_mm, opts.disp_mm, opts.base_mm);
+        write_file_rec(&mut files, out_dir.join(format!("{prefix}_relief.stl")), &bytes)?;
     }
-
     if opts.engine.has_godot() {
-        let p = out_dir.join(format!("{prefix}_godot.tres"));
-        fs::write(&p, engine::encode_godot_tres(maps).as_bytes())
-            .map_err(|e| format!("write {} failed: {e}", p.display()))?;
-        files.push(p);
+        let s = engine::encode_godot_tres(maps);
+        write_file_rec(&mut files, out_dir.join(format!("{prefix}_godot.tres")), s.as_bytes())?;
     }
     if opts.engine.has_unity() {
-        let p = out_dir.join(format!("{prefix}_unity.mat"));
-        fs::write(&p, engine::encode_unity_mat(maps).as_bytes())
-            .map_err(|e| format!("write {} failed: {e}", p.display()))?;
-        files.push(p);
+        let s = engine::encode_unity_mat(maps);
+        write_file_rec(&mut files, out_dir.join(format!("{prefix}_unity.mat")), s.as_bytes())?;
     }
     if opts.engine.has_threejs() {
-        let p = out_dir.join(format!("{prefix}_threejs.mjs"));
-        fs::write(&p, engine::encode_threejs_mjs(maps).as_bytes())
-            .map_err(|e| format!("write {} failed: {e}", p.display()))?;
-        files.push(p);
+        let s = engine::encode_threejs_mjs(maps);
+        write_file_rec(&mut files, out_dir.join(format!("{prefix}_threejs.mjs")), s.as_bytes())?;
     }
     if opts.engine.has_unreal() {
-        let p = out_dir.join(format!("{prefix}_unreal.py"));
-        fs::write(&p, engine::encode_unreal_py(maps).as_bytes())
-            .map_err(|e| format!("write {} failed: {e}", p.display()))?;
-        files.push(p);
+        let s = engine::encode_unreal_py(maps);
+        write_file_rec(&mut files, out_dir.join(format!("{prefix}_unreal.py")), s.as_bytes())?;
     }
     if opts.engine.has_blender() {
-        let p = out_dir.join(format!("{prefix}_blender.py"));
-        fs::write(&p, engine::encode_blender_py(maps).as_bytes())
-            .map_err(|e| format!("write {} failed: {e}", p.display()))?;
-        files.push(p);
+        let s = engine::encode_blender_py(maps);
+        write_file_rec(&mut files, out_dir.join(format!("{prefix}_blender.py")), s.as_bytes())?;
     }
 
-    if opts.mipmaps {
+    let cached_chain = if opts.mipmaps || !opts.lods.is_empty() {
+        Some(crate::mipmap::generate_pbr_mipmaps(maps, None))
+    } else {
+        None
+    };
+
+    if opts.mipmaps
+        && let Some(ref chain) = cached_chain
+    {
         let mip_dir = out_dir.join("mipmaps");
         fs::create_dir_all(&mip_dir).map_err(|e| format!("create mipmaps dir failed: {e}"))?;
-        let chain = crate::mipmap::generate_pbr_mipmaps(maps, None);
-        for mip in &chain {
-            let mw = mip.width;
-            let mh = mip.height;
-            let mn = (mw as usize) * (mh as usize);
-            let lvl = mip.level;
+        for mip in chain {
+            write_mip_or_lod_maps(
+                &mip_dir,
+                &format!("mip{}", mip.level),
+                mip,
+                flip_normal_y,
+                opts.normal_16bit,
+                &mut files,
+            )?;
+        }
+    }
 
-            let mut alb_rgb = Vec::with_capacity(mn * 3);
-            for p in &mip.albedo.data {
-                alb_rgb.push(f32_to_u8(linear_to_srgb(p[0])));
-                alb_rgb.push(f32_to_u8(linear_to_srgb(p[1])));
-                alb_rgb.push(f32_to_u8(linear_to_srgb(p[2])));
-            }
-            let alb_png = png::encode_rgb8(mw, mh, &alb_rgb);
-            let nrm_png = encode_normal_buf_png(&mip.normal, flip_normal_y, opts.normal_16bit);
-            let rgh_png = png::encode_gray8(
-                mw,
-                mh,
-                &mip.roughness.data.iter().map(|&v| f32_to_u8(v)).collect::<Vec<u8>>(),
-            );
-            let met_png = png::encode_gray8(
-                mw,
-                mh,
-                &mip.metallic.data.iter().map(|&v| f32_to_u8(v)).collect::<Vec<u8>>(),
-            );
-            let hgt_png = png::encode_gray16(
-                mw,
-                mh,
-                &mip.height_map.data.iter().map(|&v| f32_to_u16(v)).collect::<Vec<u16>>(),
-            );
-            let ao_png = png::encode_gray8(
-                mw,
-                mh,
-                &mip.ao.data.iter().map(|&v| f32_to_u8(v)).collect::<Vec<u8>>(),
-            );
-
-            for (ch, bytes) in [
-                ("albedo", alb_png),
-                ("normal", nrm_png),
-                ("roughness", rgh_png),
-                ("metallic", met_png),
-                ("height", hgt_png),
-                ("ao", ao_png),
-            ] {
-                let p = mip_dir.join(format!("mip{lvl}_{ch}.png"));
-                fs::write(&p, &bytes).map_err(|e| format!("write {} failed: {e}", p.display()))?;
-                files.push(p);
+    if !opts.lods.is_empty()
+        && let Some(ref chain) = cached_chain
+    {
+        for &sz in &opts.lods {
+            if let Some(lod) = crate::mipmap::generate_pbr_lod_from_chain(chain, sz) {
+                let lod_dir = out_dir.join(format!("lod_{sz}"));
+                fs::create_dir_all(&lod_dir)
+                    .map_err(|e| format!("create lod_{sz} dir failed: {e}"))?;
+                write_mip_or_lod_maps(
+                    &lod_dir,
+                    &prefix,
+                    &lod,
+                    flip_normal_y,
+                    opts.normal_16bit,
+                    &mut files,
+                )?;
             }
         }
     }
@@ -1510,5 +1675,90 @@ mod tests {
         assert!(out_dir.join("catalog.json").exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_pack_expr_3ch_4ch_invert_constants_and_pixel_exact_channels() {
+        let mut m = PbrMaps {
+            name: "pack_expr_test".to_string(),
+            width: 4,
+            height_px: 4,
+            normal_format: NormalFormat::OpenGl,
+            albedo: ColorBuf::new(4, 4, [0.214, 0.5, 0.8, 1.0]),
+            normal: ColorBuf::new(4, 4, [0.25, 0.75, 1.0, 1.0]),
+            roughness: crate::image::ScalarBuf::new(4, 4, 0.30),
+            metallic: crate::image::ScalarBuf::new(4, 4, 0.80),
+            height: crate::image::ScalarBuf::new(4, 4, 0.60),
+            ao: crate::image::ScalarBuf::new(4, 4, 0.90),
+            emissive: None,
+            clearcoat: Some(crate::image::ScalarBuf::new(4, 4, 0.40)),
+            bent_normal: None,
+            anisotropy: Some(crate::image::ScalarBuf::new(4, 4, 0.50)),
+            subsurface: Some(crate::image::ScalarBuf::new(4, 4, 0.20)),
+            opacity: Some(crate::image::ScalarBuf::new(4, 4, 0.70)),
+            backend: "cpu-simd".to_string(),
+            compute_ms: 1.0,
+            kernel_ms: 1.0,
+        };
+
+        // 4-channel RGBA with inversion: R=metallic(0.8), G=ao(0.9), B=height(0.6), A=1-roughness(0.7)
+        let (png4, is_rgba) =
+            encode_packed_expr_png(&m, "R=metallic, G=ao, B=height, A=1-roughness").unwrap();
+        assert!(is_rgba);
+        let d4 = png::decode_png(&png4).unwrap();
+        let px = d4.rgba[0];
+        assert!((px[0] - 0.80).abs() < 0.01);
+        assert!((px[1] - 0.90).abs() < 0.01);
+        assert!((px[2] - 0.60).abs() < 0.01);
+        assert!((px[3] - 0.70).abs() < 0.01);
+
+        // 3-channel RGB with constants & extended channels: R=clearcoat(0.4), G=0, B=1
+        let (png3, is_rgba3) = encode_packed_expr_png(&m, "R=clearcoat,G=0,B=1").unwrap();
+        assert!(!is_rgba3);
+        let d3 = png::decode_png(&png3).unwrap();
+        assert!((d3.rgba[0][0] - 0.40).abs() < 0.01);
+        assert_eq!(d3.rgba[0][1], 0.0);
+        assert_eq!(d3.rgba[0][2], 1.0);
+
+        // Vector components + opacity default when None
+        m.opacity = None;
+        let (png_vec, _) =
+            encode_packed_expr_png(&m, "R=normal.x,G=anisotropy,B=subsurface,A=opacity").unwrap();
+        let dv = png::decode_png(&png_vec).unwrap();
+        assert!((dv.rgba[0][0] - 0.25).abs() < 0.01);
+        assert!((dv.rgba[0][1] - 0.50).abs() < 0.01);
+        assert!((dv.rgba[0][2] - 0.20).abs() < 0.01);
+        assert_eq!(dv.rgba[0][3], 1.0, "missing opacity defaults to 1.0");
+    }
+
+    #[test]
+    fn test_pack_expr_invalid_syntax_and_unknown_channel_errors() {
+        let m = PbrMaps {
+            name: "err_test".to_string(),
+            width: 4,
+            height_px: 4,
+            normal_format: NormalFormat::OpenGl,
+            albedo: ColorBuf::new(4, 4, [0.5, 0.5, 0.5, 1.0]),
+            normal: ColorBuf::new(4, 4, [0.5, 0.5, 1.0, 1.0]),
+            roughness: crate::image::ScalarBuf::new(4, 4, 0.5),
+            metallic: crate::image::ScalarBuf::new(4, 4, 0.0),
+            height: crate::image::ScalarBuf::new(4, 4, 0.5),
+            ao: crate::image::ScalarBuf::new(4, 4, 1.0),
+            emissive: None,
+            clearcoat: None,
+            bent_normal: None,
+            anisotropy: None,
+            subsurface: None,
+            opacity: None,
+            backend: "cpu-simd".to_string(),
+            compute_ms: 1.0,
+            kernel_ms: 1.0,
+        };
+        assert!(encode_packed_expr_png(&m, "").is_err());
+        assert!(encode_packed_expr_png(&m, "R=ao,G=roughness").is_err()); // missing B
+        assert!(encode_packed_expr_png(&m, "R=ao,G=roughness,B=bogus_ch").is_err());
+        assert!(encode_packed_expr_png(&m, "R=ao,R=metallic,G=ao,B=height").is_err()); // duplicate R
+        assert!(encode_packed_expr_png(&m, "X=ao,G=roughness,B=height").is_err()); // invalid target X
+        assert!(encode_packed_expr_png(&m, "R=ao,G,B=height").is_err()); // missing '='
     }
 }

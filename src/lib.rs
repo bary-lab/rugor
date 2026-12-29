@@ -20,6 +20,24 @@ pub use crate::mix::{
     mix_pbr_materials, pack_material_atlas, AtlasResult, AtlasTileRect, MixMaskMode, MixOptions,
 };
 
+/// Shared lossless zlib-to-UTF-8 static asset inflater (with CRLF -> LF normalization),
+/// deduplicated across presets, op specs, HTML5 inspector, MCP schema, and CLI help.
+#[inline(never)]
+pub fn inflate_static_text_zlib(bytes: &'static [u8]) -> &'static str {
+    let Ok(raw) = miniz_oxide::inflate::decompress_to_vec_zlib(bytes) else {
+        return "";
+    };
+    let Ok(text) = String::from_utf8(raw) else {
+        return "";
+    };
+    let clean = if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text
+    };
+    Box::leak(clean.into_boxed_str())
+}
+
 /// Compact stable insertion sort replacing `slice::sort` on small metadata/control-point vectors
 /// (eliminating ~50 KB of Rust `driftsort`/`ipnsort` monomorphization bloat in `release-lite`).
 pub fn compact_sort_by<T>(slice: &mut [T], mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering) {

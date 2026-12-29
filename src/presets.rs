@@ -42,6 +42,7 @@ fn parse_presets_str(raw: &'static str) -> Vec<PresetInfo> {
     out
 }
 
+#[cfg(test)]
 fn parse_presets_normalized(text: String) -> Vec<PresetInfo> {
     let clean = if text.contains('\r') {
         text.replace("\r\n", "\n").replace('\r', "\n")
@@ -55,15 +56,7 @@ fn parse_presets_normalized(text: String) -> Vec<PresetInfo> {
 fn all_presets() -> &'static [PresetInfo] {
     static CACHE: OnceLock<Vec<PresetInfo>> = OnceLock::new();
     CACHE
-        .get_or_init(|| {
-            let Ok(bytes) = miniz_oxide::inflate::decompress_to_vec_zlib(PRESETS_ZLIB) else {
-                return Vec::new();
-            };
-            let Ok(text) = String::from_utf8(bytes) else {
-                return Vec::new();
-            };
-            parse_presets_normalized(text)
-        })
+        .get_or_init(|| parse_presets_str(crate::inflate_static_text_zlib(PRESETS_ZLIB)))
         .as_slice()
 }
 

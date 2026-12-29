@@ -1,0 +1,43 @@
+@rugor_describe||List procedural ops, parameters, backend, and built-in AAA PBR presets.
+preset|string|Optional preset id to return full .rgm DSL
+@rugor_generate||Synthesize .rgm DSL, preset, or PNG photo (`image_path`) into seamless PBR maps + .glb/.mtlx/.usda/.html.
+dsl|string|Declarative .rgm DSL
+preset|string|Built-in preset id
+image_path|string|PNG photo for seamless Photo-to-PBR
+tile|boolean|Enable hex stochastic tiling for image_path (default true)
+res|integer|Target square resolution (64..8192) or WxH
+width|integer|Explicit width (64..8192)
+height|integer|Explicit height (64..8192)
+out_dir|string|Output directory
+pack|string|Channel packing: unreal|orm|rma|unity|godot|all
+pack_expr|string|Custom channel packing expression (e.g. R=ao,G=roughness,B=metallic,A=opacity)
+lods|string|Energy-conserving multi-LOD sizes CSV (e.g. 256,128,64)
+engine|string|Native engine material export: godot|unity|threejs|unreal|blender|all
+exr|boolean|Export 32-bit OpenEXR
+glb|boolean|Export glTF 2.0 .glb
+html|boolean|Export offline HTML5 PBR viewer
+mtlx|boolean|Export MaterialX v1.38 .mtlx
+usd|boolean|Export OpenUSD #usda 1.0 (.usda)
+usda|boolean|Alias for usd
+normal_16bit|boolean|Export 16-bit RGB normal PNG
+normal_format|string|Normal convention: gl (+Y) or dx (-Y)
+mipmaps|boolean|Export PBR mipmap pyramid (Toksvig AA)
+tile_check|boolean|Export 2x2 seamless QA tile_2x2.png
+contact_sheet|boolean|Export 2x3 PBR QA contact_sheet.png
+@rugor_eval||Run deterministic PBR physics & seamlessness audit (autofix=true repairs DSL).
+dsl|string|Declarative .rgm DSL
+preset|string|Built-in preset id
+res|integer|Audit resolution (default 512)
+autofix|boolean|Repair issues and return fixed DSL + patches
+@rugor_preview|out_dir|Render Cook-Torrance GGX studio material ball PNG + optional 2x2 & contact sheets.
+dsl|string|Declarative .rgm DSL
+preset|string|Built-in preset id
+res|integer|Synthesis resolution (default 1024)
+size|integer|Preview size in px (default 512)
+out_dir|string|Output directory
+sheets|boolean|Also write 2x2 tiled & contact sheets
+@rugor_patch|patches|Semantically patch <node>.<param> in a .rgm graph and return updated DSL + audit.
+dsl|string|Input .rgm DSL
+preset|string|Built-in preset id
+patches|object|Map of <node>.<param> -> value
+audit|boolean|Run PBR audit after patching (default true)

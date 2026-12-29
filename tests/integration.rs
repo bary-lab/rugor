@@ -6417,3 +6417,151 @@ fn test_cli_build_preset_41_and_42_html_opacity_and_five_engines_end_to_end() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_cli_pack_expr_custom_3ch_4ch_invert_and_invalid_error() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp = std::env::temp_dir().join(format!("rugor_pack_expr_v1446_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // 1. 4-channel RGBA custom pack expression orthogonal to --pack orm
+    let d4 = tmp.join("rgba4");
+    let st4 = std::process::Command::new(bin)
+        .args([
+            "build",
+            "--preset",
+            "perforated_speaker_grille",
+            "-r",
+            "64",
+            "--pack",
+            "orm",
+            "--pack-expr",
+            "R=metallic,G=ao,B=height,A=1-roughness",
+            "--no-glb",
+            "--backend",
+            "cpu",
+            "-o",
+            d4.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run rugor build --pack-expr 4ch");
+    assert!(st4.status.success(), "4ch --pack-expr failed: {}", String::from_utf8_lossy(&st4.stderr));
+    assert!(d4.join("packed_orm.png").exists(), "--pack orm must remain orthogonal");
+
+    let packed = rugor::export::png::decode_png(&fs::read(d4.join("perforated_speaker_grille_packed.png")).unwrap()).unwrap();
+    let met = rugor::export::png::decode_png(&fs::read(d4.join("perforated_speaker_grille_metallic.png")).unwrap()).unwrap();
+    let ao = rugor::export::png::decode_png(&fs::read(d4.join("perforated_speaker_grille_ao.png")).unwrap()).unwrap();
+    let rgh = rugor::export::png::decode_png(&fs::read(d4.join("perforated_speaker_grille_roughness.png")).unwrap()).unwrap();
+    for idx in [0usize, 137, 1024, 3999] {
+        assert!((packed.rgba[idx][0] - met.rgba[idx][0]).abs() < 0.01);
+        assert!((packed.rgba[idx][1] - ao.rgba[idx][0]).abs() < 0.01);
+        assert!((packed.rgba[idx][3] - (1.0 - rgh.rgba[idx][0])).abs() < 0.015);
+    }
+
+    // 2. 3-channel RGB custom pack expression with opacity in B
+    let d3 = tmp.join("rgb3");
+    let st3 = std::process::Command::new(bin)
+        .args([
+            "build",
+            "--preset",
+            "perforated_speaker_grille",
+            "-r",
+            "64",
+            "--pack-expr",
+            "R=ao,G=roughness,B=opacity",
+            "--no-glb",
+            "--backend",
+            "cpu",
+            "-o",
+            d3.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run rugor build --pack-expr 3ch");
+    assert!(st3.status.success());
+    let p3 = rugor::export::png::decode_png(&fs::read(d3.join("perforated_speaker_grille_packed.png")).unwrap()).unwrap();
+    assert!(p3.rgba.iter().any(|p| p[2] < 0.5) && p3.rgba.iter().any(|p| p[2] > 0.5));
+
+    // 3. Invalid expression fails cleanly with clear error (non-zero exit, zero panic)
+    let bad = std::process::Command::new(bin)
+        .args([
+            "build",
+            "--preset",
+            "weathered_brick",
+            "-r",
+            "64",
+            "--pack-expr",
+            "R=ao,G=nonexistent_chan,B=height",
+            "--no-glb",
+            "--backend",
+            "cpu",
+            "-o",
+            tmp.join("bad").to_str().unwrap(),
+        ])
+        .output()
+        .expect("run invalid --pack-expr");
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("unknown pack channel"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_cli_lods_energy_conserving_multi_size_toksvig_end_to_end() {
+    let bin = env!("CARGO_BIN_EXE_rugor");
+    let tmp = std::env::temp_dir().join(format!("rugor_lods_v1446_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let st = std::process::Command::new(bin)
+        .args([
+            "build",
+            "--preset",
+            "perforated_speaker_grille",
+            "-r",
+            "128",
+            "--lods",
+            "64,32,16",
+            "--no-glb",
+            "--backend",
+            "cpu",
+            "-o",
+            tmp.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run rugor build --lods");
+    assert!(st.status.success(), "CLI --lods failed: {}", String::from_utf8_lossy(&st.stderr));
+
+    let base_rgh = rugor::export::png::decode_png(&fs::read(tmp.join("perforated_speaker_grille_roughness.png")).unwrap()).unwrap();
+    let base_r_mean = base_rgh.rgba.iter().map(|p| p[0]).sum::<f32>() / base_rgh.rgba.len() as f32;
+
+    let mut prev_r_mean = base_r_mean;
+    for sz in [64u32, 32, 16] {
+        let dir = tmp.join(format!("lod_{sz}"));
+        let alb = rugor::export::png::decode_png(&fs::read(dir.join("perforated_speaker_grille_albedo.png")).unwrap()).unwrap();
+        let nrm = rugor::export::png::decode_png(&fs::read(dir.join("perforated_speaker_grille_normal.png")).unwrap()).unwrap();
+        let rgh = rugor::export::png::decode_png(&fs::read(dir.join("perforated_speaker_grille_roughness.png")).unwrap()).unwrap();
+        let op = rugor::export::png::decode_png(&fs::read(dir.join("perforated_speaker_grille_opacity.png")).unwrap()).unwrap();
+        assert_eq!((alb.width, alb.height), (sz, sz));
+        assert_eq!((nrm.width, nrm.height), (sz, sz));
+        assert_eq!((op.width, op.height), (sz, sz));
+
+        // Verify unit-length normals across every LOD texel
+        for p in &nrm.rgba {
+            let nx = p[0] * 2.0 - 1.0;
+            let ny = p[1] * 2.0 - 1.0;
+            let nz = p[2] * 2.0 - 1.0;
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            assert!((len - 1.0).abs() < 0.03, "lod_{sz} normal non-unit: {len}");
+        }
+        // Verify Toksvig roughness never drops below finer LOD
+        let r_mean = rgh.rgba.iter().map(|p| p[0]).sum::<f32>() / rgh.rgba.len() as f32;
+        assert!(r_mean + 0.01 >= prev_r_mean, "lod_{sz} roughness dropped: {r_mean} < {prev_r_mean}");
+        prev_r_mean = r_mean;
+        // Verify non-degenerate opacity coverage
+        let op_mean = op.rgba.iter().map(|p| p[0]).sum::<f32>() / op.rgba.len() as f32;
+        assert!((0.35..=0.75).contains(&op_mean), "lod_{sz} opacity coverage drift: {op_mean}");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}

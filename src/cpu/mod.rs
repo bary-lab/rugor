@@ -250,6 +250,7 @@ pub fn evaluate_cpu_dims(
     })
 }
 
+#[inline(never)]
 fn req_scalar(node: &NodeDef, key: &str, bufs: &[(String, NodeBuf)]) -> Result<ScalarBuf, String> {
     let id = node
         .get_ref(key)
@@ -259,6 +260,7 @@ fn req_scalar(node: &NodeDef, key: &str, bufs: &[(String, NodeBuf)]) -> Result<S
         .ok_or_else(|| format!("node '{}' references unknown node '{id}'", node.id))
 }
 
+#[inline(never)]
 fn req_node<'a>(node: &NodeDef, key: &str, bufs: &'a [(String, NodeBuf)]) -> Result<&'a NodeBuf, String> {
     let id = node
         .get_ref(key)

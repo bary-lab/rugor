@@ -12,7 +12,7 @@
 //! - Color Ramp (multi-stop linear RGB with HSV micro-shift)
 //! - Transform, Invert, Math, PBR Clamp, Normal Normalize, Seam Fix
 
-use crate::cpu::noise::{dispatch_parallel_rows, eval_fbm, FbmMode};
+use crate::cpu::noise::{alloc_dispatch_color, alloc_dispatch_scalar, eval_fbm, FbmMode};
 use crate::image::{ColorBuf, NodeBuf, NormalFormat, ScalarBuf};
 use std::f32::consts::TAU;
 
@@ -20,38 +20,22 @@ fn parallel_rows_scalar<F>(width: u32, height: u32, f: F) -> ScalarBuf
 where
     F: Fn(u32, u32) -> f32 + Sync,
 {
-    let w = width as usize;
-    let h = height as usize;
-    let mut data = vec![0.0f32; w * h];
-    dispatch_parallel_rows(w, h, &mut data, &|y, row| {
+    alloc_dispatch_scalar(width, height, &|y, row| {
         for (x_idx, dst) in row.iter_mut().enumerate() {
             *dst = f(x_idx as u32, y);
         }
-    });
-    ScalarBuf {
-        width,
-        height,
-        data,
-    }
+    })
 }
 
 fn parallel_rows_color<F>(width: u32, height: u32, f: F) -> ColorBuf
 where
     F: Fn(u32, u32) -> [f32; 4] + Sync,
 {
-    let w = width as usize;
-    let h = height as usize;
-    let mut data = vec![[0.0f32; 4]; w * h];
-    dispatch_parallel_rows(w, h, &mut data, &|y, row| {
+    alloc_dispatch_color(width, height, &|y, row| {
         for (x_idx, dst) in row.iter_mut().enumerate() {
             *dst = f(x_idx as u32, y);
         }
-    });
-    ColorBuf {
-        width,
-        height,
-        data,
-    }
+    })
 }
 
 /// Directional Warp: warps `src` along vector `angle_deg` scaled by `warp_map`.

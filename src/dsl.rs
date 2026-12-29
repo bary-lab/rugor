@@ -83,10 +83,12 @@ pub struct PbrOutputRefs {
 }
 
 impl NodeDef {
+    #[inline(never)]
     pub fn get_arg(&self, key: &str) -> Option<&ArgVal> {
         self.args.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
+    #[inline(never)]
     pub fn get_f32(&self, key: &str, default: f32) -> f32 {
         match self.get_arg(key) {
             Some(ArgVal::Float(v)) => *v,
@@ -94,6 +96,7 @@ impl NodeDef {
         }
     }
 
+    #[inline(never)]
     pub fn get_u32(&self, key: &str, default: u32) -> u32 {
         match self.get_arg(key) {
             Some(ArgVal::Float(v)) => (*v).max(0.0).round() as u32,
@@ -101,6 +104,7 @@ impl NodeDef {
         }
     }
 
+    #[inline(never)]
     pub fn get_str<'a>(&'a self, key: &str, default: &'a str) -> &'a str {
         match self.get_arg(key) {
             Some(ArgVal::Ident(s)) => s.as_str(),
@@ -108,6 +112,7 @@ impl NodeDef {
         }
     }
 
+    #[inline(never)]
     pub fn get_ref(&self, key: &str) -> Option<&str> {
         match self.get_arg(key) {
             Some(ArgVal::Ident(s)) => Some(s.as_str()),
@@ -115,6 +120,7 @@ impl NodeDef {
         }
     }
 
+    #[inline(never)]
     pub fn get_color(&self, key: &str, default: [f32; 3]) -> [f32; 3] {
         match self.get_arg(key) {
             Some(ArgVal::Color(c)) => *c,
@@ -599,114 +605,14 @@ pub fn is_known_op(op: &str) -> bool {
     all_op_specs().iter().any(|&(name, _, _)| name == op)
 }
 
-const OP_SPECS_PACKED: &str = "\
-constant\tgenerator\tvalue (f32)\n\
-color\tgenerator\tvalue (#RRGGBB)\n\
-perlin\tgenerator\tscale, seed\n\
-simplex\tgenerator\tscale, seed (4D torus seamless)\n\
-fbm\tgenerator\tmode(perlin|simplex|ridged|billow), scale, octaves, lacunarity, gain, warp, seed\n\
-gabor_noise\tgenerator\tfreq(2..64), angle(deg), anisotropy(0..0.96), density(1..8), seed (SIGGRAPH band-limited Gabor noise)\n\
-voronoi\tgenerator\tscale, scale_x, scale_y, jitter, mode(f1|f2|f2_f1|cracks|cell_id|smooth_f1), metric(euclidean|manhattan|chebyshev), seed\n\
-tile_gen\tgenerator\tpattern(brick|herringbone|hex|scales|grid), tiles_x, tiles_y, mortar, bevel, offset, rand_height, rand_rot, rand_scale, damage, out(height|id|mask), seed\n\
-scales\tgenerator\tcols(2..64), rows(2..64), overlap(0..0.8), bevel(0.02..0.8), jitter(0..0.45), out(height|id), seed (overlapping periodic shingles/scales)\n\
-herringbone\tgenerator\tscale(1..16), ratio(2..6), grout(0..0.35), bevel(0.01..0.45), out(height|id|orient), seed (periodic herringbone planks/bricks)\n\
-chevron\tgenerator\tcols(1..32), rows(1..64), slope(0.1..4), grout(0..0.35), bevel(0.01..0.45), out(height|id|side), seed (French mitered chevron parquet/tiles)\n\
-diamond_plate\tgenerator\tscale(2..32), bars(1|3|5), length(0.15..0.92), width(0.05..0.45), bevel(0.05..0.95) (orthogonal alternating industrial tread steel)\n\
-stained_glass\tgenerator\tscale(2..64), lead_width(0.005..0.25), bevel(0.01..0.45), jitter(0..1), out(height|id|lead), seed (exact-width Voronoi leaded stained glass)\n\
-rivets\tgenerator\tcols(1..64), rows(1..64), radius(0.05..0.44), shape(dome|hex|slotted|phillips), recess(0..0.2), stagger(0..1) (industrial fastener & aircraft rivet array)\n\
-carbon_fiber\tgenerator\tscale(2..64), twill(1..4), gap(0..0.25), fibers(2..24), out(height|orient|sheen) (aerospace 2x2 twill carbon-fiber tow weave)\n\
-circuit_board\tgenerator\tcells(2..48), trace_width(0.04..0.4), pad_radius(0.08..0.42), out(height|traces|pads), seed (toroidal Manhattan/45-deg PCB traces & via pads)\n\
-chainmail\tgenerator\tcols(2..48), rows(2..48), wire(0.06..0.3), tilt(0.05..0.85), out(height|mask) (3D Z-sorted European 4-in-1 chainmail rings)\n\
-fan_cobble\tgenerator\tscale(2..24), rings(2..8), stones(3..16), grout(0..0.35), bevel(0.01..0.45), out(height|id), seed (European peacock-tail fan cobblestone)\n\
-lathe_spin\tgenerator\ttiles(1..16), rings(4..256), noise(0..1), radial(0..1), seed (CNC concentric lathe grooves & sunburst spin)\n\
-tufted_leather\tgenerator\tcols(2..32), rows(2..32), puff(0.1..1.5), crease(0..1), button(0.04..0.3) (Chesterfield diamond-tufted quilted leather)\n\
-rattan_weave\tgenerator\tscale(2..64), strip(0.25..0.95), bevel(0.02..0.5), over(1..4) (periodic over-under woven rattan/bamboo cane)\n\
-zellige\tgenerator\tscale(2..32), grout(0..0.35), bevel(0.01..0.45), out(height|id|mask), seed (Moroccan 8-pointed star & cross zellige tile mosaic)\n\
-hex_tile\tgenerator\tscale(2..64), grout(0..0.35), bevel(0.01..0.5), out(height|id|dist), seed (exact periodic hexagonal honeycomb tiles)\n\
-tri_tile\tgenerator\tscale(2..64), grout(0..0.35), bevel(0.01..0.5), out(height|id|dist), seed (exact periodic equilateral triangular mosaic)\n\
-knurling\tgenerator\tcells_x(2..128), cells_y(2..128), mode(diamond|straight), flat_top(0..0.85), bevel(0.02..0.95) (CNC machined knurling)\n\
-caustics\tgenerator\tscale(2..32), sharpness(0.8..16), distortion(0..1), octaves(1..4), seed (periodic refractive caustics network)\n\
-crystal_facets\tgenerator\tscale(2..64), jitter(0..1), tilt(0..1.5), seed (Voronoi planar facets for hammered metal & crystals)\n\
-weave\tgenerator\tpattern(plain|twill|twill_3_1|satin|basket), threads_x/warp_count, threads_y/weft_count, width/thread_width, arch/crimp, twist, gap\n\
-fabric_weave\tgenerator\tpattern(plain|twill|twill_3_1|satin|basket), warp_count, weft_count, thread_width, crimp, twist, gap, out(height|warp_mask|weft_mask|crevice)\n\
-wood_grain\tgenerator\trings(2..64), distortion(0..1), knots(0..8), fiber_scale(4..96), seed (periodic annual-ring wood grain)\n\
-aniso_scratch\tgenerator\tmode(linear|concentric|crosshatch), scale, angle, density, length, depth, roughness_var, seed\n\
-scratches\tgenerator\tcount(4..256), length(0.02..0.6), width(0.0005..0.04), angle(deg), jitter(0..1), curvature(0..1), seed (periodic micro-scratches)\n\
-gradient\tgenerator\tmode(linear|radial|axial|saw|checker), scale, angle\n\
-shape\tgenerator\tkind(circle|square|polygon|star|capsule|paraboloid|thorn), sides, repeat_x, repeat_y, radius, roundness, falloff, rotation\n\
-splatter\tgenerator\tpattern(splat|chip|flake|circle|square|diamond), count, layers, scale, scale_var, rot_var, lum_var, jitter, density, softness, blend_mode(max|add|height), seed\n\
-shape_splatter\tgenerator\tcount(1..256), radius(0.005..0.35), scale_var(0..0.85), shape(circle|square|diamond|pebble), blend(max|add), softness(0.01..0.9), seed (torus-periodic free-position shape scatter)\n\
-spline_stroke\tgenerator\tpoints([(x:y,...)]), width, softness, repeat, closed(0|1), mode(bezier|polyline)\n\
-reaction_diffusion\tgenerator\tfeed(0.01..0.09), kill(0.03..0.075), iters(20..600), scale(1..16), seed (Gray-Scott PDE)\n\
-cracks\tgenerator\tscale(2..64), width(0.005..0.25), warp(0..0.5), octaves(1..4), taper(0..1), seed (Voronoi fracture network)\n\
-marble_veins\tgenerator\tveins(1..24), turbulence(0..2), sharpness(0.5..16), angle(deg), octaves(1..8), seed (periodic marble mineral veins)\n\
-ripple\tgenerator\tsources(1..12), freq(1..64), decay(0..4), phase(rad), seed (multi-source toroidal interference ripples)\n\
-crater\tgenerator\tcount(1..128), radius(0.01..0.35), scale_var(0..0.85), rim_height(0..1), depth(0.05..1), seed (toroidal impact craters & cast-iron pits)\n\
-image_input\tgenerator\tpath(\"file.png\"), mode(luma|rgb), colorspace(srgb|linear)\n\
-dir_warp\tfilter\tsrc, warp_map, intensity, angle\n\
-multi_dir_warp\tfilter\tsrc, warp_map, intensity, directions, angle, mode(avg|min|max|chain)\n\
-flow_warp\tfilter\tsrc, guide, strength(0..0.25), steps(1..16), gravity(-2..2) (downhill + gravity semi-Lagrangian advection)\n\
-swirl\tfilter\tsrc(Scalar|Color), strength(-25..25 rad), radius(0.02..0.5), cx(0..1), cy(0..1), tiles(1..8) (toroidal vortex distortion)\n\
-dir_blur\tfilter\tsrc, angle(deg), length(0.001..0.25), samples(3..64), kernel(gaussian|box)\n\
-non_uniform_blur\tfilter\tsrc(Scalar|Color), blur_map, radius(0..24 px) (mask-driven variable-radius isotropic blur)\n\
-non_uniform_dir_blur\tfilter\tsrc(Scalar|Color), blur_map, angle(deg), length(0..0.25), samples(3..48) (mask-driven directional blur)\n\
-stochastic_tile\tfilter\tsrc, scale, rot_jitter, blend, seed (Deliot-Heitz hex stochastic tiling)\n\
-tile_heal\tfilter\tsrc, blend(0.05..0.48), mode(diamond|hex), seed (variance-preserving seamless tiling healer)\n\
-delight\tfilter\tsrc, radius, strength (high-pass photo shadow/highlight delighting)\n\
-slope_blur\tfilter\tsrc(Scalar|Color), slope|guide, intensity, samples, mode(min|max|blur)\n\
-edge_detect\tfilter\tsrc, width, strength, roundness, mode(sobel|laplacian|morph)\n\
-edge_mask\tfilter\tsrc(Scalar|Color), width(0.5..8 px), threshold(0.001..0.99), softness(0.002..0.5), invert(0|1) (Scharr seam/edge mask)\n\
-flood_fill_random\tfilter\tsrc, threshold, min, max, seed (periodic torus island random ID)\n\
-flood_fill_gradient\tfilter\tsrc, threshold, angle, angle_var, min, max, seed (per-island random slope)\n\
-flood_fill_bbox\tfilter\tsrc, threshold, mode(radial|box|u|v), invert (per-island center/bbox mask)\n\
-histogram_scan\tfilter\tsrc, position, contrast, invert\n\
-histogram_range\tfilter\tsrc, range, position\n\
-levels\tfilter\tsrc, in_low, in_high, gamma, out_low, out_high\n\
-auto_levels\tfilter\tsrc(Scalar|Color), low_clip(0..0.49), high_clip(0.51..1) (automatic dynamic-range normalization to [0,1])\n\
-curve\tfilter\tsrc, points([(x:y,...)] cubic Hermite)\n\
-quantize\tfilter\tsrc, steps(2..256), dither(0..1 Bayer 4x4), softness(0..1)\n\
-posterize_smooth\tfilter\tsrc(Scalar|Color), levels(2..64), softness(0..0.5) (anti-aliased Hermite stepped bands)\n\
-bevel\tfilter\tsrc, distance, smoothness, profile(linear|round|step)\n\
-distance\tfilter\tsrc, threshold(0..1), max_dist(0.002..1), mode(outside|inside|signed) (exact periodic 2D EDT / JFA)\n\
-halftone\tfilter\tsrc(optional), cells(2..128), shape(circle|diamond|line), angle(deg), softness(0.005..0.35), density(0..1)\n\
-crosshatch\tfilter\tsrc(optional), cells(2..128), angle(deg), layers(1..4), line_width(0.03..0.85) (integer-lattice etched crosshatching)\n\
-blur\tfilter\tsrc, radius\n\
-bilateral_blur\tfilter\tsrc(Scalar|Color), radius(1..6 px), sigma_spatial(0.25..12), sigma_range(0.005..2) (edge-preserving bilateral filter)\n\
-unsharp_mask\tfilter\tsrc(Scalar|Color), radius(0..16 px), amount(0..6), threshold(0..0.5) (threshold-gated detail sharpening)\n\
-kuwahara\tfilter\tsrc, radius(1..8 px) (periodic 4-quadrant edge-preserving stylization)\n\
-morphology\tfilter\tsrc, mode(dilate|erode|open|close), radius(1..8 px), kernel(disk|box)\n\
-emboss\tfilter\tsrc, angle(deg), strength(0..16), bias(0..1) (directional bas-relief / embossing filter)\n\
-height_to_normal\tpbr\tsrc, strength, kernel(sobel|scharr), format(opengl|directx)\n\
-height_to_ao\tpbr\tsrc, radius, directions, steps, strength, bias\n\
-height_to_bent_normal\tpbr\tsrc, radius, directions, steps, strength, bias, format(opengl|directx)\n\
-height_to_thickness\tpbr\tsrc, radius, directions, steps, strength, bias, invert (subsurface thickness baker)\n\
-normal_blend\tpbr\tbase, detail, strength, mode(rnm|udn|whiteout) (Reoriented Normal Mapping)\n\
-curvature\tpbr\tsrc, radius, intensity, mode(laplacian|convex|cavity|edge_wear)\n\
-curvature_ms\tpbr\tsrc, radius(0.002..0.08), strength(0.1..10), mode(both|convex|concave) (4-scale curvature baker)\n\
-weathering\tpbr\tkind(moss|rust|water|dust), height, ao, curv, amount, seed\n\
-dust_accumulate\tpbr\tsrc, azimuth(deg), tilt(0..1), contrast(0.2..8), crevice_bias(0..1) (directional normal + crevice dust/snow/moss mask)\n\
-blend\tcomposite\ta, b, mask, opacity, mode(mix|add|sub|mul|screen|overlay|min|max|height_blend|soft_light), contrast\n\
-height_blend\tcomposite\ta, b, ha, hb, mask, contrast(0..1) (Substance/Quixel height-priority material blend)\n\
-color_ramp\tcolor\tsrc, stops([pos:#RRGGBB,...]), hue_shift, sat, val\n\
-gradient_dynamic\tcolor\tsrc, gradient(Color), axis(u|v), v_pos(0..1) (2D palette lookup)\n\
-hsl_adjust\tcolor\tsrc, hue(-360..360), sat(0..3), light(-1..1), contrast(0..4), exposure(-4..4)\n\
-tonemap\tcolor\tsrc(Scalar|Color), mode(aces|reinhard|exposure), exposure(0.05..16), contrast(0.1..4) (filmic highlight compression)\n\
-color_balance\tcolor\tsrc, shadow_r/g/b, mid_r/g/b, high_r/g/b (-1..1), preserve_luma(0|1) (3-way shadows/midtones/highlights color grading)\n\
-channel_mix\tcolor\tsrc, r/g/b(r|g|b|luma|inv_r|inv_g|inv_b|inv_luma|zero|one), gain_r/g/b(0..4) (color channel swizzle & gain)\n\
-chromatic_shift\tcolor\tsrc, offset(-0.25..0.25), angle(deg) (periodic sub-pixel R/B chromatic dispersion shift)\n\
-transform\tfilter\tsrc, offset_x, offset_y, tile_x, tile_y, rot_90\n\
-invert\tmath\tsrc\n\
-math\tmath\ta, b, op(add|sub|mul|div|pow|min|max|abs|clamp|smoothstep), value, min, max\n\
-pbr_clamp\taudit\tsrc, metallic, min_luma, max_luma\n\
-normal_normalize\taudit\tsrc, min_z\n\
-seam_fix\taudit\tsrc, width";
+const OP_SPECS_ZLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/op_specs.zlib"));
 
 pub fn all_op_specs() -> &'static [(&'static str, &'static str, &'static str)] {
     static SPECS: OnceLock<Vec<(&'static str, &'static str, &'static str)>> = OnceLock::new();
     SPECS
         .get_or_init(|| {
-            OP_SPECS_PACKED
-                .split('\n')
+            crate::inflate_static_text_zlib(OP_SPECS_ZLIB)
+                .lines()
                 .filter_map(|line| {
                     let mut it = line.splitn(3, '\t');
                     Some((it.next()?, it.next()?, it.next()?))

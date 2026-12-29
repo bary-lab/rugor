@@ -14,8 +14,17 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+#[inline(never)]
+fn push_tiled_image(out: &mut String, name: &str, ty: &str, id: &str, suffix: &str, ext: &str, cs: &str) {
+    let _ = writeln!(
+        out,
+        "    <tiledimage name=\"{name}\" type=\"{ty}\">\n      <input name=\"file\" type=\"filename\" value=\"{id}_{suffix}.{ext}\" colorspace=\"{cs}\" />\n    </tiledimage>"
+    );
+}
+
 /// Encode a well-formed MaterialX v1.38 XML document referencing the exported PBR texture files.
 /// `ext` is `"exr"` when EXR maps are preferred, or `"png"` (default).
+#[inline(never)]
 pub fn encode_mtlx(maps: &PbrMaps, ext: &str) -> String {
     let prefix = sanitize_name(&maps.name);
     let id = xml_escape(&prefix);
@@ -35,69 +44,32 @@ pub fn encode_mtlx(maps: &PbrMaps, ext: &str) -> String {
 
     // 1. NodeGraph with tiledimage bindings & normalmap conversion
     let _ = writeln!(out, "  <nodegraph name=\"NG_{id}\">");
-    let _ = writeln!(
-        out,
-        "    <tiledimage name=\"img_albedo\" type=\"color3\">\n      <input name=\"file\" type=\"filename\" value=\"{id}_albedo.{e}\" colorspace=\"srgb_texture\" />\n    </tiledimage>"
+    push_tiled_image(&mut out, "img_albedo", "color3", &id, "albedo", &e, "srgb_texture");
+    push_tiled_image(&mut out, "img_normal", "vector3", &id, "normal", &e, "none");
+    out.push_str(
+        "    <normalmap name=\"nrm_map\" type=\"vector3\">\n      <input name=\"in\" type=\"vector3\" nodename=\"img_normal\" />\n      <input name=\"scale\" type=\"float\" value=\"1.0\" />\n    </normalmap>\n",
     );
-    let _ = writeln!(
-        out,
-        "    <tiledimage name=\"img_normal\" type=\"vector3\">\n      <input name=\"file\" type=\"filename\" value=\"{id}_normal.{e}\" colorspace=\"none\" />\n    </tiledimage>"
-    );
-    let _ = writeln!(
-        out,
-        "    <normalmap name=\"nrm_map\" type=\"vector3\">\n      <input name=\"in\" type=\"vector3\" nodename=\"img_normal\" />\n      <input name=\"scale\" type=\"float\" value=\"1.0\" />\n    </normalmap>"
-    );
-    let _ = writeln!(
-        out,
-        "    <tiledimage name=\"img_roughness\" type=\"float\">\n      <input name=\"file\" type=\"filename\" value=\"{id}_roughness.{e}\" colorspace=\"none\" />\n    </tiledimage>"
-    );
-    let _ = writeln!(
-        out,
-        "    <tiledimage name=\"img_metallic\" type=\"float\">\n      <input name=\"file\" type=\"filename\" value=\"{id}_metallic.{e}\" colorspace=\"none\" />\n    </tiledimage>"
-    );
-    let _ = writeln!(
-        out,
-        "    <tiledimage name=\"img_height\" type=\"float\">\n      <input name=\"file\" type=\"filename\" value=\"{id}_height.{e}\" colorspace=\"none\" />\n    </tiledimage>"
-    );
-    let _ = writeln!(
-        out,
-        "    <tiledimage name=\"img_ao\" type=\"float\">\n      <input name=\"file\" type=\"filename\" value=\"{id}_ao.{e}\" colorspace=\"none\" />\n    </tiledimage>"
-    );
+    push_tiled_image(&mut out, "img_roughness", "float", &id, "roughness", &e, "none");
+    push_tiled_image(&mut out, "img_metallic", "float", &id, "metallic", &e, "none");
+    push_tiled_image(&mut out, "img_height", "float", &id, "height", &e, "none");
+    push_tiled_image(&mut out, "img_ao", "float", &id, "ao", &e, "none");
     if maps.emissive.is_some() {
-        let _ = writeln!(
-            out,
-            "    <tiledimage name=\"img_emissive\" type=\"color3\">\n      <input name=\"file\" type=\"filename\" value=\"{id}_emissive.{e}\" colorspace=\"srgb_texture\" />\n    </tiledimage>"
-        );
+        push_tiled_image(&mut out, "img_emissive", "color3", &id, "emissive", &e, "srgb_texture");
     }
     if maps.clearcoat.is_some() {
-        let _ = writeln!(
-            out,
-            "    <tiledimage name=\"img_clearcoat\" type=\"float\">\n      <input name=\"file\" type=\"filename\" value=\"{id}_clearcoat.{e}\" colorspace=\"none\" />\n    </tiledimage>"
-        );
+        push_tiled_image(&mut out, "img_clearcoat", "float", &id, "clearcoat", &e, "none");
     }
     if maps.bent_normal.is_some() {
-        let _ = writeln!(
-            out,
-            "    <tiledimage name=\"img_bent_normal\" type=\"vector3\">\n      <input name=\"file\" type=\"filename\" value=\"{id}_bent_normal.{e}\" colorspace=\"none\" />\n    </tiledimage>"
-        );
+        push_tiled_image(&mut out, "img_bent_normal", "vector3", &id, "bent_normal", &e, "none");
     }
     if maps.anisotropy.is_some() {
-        let _ = writeln!(
-            out,
-            "    <tiledimage name=\"img_anisotropy\" type=\"float\">\n      <input name=\"file\" type=\"filename\" value=\"{id}_anisotropy.{e}\" colorspace=\"none\" />\n    </tiledimage>"
-        );
+        push_tiled_image(&mut out, "img_anisotropy", "float", &id, "anisotropy", &e, "none");
     }
     if maps.subsurface.is_some() {
-        let _ = writeln!(
-            out,
-            "    <tiledimage name=\"img_subsurface\" type=\"float\">\n      <input name=\"file\" type=\"filename\" value=\"{id}_subsurface.{e}\" colorspace=\"none\" />\n    </tiledimage>"
-        );
+        push_tiled_image(&mut out, "img_subsurface", "float", &id, "subsurface", &e, "none");
     }
     if maps.opacity.is_some() {
-        let _ = writeln!(
-            out,
-            "    <tiledimage name=\"img_opacity\" type=\"float\">\n      <input name=\"file\" type=\"filename\" value=\"{id}_opacity.{e}\" colorspace=\"none\" />\n    </tiledimage>"
-        );
+        push_tiled_image(&mut out, "img_opacity", "float", &id, "opacity", &e, "none");
         out.push_str(
             "    <convert name=\"opacity_c3\" type=\"color3\">\n      <input name=\"in\" type=\"float\" nodename=\"img_opacity\" />\n    </convert>\n",
         );

@@ -24,6 +24,7 @@ pub struct MipLevel {
     pub metallic: ScalarBuf,
     pub height_map: ScalarBuf,
     pub ao: ScalarBuf,
+    pub opacity: Option<ScalarBuf>,
 }
 
 /// Downsample a linear-space `ColorBuf` by 2×2 box averaging with periodic wrap.
@@ -191,6 +192,7 @@ pub fn generate_pbr_mipmaps(maps: &PbrMaps, max_levels: Option<usize>) -> Vec<Mi
         metallic: maps.metallic.clone(),
         height_map: maps.height.clone(),
         ao: maps.ao.clone(),
+        opacity: maps.opacity.clone(),
     };
     chain.push(cur.clone());
 
@@ -201,6 +203,7 @@ pub fn generate_pbr_mipmaps(maps: &PbrMaps, max_levels: Option<usize>) -> Vec<Mi
         let next_metallic = downsample_scalar_2x2(&cur.metallic);
         let next_height = downsample_scalar_2x2(&cur.height_map);
         let next_ao = downsample_scalar_2x2(&cur.ao);
+        let next_opacity = cur.opacity.as_ref().map(downsample_scalar_2x2);
 
         cur = MipLevel {
             level: chain.len(),
@@ -213,11 +216,121 @@ pub fn generate_pbr_mipmaps(maps: &PbrMaps, max_levels: Option<usize>) -> Vec<Mi
             metallic: next_metallic,
             height_map: next_height,
             ao: next_ao,
+            opacity: next_opacity,
         };
         chain.push(cur.clone());
     }
 
     chain
+}
+
+/// Parse a comma-separated `--lods` list (e.g. `"256,128,64"`), validating `8..=4096`,
+/// deduplicating, and sorting descending from largest to smallest.
+pub fn parse_lods_spec(raw: &str) -> Result<Vec<u32>, String> {
+    let mut out: Vec<u32> = Vec::new();
+    for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let sz: u32 = tok
+            .parse()
+            .map_err(|_| format!("invalid LOD size '{tok}' in --lods '{raw}' (expected integer 8..=4096)"))?;
+        if !(8..=4096).contains(&sz) {
+            return Err(format!("LOD size {sz} out of range (expected 8..=4096)"));
+        }
+        if !out.contains(&sz) {
+            out.push(sz);
+        }
+    }
+    if out.is_empty() {
+        return Err("empty --lods list (expected e.g. --lods 256,128,64)".to_string());
+    }
+    crate::compact_sort_by(&mut out, |a, b| b.cmp(a));
+    Ok(out)
+}
+
+fn resample_color_area(src: &ColorBuf, tw: u32, th: u32) -> ColorBuf {
+    let mut data = Vec::with_capacity((tw as usize) * (th as usize));
+    for y in 0..th {
+        let v = (y as f32 + 0.5) / th as f32;
+        for x in 0..tw {
+            let u = (x as f32 + 0.5) / tw as f32;
+            data.push(src.sample_bilinear(u, v));
+        }
+    }
+    ColorBuf { width: tw, height: th, data }
+}
+
+fn resample_scalar_area(src: &ScalarBuf, tw: u32, th: u32) -> ScalarBuf {
+    let mut data = Vec::with_capacity((tw as usize) * (th as usize));
+    for y in 0..th {
+        let v = (y as f32 + 0.5) / th as f32;
+        for x in 0..tw {
+            let u = (x as f32 + 0.5) / tw as f32;
+            data.push(src.sample_bilinear(u, v).clamp(0.0, 1.0));
+        }
+    }
+    ScalarBuf { width: tw, height: th, data }
+}
+
+/// Extract an energy-conserving LOD of max dimension `target_size` from a precomputed physically-based
+/// mipmap pyramid (exact power-of-two match uses the Toksvig mip directly; non-power-of-two resamples
+/// cleanly from the closest finer mip with unit normal renormalization).
+pub fn generate_pbr_lod_from_chain(chain: &[MipLevel], target_size: u32) -> Option<MipLevel> {
+    if chain.is_empty() {
+        return None;
+    }
+    let mut best = &chain[0];
+    for mip in chain {
+        let mdim = mip.width.max(mip.height);
+        if mdim == target_size {
+            return Some(mip.clone());
+        }
+        if mdim > target_size {
+            best = mip;
+        }
+    }
+    let src_max = best.width.max(best.height).max(1);
+    let scale = target_size as f64 / src_max as f64;
+    let tw = ((best.width as f64 * scale).round() as u32).max(1);
+    let th = ((best.height as f64 * scale).round() as u32).max(1);
+
+    let albedo = resample_color_area(&best.albedo, tw, th);
+    let mut normal = resample_color_area(&best.normal, tw, th);
+    for p in &mut normal.data {
+        let nx = p[0] * 2.0 - 1.0;
+        let ny = p[1] * 2.0 - 1.0;
+        let nz = (p[2] * 2.0 - 1.0).max(0.05);
+        let inv = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+        *p = [
+            (nx * inv * 0.5 + 0.5).clamp(0.0, 1.0),
+            (ny * inv * 0.5 + 0.5).clamp(0.0, 1.0),
+            (nz * inv * 0.5 + 0.5).clamp(0.0, 1.0),
+            1.0,
+        ];
+    }
+    let roughness = resample_scalar_area(&best.roughness, tw, th);
+    let metallic = resample_scalar_area(&best.metallic, tw, th);
+    let height_map = resample_scalar_area(&best.height_map, tw, th);
+    let ao = resample_scalar_area(&best.ao, tw, th);
+    let opacity = best.opacity.as_ref().map(|op| resample_scalar_area(op, tw, th));
+
+    Some(MipLevel {
+        level: best.level,
+        width: tw,
+        height: th,
+        normal_format: best.normal_format,
+        albedo,
+        normal,
+        roughness,
+        metallic,
+        height_map,
+        ao,
+        opacity,
+    })
+}
+
+/// Generate a single energy-conserving LOD of max dimension `target_size` directly from `maps`.
+pub fn generate_pbr_lod(maps: &PbrMaps, target_size: u32) -> MipLevel {
+    let chain = generate_pbr_mipmaps(maps, None);
+    generate_pbr_lod_from_chain(&chain, target_size).unwrap_or_else(|| chain[0].clone())
 }
 
 #[cfg(test)]
@@ -330,6 +443,59 @@ mod tests {
         // Never decreases in deeper mips
         for k in 1..mips_bumpy.len() {
             assert!(mips_bumpy[k].roughness.data[0] + 1e-5 >= mips_bumpy[k - 1].roughness.data[0]);
+        }
+    }
+
+    #[test]
+    fn test_parse_lods_spec_valid_dedup_sort_and_errors() {
+        assert_eq!(parse_lods_spec("64, 256, 128, 64").unwrap(), vec![256, 128, 64]);
+        assert!(parse_lods_spec("").is_err());
+        assert!(parse_lods_spec("4").is_err());
+        assert!(parse_lods_spec("9999").is_err());
+        assert!(parse_lods_spec("abc").is_err());
+    }
+
+    #[test]
+    fn test_generate_pbr_lod_energy_conservation_unit_normals_toksvig_and_opacity() {
+        let (w, h) = (64u32, 64u32);
+        let mut maps = make_base_maps(w, h);
+        let mut op = ScalarBuf::new(w, h, 0.0);
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                let chk = (x + y).is_multiple_of(2);
+                maps.albedo.data[i] = if chk { [1.0, 1.0, 1.0, 1.0] } else { [0.0, 0.0, 0.0, 1.0] };
+                let nx: f32 = if chk { 0.85 } else { 0.15 };
+                let nz = (1.0f32 - (nx * 2.0 - 1.0).powi(2)).sqrt() * 0.5 + 0.5;
+                maps.normal.data[i] = [nx, 0.5, nz, 1.0];
+                maps.roughness.data[i] = 0.20;
+                op.data[i] = if x < 32 { 1.0 } else { 0.0 };
+            }
+        }
+        maps.opacity = Some(op);
+
+        let chain = generate_pbr_mipmaps(&maps, None);
+        let lod32 = generate_pbr_lod_from_chain(&chain, 32).unwrap();
+        let lod16 = generate_pbr_lod_from_chain(&chain, 16).unwrap();
+        let lod24 = generate_pbr_lod_from_chain(&chain, 24).unwrap();
+        assert_eq!((lod32.width, lod32.height), (32, 32));
+        assert_eq!((lod16.width, lod16.height), (16, 16));
+        assert_eq!((lod24.width, lod24.height), (24, 24));
+
+        for lod in [&lod32, &lod16, &lod24] {
+            let mean_alb = lod.albedo.data.iter().map(|p| p[0]).sum::<f32>() / lod.albedo.data.len() as f32;
+            assert!((mean_alb - 0.5).abs() < 0.02, "albedo energy drift: {mean_alb}");
+            for p in &lod.normal.data {
+                let nx = p[0] * 2.0 - 1.0;
+                let ny = p[1] * 2.0 - 1.0;
+                let nz = p[2] * 2.0 - 1.0;
+                let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                assert!((len - 1.0).abs() < 1e-3, "LOD normal non-unit: {len}");
+            }
+            let mean_r = lod.roughness.data.iter().sum::<f32>() / lod.roughness.data.len() as f32;
+            assert!(mean_r > 0.28, "expected Toksvig roughness compensation > 0.28, got {mean_r}");
+            let mean_op = lod.opacity.as_ref().unwrap().data.iter().sum::<f32>() / lod.albedo.data.len() as f32;
+            assert!((mean_op - 0.5).abs() < 0.05, "opacity coverage drift: {mean_op}");
         }
     }
 }

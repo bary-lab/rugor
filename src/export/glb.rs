@@ -37,6 +37,7 @@ fn downsample_rgb8(
     (out_w, out_h, out)
 }
 
+#[inline(never)]
 pub fn encode_glb_material_sphere(maps: &PbrMaps, max_tex_res: u32) -> Vec<u8> {
     // 1. Build UV-mapped sphere geometry (64 lon x 32 lat segments) with UVs tiled 2x1 so seamlessness shines!
     let seg_u = 64u32;

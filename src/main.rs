@@ -32,51 +32,14 @@ use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
 
+const HELP_TEXT_ZLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/help_text.zlib"));
+
+#[inline(never)]
 fn print_help() {
-    println!(
-        r#"rugor {} — Pure-Rust GPU/WASM Procedural 4K/8K PBR Material Engine
-Backend: {}
-
-USAGE:
-  rugor <COMMAND> [OPTIONS]
-
-COMMANDS:
-  generate    Evaluate .rgm or --preset -> PNG/EXR/ORM/RMA/MaskMap/.glb/.mtlx/.usda (alias: build)
-  from-image  Convert PNG photo -> seamless 4K PBR maps + .glb/.mtlx/.html
-  mix         Full-channel physical PBR layer mixer (--a/--preset-a + --b/--preset-b)
-  atlas       Pack 2-16 PBR materials into trim-sheet/atlas (--items a,b,c,d) + atlas_manifest.json
-  batch       Studio CI batch build of *.rgm in <input_dir> -> <out_dir>/<stem>/ + catalog.json
-  sweep       Look-Dev param sweep (--param node.key=v1,v2,...) -> sweep_albedo.png + metrics
-  validate    Studio CI quality gate on .rgm file/dir or --all-presets (non-zero exit on fail)
-  eval        Deterministic PBR physics & seamless-MSE audit (--autofix)
-  inspect     DAG stats + channel dynamic-range quantiles + tiling repetition audit
-  graph       Export DAG flowchart as Mermaid or Graphviz DOT (--format mermaid|dot [--optimize])
-  diff        Semantic .rgm diff + optional --res N visual PSNR/MAE & --heatmap <diff.png>
-  preview     Cook-Torrance GGX raytraced material ball + 2x2 tiled & contact sheets
-  patch       Semantically patch <node>.<param>=<val> in a .rgm graph
-  bench       Per-node profiler (--res 512 [--json]) or multi-res 1K/2K/4K/8K benchmark
-  presets     List 42 built-in AAA PBR presets (--dump <id>)
-  search      Search 42 presets by query/tags & --has/--channel clearcoat|subsurface|emissive|anisotropy|opacity
-  match       Reverse-match reference <photo.png> to Top-K presets (--top 3 --emit-rgm <out.rgm>)
-  ops         List all 100 periodic procedural ops & params
-  fmt         Format & validate .rgm (--optimize, --check, -w/--write)
-  ir          Bidirectional lossless JSON Graph IR (<file.rgm>|--preset <id> | --from-ir <f.json> --to-dsl)
-  mcp         Start Slim 5-tool MCP JSON-RPC 2.0 stdio server
-
-OPTIONS:
-  -i, --input <file.rgm>   Input .rgm graph         --preset <id>           Built-in preset
-  -o, --out <dir>          Output dir (./out)       -r, --res <px|WxH>      Resolution (64..8192)
-  --width/--height <px>    Non-square trim sheets   --backend <auto|gpu|cpu> Execution backend
-  --pack <orm|rma|unity|godot|all>                  --engine <godot|unity|threejs|unreal|blender|all>
-  --normal-format <gl|dx>  --normal-16bit           --mipmaps  --tile-check  --contact-sheet
-  --exr  --no-glb  --html  --mtlx  --usda/--usd
-  --obj [--mesh-res 64] [--disp-scale 0.08]         (export displaced 3D relief .obj mesh)
-  --stl [--mesh-res 64] [--size-mm 50] [--disp-mm 3.0] [--base-mm 2.0]  (watertight binary .stl solid)
-  --variants <N>  --tile/--no-tile  --tileable  --autofix  --write-fixed <f>  --write-rgm <f>  --json
-"#,
-        env!("CARGO_PKG_VERSION"),
-        rugor::gpu::backend_label()
-    );
+    let text = rugor::inflate_static_text_zlib(HELP_TEXT_ZLIB)
+        .replace("{VERSION}", env!("CARGO_PKG_VERSION"))
+        .replace("{BACKEND}", &rugor::gpu::backend_label());
+    print!("{text}");
 }
 
 fn load_graph(args: &[String]) -> Result<MaterialGraph, String> {
@@ -203,6 +166,11 @@ fn parse_export_options(args: &[String]) -> Result<ExportOptions, String> {
             .map(|s| EngineTargets::from_str_name(&s))
             .transpose()?
             .unwrap_or(EngineTargets::NONE),
+        pack_expr: flag_val(args, "", "--pack-expr"),
+        lods: flag_val(args, "", "--lods")
+            .map(|s| rugor::mipmap::parse_lods_spec(&s))
+            .transpose()?
+            .unwrap_or_default(),
     })
 }
 
